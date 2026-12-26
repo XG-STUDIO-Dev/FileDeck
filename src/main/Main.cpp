@@ -2,7 +2,7 @@
 #include "main/FileOperations.h"
 #include "main/LocalDirectory.h"
 #include "main/ShellMenu.h"
-#include "ui/FileView.h"
+#include "ui/Workbench.h"
 
 #include <windowsx.h>
 #include <imm.h>
@@ -316,7 +316,7 @@ private:
     filedeck::LocalDirectory directory_;
     filedeck::FileOperationQueue operations_;
     filedeck::ShellMenu shellMenu_;
-    filedeck::FileView view_;
+    filedeck::Workbench view_;
     std::unique_ptr<xgui::Renderer> renderer_ = std::make_unique<xgui::Renderer>();
     UINT timerMs_ = 0;
 };
@@ -324,7 +324,7 @@ private:
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_GETMINMAXINFO) {
         const int dpi = GetDpiForWindow(hwnd);
-        reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize = {MulDiv(480, dpi, 96), MulDiv(300, dpi, 96)};
+        reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize = {MulDiv(720, dpi, 96), MulDiv(460, dpi, 96)};
         return 0;
     }
     auto* window = reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -340,7 +340,7 @@ int Run(HINSTANCE instance, int show) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     if (!RegisterClassW(&wc)) return 1;
     auto hwnd = CreateWindowExW(0, wc.lpszClassName, L"XG STUDIO Anvil FileDeck",
-                                WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1040, 700,
+                                WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1320, 800,
                                 nullptr, nullptr, instance, nullptr);
     if (!hwnd) return 1;
     Window window(hwnd);

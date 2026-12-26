@@ -25,7 +25,9 @@ bool Before(const Row& a, const Row& b) {
 Row MakeRow(const WIN32_FIND_DATAW& data) {
     return std::make_shared<Entry>(data.cFileName,
         (uint64_t{data.nFileSizeHigh} << 32) | data.nFileSizeLow,
-        (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
+        (uint64_t{data.ftLastWriteTime.dwHighDateTime} << 32) | data.ftLastWriteTime.dwLowDateTime,
+        data.dwFileAttributes);
 }
 
 void ApplyChanges(Listing& list, std::unordered_set<std::wstring>& names) {

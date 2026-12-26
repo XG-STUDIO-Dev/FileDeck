@@ -16,6 +16,8 @@ struct Entry {
     std::wstring name;
     uint64_t size;
     bool directory;
+    uint64_t modified = 0;   // FILETIME
+    uint32_t attributes = 0;
 };
 using Row = std::shared_ptr<const Entry>;
 

@@ -16,6 +16,8 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <string_view>
+#include <vector>
 
 namespace filedeck {
 
@@ -24,15 +26,27 @@ public:
     enum class SortColumn {
         Name,
         Size,
+        Modified,
+        Type,
     };
 
     explicit FileView(std::function<void(std::wstring)> open, std::function<void()> close = {},
                       std::function<void(FileOperationRequest)> operation = {});
     void SetDark(bool dark);
+    void SetFrame(xgui::Rect frame);
     void Show(Snapshot snapshot);
     void SetFilter(std::wstring filter);
     void SetSort(SortColumn column);
     void Draw(xgui::Renderer& renderer, xgui::Rect dirty);
+    void Paint(xgui::Renderer& renderer, xgui::DrawList& out, xgui::Rect dirty);
+    bool Invoke(std::string_view id);
+    bool ActionEnabled(std::string_view id) const { return actions_.Enabled(id); }
+    const std::vector<Action>& AllActions() const { return actions_.All(); }
+    const Snapshot& Current() const { return current_; }
+    void SetPanelHooks(std::function<bool(std::string_view)> visible, std::function<void(std::string_view)> toggle) {
+        panelVisible_ = std::move(visible);
+        panelToggle_ = std::move(toggle);
+    }
     xgui::Rect Tick(float seconds);
     bool KeyDown(int key, int modifiers = 0);
     void Char(wchar_t ch);
@@ -103,13 +117,15 @@ private:
     bool IsVisible(const xgui::Control* control) const;
     void RebuildRows();
     void Layout(xgui::Renderer& renderer);
-    void DrawIcons();
+    void DrawIcons(xgui::Renderer& renderer, xgui::DrawList& dl);
     xgui::Control* Hit(xgui::Point point);
     Row Selected() const;
 
     std::function<void(std::wstring)> open_;
     std::function<void()> close_;
     std::function<void(FileOperationRequest)> operation_;
+    std::function<bool(std::string_view)> panelVisible_;
+    std::function<void(std::string_view)> panelToggle_;
     Snapshot current_;
     std::vector<Row> visible_;
     std::vector<int> selection_;
@@ -122,7 +138,7 @@ private:
     ActionRegistry actions_;
     xgui::Theme theme_;
     xgui::DrawList draw_;
-    xgui::Button back_, forward_, up_, refresh_, sortName_, sortSize_;
+    xgui::Button back_, forward_, up_, refresh_, sortName_, sortType_, sortTime_, sortSize_;
     xgui::MenuBar menuBar_;
     FileMenu contextMenu_;
     std::function<void(ShellRequest)> sendMenu_;
@@ -140,12 +156,15 @@ private:
     bool revealSelection_ = false;
     bool icons_ = false;
     xgui::VirtualList* list_;
-    std::array<xgui::Control*, 11> controls_{
-        &menuBar_, &back_, &forward_, &up_, &refresh_, &crumbs_, &address_, &filter_, &sortName_, &sortSize_, &scroll_};
+    std::array<xgui::Control*, 13> controls_{
+        &menuBar_, &back_, &forward_, &up_, &refresh_, &crumbs_, &address_, &filter_,
+        &sortName_, &sortType_, &sortTime_, &sortSize_, &scroll_};
     xgui::Control* hover_ = nullptr;
     xgui::Control* pressed_ = nullptr;
     xgui::Input* focused_ = nullptr;
     xgui::Rect bounds_;
+    xgui::Rect frame_;
+    bool hasFrame_ = false;
     SortColumn sortColumn_ = SortColumn::Name;
     bool descending_ = false;
     bool dark_ = false;

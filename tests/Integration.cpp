@@ -3,6 +3,7 @@
 #include "main/LocalDirectory.h"
 #include "main/ShellMenu.h"
 #include "ui/FileView.h"
+#include "ui/Workbench.h"
 
 #include <xgcore/xgcore.h>
 #include <xgui/Materials/Mica/Mica.h>
@@ -11,6 +12,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 
 namespace {
@@ -862,6 +866,78 @@ void TestOffscreen() {
     CheckTheme(renderer, false);
 }
 
+void TestWorkbench() {
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(1320, 800), "workbench renderer");
+    const auto layout = std::filesystem::temp_directory_path() / L"filedeck-workbench-test" / L"layout.json";
+    std::error_code ignored;
+    std::filesystem::remove(layout, ignored);
+    std::wstring opened;
+    Workbench workbench([&](std::wstring path) { opened = std::move(path); }, {}, {}, layout.wstring());
+    auto listing = std::make_shared<Listing>();
+    listing->path = L"C:\\Projects\\Anvil";
+    listing->complete = listing->watching = true;
+    listing->rows.push_back(std::make_shared<Entry>(L"assets", 0, true, 133900000000000000ull, FILE_ATTRIBUTE_DIRECTORY));
+    listing->rows.push_back(std::make_shared<Entry>(L"README.md", 2048, false, 133900000000000000ull, FILE_ATTRIBUTE_NORMAL));
+    listing->rows.push_back(std::make_shared<Entry>(L"build.bat", 512, false, 133800000000000000ull, FILE_ATTRIBUTE_NORMAL));
+    listing->rows.push_back(std::make_shared<Entry>(L"main.cpp", 100000, false, 133700000000000000ull, FILE_ATTRIBUTE_NORMAL));
+    workbench.Show(listing);
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(workbench.VisibleRows() == 4 && workbench.LiveRows() > 0, "workbench rows");
+    Check(renderer.SavePng(L"workbench-light.png"), "save workbench light");
+
+    // 修改时间列排序：左栏 208 + 分隔条 6 → 视图 frame.x = 214，表头 y = 40 + 77
+    workbench.Press({820, 130}, false);
+    workbench.Release({820, 130});
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(workbench.VisibleRow(1)->name == L"main.cpp" && workbench.VisibleRow(3)->name == L"README.md",
+          "workbench sort by modified time");
+
+    // 关闭工具箱
+    workbench.Press({190, 58}, false);
+    workbench.Release({190, 58});
+    Check(!workbench.PanelVisible("panel.toolbox"), "close panel");
+    Check(std::filesystem::exists(layout), "layout saved");
+    workbench.TogglePanel("panel.toolbox");
+    Check(workbench.PanelVisible("panel.toolbox"), "restore panel");
+
+    // 拖动左分隔条
+    workbench.Press({211, 300}, false);
+    workbench.Move({263, 300});
+    workbench.Release({263, 300});
+    workbench.Draw(renderer, renderer.ClientRect());
+    {
+        std::ifstream file(layout);
+        const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        Check(text.find("\"left\": 260") != std::string::npos, "splitter drag persisted");
+    }
+
+    // 命令面板
+    workbench.KeyDown('P', shortcut::Ctrl | shortcut::Shift);
+    workbench.Char(L'r');
+    workbench.Char(L'e');
+    workbench.Tick(.016f);
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(renderer.SavePng(L"workbench-palette.png"), "save workbench palette");
+    Check(workbench.KeyDown(VK_ESCAPE), "close palette");
+
+    // Git 面板：仓库根目录异步探测
+    auto repoListing = std::make_shared<Listing>(*listing);
+    repoListing->path = std::filesystem::weakly_canonical(std::filesystem::current_path() / L"..").wstring();
+    workbench.Show(repoListing);
+    for (int i = 0; i < 80; ++i) {
+        workbench.Tick(.016f);
+        Sleep(25);
+    }
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(renderer.SavePng(L"workbench-git.png"), "save workbench git");
+
+    workbench.SetDark(true);
+    workbench.Tick(.016f);
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(renderer.SavePng(L"workbench-dark.png"), "save workbench dark");
+}
+
 void TestComposition() {
     HWND hwnd = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 640, 480,
                                 nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -892,6 +968,7 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "context") TestContext();
         else if (std::string_view(argv[1]) == "marquee") TestMarquee();
         else if (std::string_view(argv[1]) == "offscreen") TestOffscreen();
+        else if (std::string_view(argv[1]) == "workbench") TestWorkbench();
         else if (std::string_view(argv[1]) == "composition") TestComposition();
         else result = 1;
     } catch (const std::exception& ex) {

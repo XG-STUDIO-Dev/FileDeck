@@ -30,6 +30,11 @@ public:
         for (const auto& action : actions_) if (action.id == id) return action;
         throw std::out_of_range("Unknown FileDeck action");
     }
+    const std::vector<Action>& All() const { return actions_; }
+    bool Enabled(std::string_view id) const {
+        for (const auto& action : actions_) if (action.id == id) return action.enabled && action.enabled();
+        return false;
+    }
 
     bool HandleKey(int key) const {
         if (key <= 0) return false;

@@ -1,0 +1,1236 @@
+#include "ui/Workbench.h"
+
+#include <xgui/packs/Fluent2.h>
+#include <xgui/Popup.h>
+
+#include <windows.h>
+#include <knownfolders.h>
+#include <shlobj.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <cwchar>
+#include <filesystem>
+#include <fstream>
+#include <string_view>
+#include <thread>
+#include <utility>
+
+namespace filedeck {
+namespace {
+
+using namespace xgui;
+
+constexpr float kSideBand = 6.f;
+constexpr float kRowH = 25.f;
+constexpr float kSectionH = 28.f;
+constexpr float kPaletteRowH = 32.f;
+constexpr int kPaletteRows = 7;
+constexpr size_t kMaxTabs = 8;
+constexpr size_t kMaxFavorites = 12;
+
+std::wstring LeafName(const std::wstring& path) {
+    const std::filesystem::path p(path);
+    const auto leaf = p.filename().wstring();
+    return leaf.empty() ? path : leaf;
+}
+
+std::string Utf8(const std::wstring& text) {
+    if (text.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::wstring Wide(const std::string& bytes) {
+    if (bytes.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), out.data(), n);
+    return out;
+}
+
+std::wstring QuoteArg(const std::wstring& value) {
+    std::wstring out = L"\"";
+    size_t slashes = 0;
+    for (const wchar_t ch : value) {
+        if (ch == L'\\') { ++slashes; continue; }
+        if (ch == L'"') {
+            out.append(slashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+            slashes = 0;
+            continue;
+        }
+        out.append(slashes, L'\\');
+        slashes = 0;
+        out.push_back(ch);
+    }
+    out.append(slashes * 2, L'\\');
+    out.push_back(L'"');
+    return out;
+}
+
+struct GitOutput {
+    int code = -1;
+    std::wstring text;
+};
+
+GitOutput RunGit(const std::wstring& directory, const std::wstring& args) {
+    GitOutput output;
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE readPipe = nullptr, writePipe = nullptr;
+    if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) return output;
+    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nulOut = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    HANDLE nulIn = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = nulIn != INVALID_HANDLE_VALUE ? nulIn : nullptr;
+    si.hStdOutput = writePipe;
+    si.hStdError = nulOut != INVALID_HANDLE_VALUE ? nulOut : writePipe;
+    std::wstring command = L"git.exe -C " + QuoteArg(directory) + L" " + args;
+    std::vector<wchar_t> buffer(command.begin(), command.end());
+    buffer.push_back(L'\0');
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(nullptr, buffer.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(writePipe);
+    if (nulOut != INVALID_HANDLE_VALUE) CloseHandle(nulOut);
+    if (nulIn != INVALID_HANDLE_VALUE) CloseHandle(nulIn);
+    if (!ok) {
+        CloseHandle(readPipe);
+        return output;
+    }
+    std::string bytes;
+    char chunk[4096];
+    DWORD read = 0;
+    while (ReadFile(readPipe, chunk, sizeof(chunk), &read, nullptr) && read) bytes.append(chunk, read);
+    CloseHandle(readPipe);
+    WaitForSingleObject(pi.hProcess, 8000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    output.code = static_cast<int>(code);
+    output.text = Wide(bytes);
+    return output;
+}
+
+std::vector<std::wstring> SplitLines(const std::wstring& text) {
+    std::vector<std::wstring> lines;
+    size_t start = 0;
+    while (start <= text.size()) {
+        const size_t end = text.find(L'\n', start);
+        std::wstring line = text.substr(start, end == std::wstring::npos ? std::wstring::npos : end - start);
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        if (!line.empty()) lines.push_back(std::move(line));
+        if (end == std::wstring::npos) break;
+        start = end + 1;
+    }
+    return lines;
+}
+
+void LoadQuickFolders(std::vector<std::pair<std::wstring, std::wstring>>& out) {
+    struct Known { KNOWNFOLDERID id; const wchar_t* name; };
+    const Known known[] = {
+        {FOLDERID_Desktop, L"桌面"}, {FOLDERID_Downloads, L"下载"}, {FOLDERID_Documents, L"文档"},
+        {FOLDERID_Pictures, L"图片"}, {FOLDERID_Music, L"音乐"}, {FOLDERID_Videos, L"视频"},
+    };
+    for (const auto& entry : known) {
+        PWSTR path = nullptr;
+        if (FAILED(SHGetKnownFolderPath(entry.id, KF_FLAG_DONT_VERIFY, nullptr, &path)) || !path) continue;
+        std::wstring value = path;
+        CoTaskMemFree(path);
+        if (GetFileAttributesW(value.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        out.emplace_back(std::move(value), entry.name);
+    }
+}
+
+void LoadDrives(std::vector<std::pair<std::wstring, std::wstring>>& out) {
+    const DWORD mask = GetLogicalDrives();
+    for (int i = 0; i < 26; ++i) {
+        if (!(mask & (1u << i))) continue;
+        const wchar_t letter = static_cast<wchar_t>(L'A' + i);
+        const wchar_t root[4] = {letter, L':', L'\\', 0};
+        const UINT type = GetDriveTypeW(root);
+        if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE && type != DRIVE_REMOTE) continue;
+        const wchar_t* kind = type == DRIVE_REMOVABLE ? L"可移动磁盘" : type == DRIVE_REMOTE ? L"网络驱动器" : L"本地磁盘";
+        out.emplace_back(root, std::wstring(kind) + L" (" + letter + L":)");
+    }
+}
+
+std::wstring Trim(const std::wstring& text) {
+    size_t a = 0, b = text.size();
+    auto blank = [](wchar_t ch) { return ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n'; };
+    while (a < b && blank(text[a])) ++a;
+    while (b > a && blank(text[b - 1])) --b;
+    return text.substr(a, b - a);
+}
+
+}
+
+Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void()> close,
+                     std::function<void(FileOperationRequest)> operation, std::wstring layoutPath)
+    : open_(std::move(open)),
+      view_([this](std::wstring path) { if (open_) open_(std::move(path)); }, std::move(close), std::move(operation)) {
+    for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.tabs", "panel.quick",
+                           "panel.favorites", "panel.pc", "panel.network", "panel.terminal"})
+        panels_[id] = true;
+    layoutPath_ = std::move(layoutPath);
+    if (layoutPath_.empty()) {
+        PWSTR base = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base)) && base) {
+            layoutPath_ = std::wstring(base) + L"\\XGStudio\\FileDeck\\layout.json";
+            CoTaskMemFree(base);
+        }
+    }
+    view_.SetPanelHooks([this](std::string_view id) { return PanelVisible(id); },
+                        [this](std::string_view id) { TogglePanel(id); });
+    controls_ = {&opMenu_, &paletteButton_, &btnNew_, &btnRefresh_, &btnRename_, &btnDelete_, &paletteInput_};
+    topButtons_ = {&paletteButton_, &btnNew_, &btnRefresh_, &btnRename_, &btnDelete_};
+    for (auto* control : controls_) control->AttachTheme(&theme_);
+    opMenu_.AddItem(L"操作", [this](Menu& menu) { FillOpMenu(menu); });
+    paletteButton_.SetText(L"命令面板");
+    paletteButton_.SetVariant("subtle");
+    paletteButton_.SetGlyph(0xE721);
+    paletteButton_.SetOnPress([this] { OpenPalette(); });
+    auto bind = [this](Button& button, const char* id, std::wstring text) {
+        button.SetText(std::move(text));
+        button.SetVariant("subtle");
+        const std::string command = id;
+        button.SetOnPress([this, command] { view_.Invoke(command); });
+    };
+    bind(btnNew_, "folder.new", L"新建文件夹");
+    bind(btnRefresh_, "folder.refresh", L"刷新");
+    bind(btnRename_, "file.rename", L"重命名");
+    bind(btnDelete_, "file.delete", L"删除");
+    paletteInput_.SetPlaceholder(L"输入命令名称…");
+    paletteInput_.SetOnChange([this](const std::wstring& text) {
+        paletteQuery_ = text;
+        RefreshPalette();
+    });
+    LoadQuickFolders(quick_);
+    LoadDrives(drives_);
+    LoadLayout();
+    SetDark(false);
+}
+
+Workbench::~Workbench() {
+    std::lock_guard lock(gitState_->mutex);
+    gitState_->cancelled = true;
+}
+
+void Workbench::SetDark(bool dark) {
+    if (dark) ApplyFluent2Dark(theme_);
+    else ApplyFluent2(theme_);
+    theme_.SetDark(dark);
+    view_.SetDark(dark);
+    for (auto* control : controls_) control->InvalidateStyle();
+    layoutDirty_ = true;
+}
+
+void Workbench::Show(Snapshot snapshot) {
+    view_.Show(std::move(snapshot));
+    UpdatePath();
+}
+
+bool Workbench::PanelVisible(std::string_view id) const {
+    const auto it = panels_.find(std::string(id));
+    return it == panels_.end() || it->second;
+}
+
+void Workbench::TogglePanel(std::string_view id) {
+    const std::string key(id);
+    panels_[key] = !PanelVisible(id);
+    SaveLayout();
+    layoutDirty_ = true;
+}
+
+void Workbench::UpdatePath() {
+    const auto& current = view_.Current();
+    if (!current) return;
+    const std::wstring& path = current->path;
+    if (path == lastPath_) return;
+    lastPath_ = path;
+    const auto it = std::find(tabs_.begin(), tabs_.end(), path);
+    if (it != tabs_.end()) tabs_.erase(it);
+    tabs_.insert(tabs_.begin(), path);
+    if (tabs_.size() > kMaxTabs) tabs_.resize(kMaxTabs);
+    QueryGit(path);
+    layoutDirty_ = true;
+}
+
+void Workbench::QueryGit(const std::wstring& path) {
+    if (path == gitRequested_) return;
+    gitRequested_ = path;
+    const uint64_t generation = ++gitGeneration_;
+    if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    auto state = gitState_;
+    std::thread([state, path, generation] {
+        GitInfo info;
+        info.key = path;
+        const auto rev = RunGit(path, L"rev-parse --show-toplevel --is-inside-work-tree");
+        const auto revLines = SplitLines(rev.text);
+        if (rev.code == 0 && revLines.size() >= 2 && Trim(revLines[1]) == L"true") {
+            info.repo = true;
+            const auto status = RunGit(path, L"status --porcelain=v1 -b");
+            for (const auto& line : SplitLines(status.text)) {
+                if (line.starts_with(L"## ")) {
+                    std::wstring branch = line.substr(3);
+                    if (const auto dots = branch.find(L"..."); dots != std::wstring::npos) branch = branch.substr(0, dots);
+                    if (const auto space = branch.find(L' '); space != std::wstring::npos) branch = branch.substr(0, space);
+                    info.branch = branch;
+                    continue;
+                }
+                if (line.size() < 4) continue;
+                std::wstring code = line.substr(0, 2);
+                code.erase(std::remove(code.begin(), code.end(), L' '), code.end());
+                if (code.empty()) code = L"?";
+                info.changes.emplace_back(std::move(code), line.substr(3));
+                if (info.changes.size() >= 8) break;
+            }
+            const auto log = RunGit(path, L"log -5 --pretty=format:\"%h %s\"");
+            info.commits = SplitLines(log.text);
+        }
+        std::lock_guard lock(state->mutex);
+        if (state->cancelled) return;
+        state->info = std::move(info);
+        state->generation = generation;
+        state->ready = true;
+    }).detach();
+}
+
+void Workbench::SyncGit() {
+    GitInfo info;
+    bool have = false;
+    {
+        std::lock_guard lock(gitState_->mutex);
+        if (gitState_->ready && gitState_->generation == gitGeneration_ && gitGeneration_ != gitApplied_) {
+            info = gitState_->info;
+            gitApplied_ = gitState_->generation;
+            have = true;
+        }
+    }
+    if (!have) return;
+    git_ = std::move(info);
+    layoutDirty_ = true;
+}
+
+void Workbench::LoadLayout() {
+    if (layoutPath_.empty()) return;
+    std::ifstream file(std::filesystem::path(layoutPath_), std::ios::binary);
+    if (!file) return;
+    std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const std::wstring text = Wide(bytes);
+    auto number = [&](const wchar_t* key) -> std::optional<float> {
+        const auto pos = text.find(std::wstring(L"\"") + key + L"\"");
+        if (pos == std::wstring::npos) return std::nullopt;
+        const auto colon = text.find(L':', pos);
+        if (colon == std::wstring::npos) return std::nullopt;
+        wchar_t* end = nullptr;
+        const float value = std::wcstof(text.c_str() + colon + 1, &end);
+        if (end == text.c_str() + colon + 1) return std::nullopt;
+        return value;
+    };
+    if (const auto value = number(L"left")) leftW_ = std::clamp(*value, 150.f, 420.f);
+    if (const auto value = number(L"right")) rightW_ = std::clamp(*value, 170.f, 460.f);
+    if (const auto value = number(L"bottom")) bottomH_ = std::clamp(*value, 90.f, 400.f);
+    const auto panels = text.find(L"\"panels\"");
+    if (panels != std::wstring::npos) {
+        const auto open = text.find(L'{', panels);
+        const auto close = text.find(L'}', open == std::wstring::npos ? panels : open);
+        if (open != std::wstring::npos && close != std::wstring::npos) {
+            const std::wstring body = text.substr(open + 1, close - open - 1);
+            size_t pos = 0;
+            while ((pos = body.find(L"\"panel.", pos)) != std::wstring::npos) {
+                const auto end = body.find(L'"', pos + 1);
+                if (end == std::wstring::npos) break;
+                const std::string id = Utf8(body.substr(pos + 1, end - pos - 1));
+                const auto colon = body.find(L':', end);
+                if (colon == std::wstring::npos) break;
+                size_t value = colon + 1;
+                while (value < body.size() && (body[value] == L' ' || body[value] == L'\t')) ++value;
+                if (body.compare(value, 4, L"true") == 0) panels_[id] = true;
+                else if (body.compare(value, 5, L"false") == 0) panels_[id] = false;
+                pos = value;
+            }
+        }
+    }
+    const auto favorites = text.find(L"\"favorites\"");
+    if (favorites != std::wstring::npos) {
+        const auto open = text.find(L'[', favorites);
+        const auto close = text.find(L']', open == std::wstring::npos ? favorites : open);
+        if (open != std::wstring::npos && close != std::wstring::npos) {
+            favorites_.clear();
+            const std::wstring body = text.substr(open + 1, close - open - 1);
+            size_t i = 0;
+            while (i < body.size()) {
+                const auto q = body.find(L'"', i);
+                if (q == std::wstring::npos) break;
+                std::wstring value;
+                size_t j = q + 1;
+                for (; j < body.size(); ++j) {
+                    if (body[j] == L'\\' && j + 1 < body.size()) {
+                        const wchar_t next = body[j + 1];
+                        if (next == L'\\' || next == L'"') { value.push_back(next); ++j; continue; }
+                        if (next == L'n') { value.push_back(L'\n'); ++j; continue; }
+                    }
+                    if (body[j] == L'"') break;
+                    value.push_back(body[j]);
+                }
+                if (!value.empty()) favorites_.push_back(value);
+                i = j + 1;
+                if (favorites_.size() >= kMaxFavorites) break;
+            }
+        }
+    }
+}
+
+void Workbench::SaveLayout() const {
+    if (layoutPath_.empty()) return;
+    std::error_code error;
+    std::filesystem::create_directories(std::filesystem::path(layoutPath_).parent_path(), error);
+    std::wstring text = L"{\n";
+    text += L"  \"left\": " + std::to_wstring(leftW_) + L",\n";
+    text += L"  \"right\": " + std::to_wstring(rightW_) + L",\n";
+    text += L"  \"bottom\": " + std::to_wstring(bottomH_) + L",\n";
+    text += L"  \"panels\": {\n";
+    size_t index = 0;
+    for (const auto& [id, visible] : panels_) {
+        text += L"    \"" + Wide(id) + L"\": " + (visible ? L"true" : L"false");
+        text += ++index < panels_.size() ? L",\n" : L"\n";
+    }
+    text += L"  },\n  \"favorites\": [";
+    for (size_t i = 0; i < favorites_.size(); ++i) {
+        std::wstring escaped;
+        for (const wchar_t ch : favorites_[i]) {
+            if (ch == L'\\' || ch == L'"') escaped.push_back(L'\\');
+            escaped.push_back(ch);
+        }
+        text += (i ? L", \"" : L"\"") + escaped + L"\"";
+    }
+    text += L"]\n}\n";
+    const std::string bytes = Utf8(text);
+    std::ofstream file(std::filesystem::path(layoutPath_), std::ios::binary | std::ios::trunc);
+    if (file) file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+void Workbench::FillOpMenu(Menu& menu) {
+    static const char* const ids[] = {"file.open", "file.rename", "file.delete", "", "folder.new", "folder.refresh",
+                                      "folder.up", "folder.address", "folder.filter", "", "file.selectAll"};
+    menu.SetCheckGlyph(0xE73E);
+    std::vector<std::string> picks;
+    const auto& all = view_.AllActions();
+    for (const char* id : ids) {
+        if (!*id) {
+            menu.AddSeparator();
+            picks.emplace_back();
+            continue;
+        }
+        const Action* action = nullptr;
+        for (const auto& candidate : all) if (candidate.id == id) { action = &candidate; break; }
+        if (!action) continue;
+        const size_t index = menu.AddItem(action->title, ShortcutLabel(action->key), 0);
+        menu.SetEnabledItem(index, action->enabled && action->enabled());
+        if (std::string_view(id) == "file.delete") menu.SetDanger(index, true);
+        picks.emplace_back(id);
+    }
+    menu.AddSeparator();
+    picks.emplace_back();
+    menu.AddToggle(L"深色主题", theme_.ColorOf("surface.base", Color{}).r < .5f);
+    picks.emplace_back("view.dark");
+    menu.AddSeparator();
+    picks.emplace_back();
+    menu.AddItem(L"退出", ShortcutLabel(shortcut::Alt | VK_F4));
+    picks.emplace_back("app.close");
+    menu.SetOnPick([this, picks = std::move(picks)](size_t i) {
+        if (i >= picks.size() || picks[i].empty()) return;
+        view_.Invoke(picks[i]);
+    });
+}
+
+void Workbench::Layout(Renderer& renderer) {
+    const Rect client = renderer.ClientRect();
+    bounds_ = client;
+    layoutDirty_ = true;
+    const float w = client.w, h = client.h;
+    const float topH = 40.f;
+    const float maxSide = std::max(160.f, w * .42f);
+    leftW_ = std::clamp(leftW_, 150.f, maxSide);
+    rightW_ = std::clamp(rightW_, 170.f, maxSide);
+    bottomH_ = std::clamp(bottomH_, 90.f, std::max(90.f, h - topH - 160.f));
+
+    leftShown_ = PanelVisible("panel.toolbox") || PanelVisible("panel.remote") || (git_.repo && PanelVisible("panel.git"));
+    rightShown_ = PanelVisible("panel.tabs") || PanelVisible("panel.quick") || PanelVisible("panel.favorites") ||
+                  PanelVisible("panel.pc") || PanelVisible("panel.network");
+    bottomShown_ = PanelVisible("panel.terminal");
+
+    const float midBottom = client.y + h - (bottomShown_ ? bottomH_ + kSideBand : 0.f);
+    const float midH = std::max(1.f, midBottom - (client.y + topH));
+    topRect_ = {client.x, client.y, w, topH};
+    const float frameX = client.x + (leftShown_ ? leftW_ + kSideBand : 0.f);
+    const float rightEdge = client.x + w - (rightShown_ ? rightW_ + kSideBand : 0.f);
+    leftRect_ = leftShown_ ? Rect{client.x, client.y + topH, leftW_, midH} : Rect{};
+    rightRect_ = rightShown_ ? Rect{client.x + w - rightW_, client.y + topH, rightW_, midH} : Rect{};
+    viewFrame_ = {frameX, client.y + topH, std::max(1.f, rightEdge - frameX), midH};
+    leftSplit_ = leftShown_ ? Rect{client.x + leftW_, client.y + topH, kSideBand, midH} : Rect{};
+    rightSplit_ = rightShown_ ? Rect{rightEdge, client.y + topH, kSideBand, midH} : Rect{};
+    bottomSplit_ = bottomShown_ ? Rect{client.x, client.y + topH + midH, w, kSideBand} : Rect{};
+    bottomRect_ = bottomShown_ ? Rect{client.x, client.y + topH + midH + kSideBand, w, bottomH_} : Rect{};
+
+    auto arrange = [&](Control& control, Rect box) {
+        control.Style();
+        control.Measure({box.w, box.h}, &renderer);
+        control.Arrange(box);
+    };
+    arrange(opMenu_, {client.x + 8, client.y + 4, 74, 32});
+    arrange(paletteButton_, {client.x + 88, client.y + 5, 112, 30});
+    arrange(btnNew_, {client.x + 208, client.y + 5, 100, 30});
+    arrange(btnRefresh_, {client.x + 312, client.y + 5, 66, 30});
+    arrange(btnRename_, {client.x + 382, client.y + 5, 78, 30});
+    arrange(btnDelete_, {client.x + 464, client.y + 5, 66, 30});
+    btnRefresh_.SetStateBit(ControlState::Disabled, !view_.ActionEnabled("folder.refresh"));
+    btnNew_.SetStateBit(ControlState::Disabled, !view_.ActionEnabled("folder.new"));
+    btnRename_.SetStateBit(ControlState::Disabled, !view_.ActionEnabled("file.rename"));
+    btnDelete_.SetStateBit(ControlState::Disabled, !view_.ActionEnabled("file.delete"));
+    const float addrX = client.x + 542;
+    addrRect_ = w > 680 ? Rect{addrX, client.y + 5, std::max(0.f, client.x + w - 12 - addrX), 30} : Rect{};
+
+    if (paletteOpen_) {
+        const float pw = std::min(520.f, std::max(240.f, w - 80.f));
+        const int shown = std::clamp(static_cast<int>(paletteItems_.size()), 1, kPaletteRows);
+        const float ph = 54.f + shown * kPaletteRowH + 28.f;
+        paletteRect_ = {client.x + (w - pw) * .5f, client.y + 84.f, pw, ph};
+        paletteInputRect_ = {paletteRect_.x + 10, paletteRect_.y + 10, pw - 20, 36};
+        arrange(paletteInput_, paletteInputRect_);
+    }
+    view_.SetFrame(viewFrame_);
+    BuildPanels();
+    layoutDirty_ = false;
+}
+
+void Workbench::BuildPanels() {
+    rows_.clear();
+    sections_.clear();
+    auto addSection = [&](float& y, float x, float w, float bottom, std::string panel, std::wstring title, bool closable) {
+        if (y + kSectionH > bottom) return false;
+        PanelSection section;
+        section.panel = std::move(panel);
+        section.title = std::move(title);
+        section.header = {x, y, w, kSectionH};
+        if (closable) {
+            PanelRow close;
+            close.type = PanelRow::Close;
+            close.rect = {x + w - 22, y + 3, 22, 22};
+            close.id = section.panel;
+            rows_.push_back(close);
+        }
+        sections_.push_back(std::move(section));
+        y += kSectionH;
+        return true;
+    };
+    auto addRow = [&](float& y, float x, float w, float bottom, PanelRow row) {
+        if (y + kRowH > bottom) return false;
+        row.rect = {x, y, w, kRowH};
+        rows_.push_back(std::move(row));
+        y += kRowH;
+        return true;
+    };
+    auto gap = [&](float& y) { y += 6.f; };
+    const auto& all = view_.AllActions();
+
+    if (leftShown_) {
+        const float x = leftRect_.x + 6, w = leftRect_.w - 12, bottom = leftRect_.B();
+        float y = leftRect_.y + 4;
+        if (PanelVisible("panel.toolbox") && addSection(y, x, w, bottom, "panel.toolbox", L"工具箱", true)) {
+            static const char* const ids[] = {"folder.new", "folder.refresh", "file.rename", "file.delete",
+                                              "file.selectAll", "folder.filter", "folder.address"};
+            for (const char* id : ids) {
+                const Action* action = nullptr;
+                for (const auto& candidate : all) if (candidate.id == id) { action = &candidate; break; }
+                if (!action) continue;
+                PanelRow row;
+                row.type = PanelRow::Action;
+                row.id = id;
+                row.text = action->title;
+                row.trailing = ShortcutLabel(action->key);
+                row.enabled = action->enabled && action->enabled();
+                if (!addRow(y, x, w, bottom, row)) break;
+            }
+            gap(y);
+        }
+        if (PanelVisible("panel.remote") && addSection(y, x, w, bottom, "panel.remote", L"远程文件", true)) {
+            PanelRow row;
+            row.type = PanelRow::Info;
+            row.text = L"SFTP 尚未接入";
+            addRow(y, x, w, bottom, row);
+            gap(y);
+        }
+        if (git_.repo && PanelVisible("panel.git")) {
+            if (addSection(y, x, w, bottom, "panel.git", L"Git 更改", false)) {
+                PanelRow branch;
+                branch.type = PanelRow::Info;
+                branch.accent = true;
+                branch.text = git_.branch.empty() ? L"(detached)" : L"\u2387 " + git_.branch;
+                addRow(y, x, w, bottom, branch);
+                int count = 0;
+                for (const auto& change : git_.changes) {
+                    if (count++ >= 6) break;
+                    PanelRow row;
+                    row.type = PanelRow::Info;
+                    row.text = change.first + L"  " + change.second;
+                    if (!addRow(y, x, w, bottom, row)) break;
+                }
+                if (git_.changes.empty()) {
+                    PanelRow clean;
+                    clean.type = PanelRow::Info;
+                    clean.text = L"工作区干净";
+                    addRow(y, x, w, bottom, clean);
+                }
+                gap(y);
+            }
+            if (addSection(y, x, w, bottom, "panel.git", L"Git 提交", true)) {
+                for (size_t i = 0; i < git_.commits.size() && i < 5; ++i) {
+                    PanelRow row;
+                    row.type = PanelRow::Info;
+                    row.text = git_.commits[i];
+                    if (!addRow(y, x, w, bottom, row)) break;
+                }
+                gap(y);
+            }
+        }
+    }
+
+    if (rightShown_) {
+        const float x = rightRect_.x + 6, w = rightRect_.w - 12, bottom = rightRect_.B();
+        float y = rightRect_.y + 4;
+        if (PanelVisible("panel.tabs") && addSection(y, x, w, bottom, "panel.tabs", L"标签", true)) {
+            for (const auto& path : tabs_) {
+                PanelRow row;
+                row.type = PanelRow::Path;
+                row.path = path;
+                row.text = LeafName(path);
+                row.strong = path == lastPath_;
+                if (!addRow(y, x, w, bottom, row)) break;
+            }
+            gap(y);
+        }
+        if (PanelVisible("panel.quick") && addSection(y, x, w, bottom, "panel.quick", L"快速访问", true)) {
+            for (const auto& [path, name] : quick_) {
+                PanelRow row;
+                row.type = PanelRow::Path;
+                row.path = path;
+                row.text = name;
+                if (!addRow(y, x, w, bottom, row)) break;
+            }
+            gap(y);
+        }
+        if (PanelVisible("panel.favorites") && addSection(y, x, w, bottom, "panel.favorites", L"收藏夹", true)) {
+            PanelRow add;
+            add.type = PanelRow::FavAdd;
+            add.text = L"＋ 收藏当前文件夹";
+            add.enabled = !lastPath_.empty();
+            addRow(y, x, w, bottom, add);
+            for (int i = 0; i < static_cast<int>(favorites_.size()); ++i) {
+                PanelRow row;
+                row.type = PanelRow::Favorite;
+                row.index = i;
+                row.path = favorites_[i];
+                row.text = LeafName(favorites_[i]);
+                row.trailing = L"✕";
+                if (!addRow(y, x, w, bottom, row)) break;
+            }
+            gap(y);
+        }
+        if (PanelVisible("panel.pc") && addSection(y, x, w, bottom, "panel.pc", L"此电脑", true)) {
+            for (const auto& [path, name] : drives_) {
+                PanelRow row;
+                row.type = PanelRow::Path;
+                row.path = path;
+                row.text = name;
+                if (!addRow(y, x, w, bottom, row)) break;
+            }
+            gap(y);
+        }
+        if (PanelVisible("panel.network") && addSection(y, x, w, bottom, "panel.network", L"网络位置", true)) {
+            PanelRow row;
+            row.type = PanelRow::Info;
+            row.text = L"网络位置尚未接入";
+            addRow(y, x, w, bottom, row);
+            gap(y);
+        }
+    }
+
+    if (bottomShown_) {
+        const float x = bottomRect_.x + 10, w = bottomRect_.w - 20, bottom = bottomRect_.B();
+        float y = bottomRect_.y + 4;
+        if (addSection(y, x, w, bottom, "panel.terminal", L"终端", true)) {
+            PanelRow prompt;
+            prompt.type = PanelRow::Info;
+            prompt.accent = true;
+            prompt.text = lastPath_.empty() ? L"PS>" : L"PS " + lastPath_ + L">";
+            addRow(y, x + 4, w - 8, bottom, prompt);
+            PanelRow note;
+            note.type = PanelRow::Info;
+            note.text = L"终端尚未接入，后续接入 ConPTY 后在此运行命令。";
+            addRow(y, x + 4, w - 8, bottom, note);
+        }
+    }
+}
+
+xgui::Control* Workbench::HitControl(xgui::Point point) {
+    if (paletteOpen_) return paletteInputRect_.Contains(point) ? &paletteInput_ : nullptr;
+    if (opMenu_.Bounds().Contains(point) && opMenu_.AcceptsPointer()) return &opMenu_;
+    for (auto* control : topButtons_)
+        if (control->Bounds().Contains(point) && control->AcceptsPointer()) return control;
+    if (viewFrame_.Contains(point)) return view_.HitTest(point);
+    return nullptr;
+}
+
+const Workbench::PanelRow* Workbench::HitRow(xgui::Point point) const {
+    for (const auto& row : rows_) {
+        if (row.type == PanelRow::Info) continue;
+        if (row.rect.Contains(point)) return &row;
+    }
+    return nullptr;
+}
+
+int Workbench::HitSplitter(xgui::Point point) const {
+    if (leftSplit_.Contains(point)) return 1;
+    if (rightSplit_.Contains(point)) return 2;
+    if (bottomSplit_.Contains(point)) return 3;
+    return 0;
+}
+
+void Workbench::ActivateRow(const PanelRow& row, float pointX) {
+    switch (row.type) {
+    case PanelRow::Action:
+        view_.Invoke(row.id);
+        layoutDirty_ = true;
+        break;
+    case PanelRow::Path:
+        if (open_) open_(row.path);
+        break;
+    case PanelRow::Favorite:
+        if (pointX >= row.rect.R() - 24) RemoveFavorite(row.index);
+        else if (open_) open_(row.path);
+        break;
+    case PanelRow::FavAdd:
+        AddFavoriteCurrent();
+        break;
+    case PanelRow::Close:
+        TogglePanel(row.id);
+        break;
+    default:
+        break;
+    }
+}
+
+void Workbench::AddFavoriteCurrent() {
+    if (lastPath_.empty()) return;
+    if (std::find(favorites_.begin(), favorites_.end(), lastPath_) != favorites_.end()) return;
+    favorites_.push_back(lastPath_);
+    if (favorites_.size() > kMaxFavorites) favorites_.erase(favorites_.begin());
+    SaveLayout();
+    layoutDirty_ = true;
+}
+
+void Workbench::RemoveFavorite(int index) {
+    if (index < 0 || index >= static_cast<int>(favorites_.size())) return;
+    favorites_.erase(favorites_.begin() + index);
+    SaveLayout();
+    layoutDirty_ = true;
+}
+
+void Workbench::OpenPalette() {
+    if (paletteOpen_) return;
+    paletteOpen_ = true;
+    paletteQuery_.clear();
+    paletteActive_ = 0;
+    paletteInput_.SetText(L"");
+    paletteInput_.SetStateBit(ControlState::Focused, true);
+    paletteItems_.clear();
+    RefreshPalette();
+    layoutDirty_ = true;
+}
+
+void Workbench::ClosePalette() {
+    if (!paletteOpen_) return;
+    paletteOpen_ = false;
+    paletteInput_.SetStateBit(ControlState::Focused, false);
+    paletteInput_.SetText(L"");
+    paletteQuery_.clear();
+    paletteItems_.clear();
+    layoutDirty_ = true;
+}
+
+void Workbench::RefreshPalette() {
+    paletteItems_.clear();
+    std::wstring query = paletteQuery_;
+    for (auto& ch : query) ch = static_cast<wchar_t>(towlower(ch));
+    for (const auto& action : view_.AllActions()) {
+        if (std::string_view(action.id).starts_with("menu.")) continue;
+        if (!query.empty()) {
+            std::wstring title = action.title;
+            for (auto& ch : title) ch = static_cast<wchar_t>(towlower(ch));
+            if (title.find(query) == std::wstring::npos) continue;
+        }
+        paletteItems_.push_back(&action);
+    }
+    paletteActive_ = std::clamp(paletteActive_, 0, std::max(0, static_cast<int>(paletteItems_.size()) - 1));
+    layoutDirty_ = true;
+}
+
+int Workbench::PaletteRowAt(xgui::Point point) const {
+    const float listY = paletteRect_.y + 54.f;
+    if (point.y < listY) return -1;
+    const int shown = std::clamp(static_cast<int>(paletteItems_.size()), 1, kPaletteRows);
+    const int row = static_cast<int>((point.y - listY) / kPaletteRowH);
+    if (row < 0 || row >= shown) return -1;
+    const int scroll = std::max(0, paletteActive_ - (shown - 1));
+    const int index = scroll + row;
+    return index < static_cast<int>(paletteItems_.size()) ? index : -1;
+}
+
+void Workbench::ExecutePaletteActive() {
+    if (paletteActive_ < 0 || paletteActive_ >= static_cast<int>(paletteItems_.size())) return;
+    const Action* action = paletteItems_[paletteActive_];
+    ClosePalette();
+    ActionRegistry::Invoke(*action);
+}
+
+xgui::Control* Workbench::HitTest(xgui::Point point) {
+    return HitControl(point);
+}
+
+bool Workbench::NeedsLayout() const {
+    return layoutDirty_ || view_.NeedsLayout();
+}
+
+void Workbench::Move(xgui::Point point) {
+    mouse_ = point;
+    if (dragKind_) {
+        if (dragKind_ == 1) leftW_ = std::clamp(dragStartSize_ + (point.x - dragStartX_), 150.f, std::max(160.f, bounds_.w * .42f));
+        else if (dragKind_ == 2) rightW_ = std::clamp(dragStartSize_ - (point.x - dragStartX_), 170.f, std::max(170.f, bounds_.w * .42f));
+        else bottomH_ = std::clamp(dragStartSize_ - (point.y - dragStartY_), 90.f, std::max(90.f, bounds_.h - 40.f - 160.f));
+        layoutDirty_ = true;
+        return;
+    }
+    if (pressedCtl_) {
+        pressedCtl_->OnPointerMove(point);
+        return;
+    }
+    if (viewPressed_) {
+        view_.Move(point);
+        return;
+    }
+    if (paletteOpen_) {
+        if (paletteInputRect_.Contains(point)) paletteInput_.OnPointerMove(point);
+        return;
+    }
+    Control* target = nullptr;
+    if (opMenu_.Bounds().Contains(point) && opMenu_.AcceptsPointer()) target = &opMenu_;
+    else {
+        for (auto* control : topButtons_)
+            if (control->Bounds().Contains(point) && control->AcceptsPointer()) { target = control; break; }
+    }
+    if (hoverCtl_ != target) {
+        if (hoverCtl_) {
+            hoverCtl_->SetStateBit(ControlState::Hovered, false);
+            hoverCtl_->OnPointerLeave();
+        }
+        hoverCtl_ = target;
+        if (hoverCtl_) hoverCtl_->SetStateBit(ControlState::Hovered, true);
+        layoutDirty_ = true;
+    }
+    if (target) {
+        target->OnPointerMove(point);
+        view_.Move({-1, -1});
+        return;
+    }
+    if (viewFrame_.Contains(point)) {
+        view_.Move(point);
+    } else {
+        view_.Move({-1, -1});
+    }
+    std::wstring key;
+    if (const auto* row = HitRow(point)) key = std::to_wstring(row->type) + L"|" + Wide(row->id) + L"|" + row->path + L"|" +
+                                             std::to_wstring(row->index) + L"|" + std::to_wstring(static_cast<int>(row->rect.y));
+    const int split = HitSplitter(point);
+    if (key != hotKey_ || split != hotSplit_) {
+        hotKey_ = std::move(key);
+        hotSplit_ = split;
+        layoutDirty_ = true;
+    }
+}
+
+void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
+    mouse_ = point;
+    if (paletteOpen_) {
+        if (paletteRect_.Contains(point)) {
+            if (paletteInputRect_.Contains(point)) {
+                paletteInput_.OnPointerDown(point);
+                return;
+            }
+            const int index = PaletteRowAt(point);
+            if (index >= 0) {
+                paletteActive_ = index;
+                ExecutePaletteActive();
+            }
+            return;
+        }
+        ClosePalette();
+        return;
+    }
+    if (const int kind = HitSplitter(point)) {
+        dragKind_ = kind;
+        dragStartX_ = point.x;
+        dragStartY_ = point.y;
+        dragStartSize_ = kind == 1 ? leftW_ : kind == 2 ? rightW_ : bottomH_;
+        layoutDirty_ = true;
+        return;
+    }
+    if (const auto* row = HitRow(point)) {
+        pressedRow_ = true;
+        pressedRowData_ = *row;
+        pressedRowPoint_ = point;
+        layoutDirty_ = true;
+        return;
+    }
+    if (viewFrame_.Contains(point)) {
+        viewPressed_ = true;
+        view_.Press(point, doubleClick, modifiers);
+        return;
+    }
+    if (auto* control = HitControl(point)) {
+        pressedCtl_ = control;
+        control->SetStateBit(ControlState::Pressed, true);
+        control->OnPointerDown(point);
+        layoutDirty_ = true;
+    }
+}
+
+void Workbench::Release(xgui::Point point) {
+    if (dragKind_) {
+        dragKind_ = 0;
+        SaveLayout();
+        layoutDirty_ = true;
+        return;
+    }
+    if (pressedCtl_) {
+        auto* control = pressedCtl_;
+        pressedCtl_ = nullptr;
+        control->SetStateBit(ControlState::Pressed, false);
+        control->OnPointerUp(point);
+        if (control == HitControl(point) && control != &opMenu_ && control != &paletteInput_)
+            control->OnActivate();
+        layoutDirty_ = true;
+        return;
+    }
+    if (pressedRow_) {
+        const auto row = pressedRowData_;
+        pressedRow_ = false;
+        const auto* hit = HitRow(point);
+        const std::wstring keyOfRow = std::to_wstring(row.type) + L"|" + Wide(row.id) + L"|" + row.path + L"|" +
+                                      std::to_wstring(row.index) + L"|" + std::to_wstring(static_cast<int>(row.rect.y));
+        const std::wstring keyOfHit = hit ? std::to_wstring(hit->type) + L"|" + Wide(hit->id) + L"|" + hit->path + L"|" +
+                                                 std::to_wstring(hit->index) + L"|" + std::to_wstring(static_cast<int>(hit->rect.y))
+                                           : std::wstring();
+        if (hit && keyOfHit == keyOfRow) ActivateRow(row, point.x);
+        layoutDirty_ = true;
+        return;
+    }
+    if (viewPressed_) {
+        viewPressed_ = false;
+        view_.Release(point);
+    }
+}
+
+void Workbench::CancelPointer() {
+    if (dragKind_) {
+        dragKind_ = 0;
+        layoutDirty_ = true;
+    }
+    if (pressedCtl_) {
+        pressedCtl_->SetStateBit(ControlState::Pressed, false);
+        pressedCtl_ = nullptr;
+    }
+    pressedRow_ = false;
+    if (viewPressed_) {
+        viewPressed_ = false;
+        view_.CancelPointer();
+        return;
+    }
+    view_.CancelPointer();
+}
+
+bool Workbench::ContextMenu(std::optional<xgui::Point> point) {
+    if (paletteOpen_) return true;
+    if (!point) return view_.ContextMenu();
+    if (!viewFrame_.Contains(*point)) return true;
+    return view_.ContextMenu(point);
+}
+
+void Workbench::Blur() {
+    if (paletteOpen_) ClosePalette();
+    view_.Blur();
+}
+
+bool Workbench::Wheel(xgui::Point point, float steps) {
+    if (paletteOpen_) return true;
+    if (leftRect_.Contains(point) || rightRect_.Contains(point) || bottomRect_.Contains(point)) return true;
+    return view_.Wheel(point, steps);
+}
+
+int Workbench::Cursor() const {
+    if (dragKind_ || hotSplit_) return 0;
+    if (paletteOpen_) return paletteInputRect_.Contains(mouse_) ? 2 : 0;
+    if (hoverCtl_) return hoverCtl_->CursorKind();
+    if (viewFrame_.Contains(mouse_)) return view_.Cursor();
+    return hotKey_.empty() ? 0 : 1;
+}
+
+bool Workbench::KeyDown(int key, int modifiers) {
+    if (paletteOpen_) {
+        if (key == VK_ESCAPE) {
+            ClosePalette();
+            return true;
+        }
+        if (key == VK_RETURN) {
+            ExecutePaletteActive();
+            return true;
+        }
+        if (key == VK_UP || key == VK_DOWN) {
+            if (!paletteItems_.empty()) {
+                paletteActive_ = std::clamp(paletteActive_ + (key == VK_DOWN ? 1 : -1), 0, static_cast<int>(paletteItems_.size()) - 1);
+                layoutDirty_ = true;
+            }
+            return true;
+        }
+        paletteInput_.OnKeyDown(key);
+        layoutDirty_ = true;
+        return true;
+    }
+    const int combo = shortcut::Ctrl | shortcut::Shift;
+    if (key == 'P' && (modifiers & (shortcut::Ctrl | shortcut::Shift | shortcut::Alt)) == combo) {
+        OpenPalette();
+        return true;
+    }
+    return view_.KeyDown(key, modifiers);
+}
+
+void Workbench::Char(wchar_t ch) {
+    if (paletteOpen_) {
+        paletteInput_.OnChar(ch);
+        layoutDirty_ = true;
+        return;
+    }
+    view_.Char(ch);
+}
+
+xgui::Input* Workbench::FocusedInput() {
+    if (paletteOpen_) return &paletteInput_;
+    return view_.FocusedInput();
+}
+
+xgui::Rect Workbench::Tick(float seconds) {
+    xgui::Rect dirty = view_.Tick(seconds);
+    for (auto* control : controls_) {
+        const bool animated = control->TickAnimation(seconds);
+        if (control->Tick(seconds) || animated) dirty = dirty.Union(control->Bounds().Inflate(3));
+    }
+    SyncGit();
+    if (layoutDirty_) dirty = bounds_;
+    return dirty;
+}
+
+void Workbench::Draw(Renderer& renderer, xgui::Rect dirty) {
+    Layout(renderer);
+    draw_.Reset();
+    Paint(renderer);
+    xgui::PopupHost::Instance().Paint(renderer, draw_);
+    renderer.Draw(draw_, dirty);
+}
+
+void Workbench::Paint(Renderer& renderer) {
+    const auto base = theme_.ColorOf("surface.base", Color{});
+    const auto card = theme_.ColorOf("surface.card", Color{});
+    const auto line = theme_.ColorOf("stroke.subtle", Color{});
+    draw_.FillRect(bounds_, base);
+    PaintTopBar(renderer);
+    if (leftShown_) draw_.FillRect(leftRect_, base);
+    if (rightShown_) draw_.FillRect(rightRect_, base);
+    if (bottomShown_) {
+        draw_.FillRound(bottomRect_, 4, card);
+        draw_.StrokeRound(bottomRect_, 4, 1, line);
+    }
+    view_.Paint(renderer, draw_, bounds_);
+    if (leftShown_) draw_.FillRect(leftSplit_, base);
+    if (rightShown_) draw_.FillRect(rightSplit_, base);
+    for (const auto& section : sections_) PaintSectionTitle(renderer, section);
+    for (const auto& row : rows_) PaintRow(renderer, row);
+    if (bottomShown_) {
+        const float y = bottomSplit_.y + kSideBand * .5f;
+        draw_.FillRect({bottomSplit_.x, y, bottomSplit_.w, 1}, base);
+    }
+    PaintSplitter(renderer, 1, leftSplit_);
+    PaintSplitter(renderer, 2, rightSplit_);
+    PaintSplitter(renderer, 3, bottomSplit_);
+    if (paletteOpen_) PaintPalette(renderer);
+}
+
+void Workbench::PaintTopBar(Renderer& renderer) {
+    const auto card = theme_.ColorOf("surface.card", Color{});
+    const auto base = theme_.ColorOf("surface.base", Color{});
+    const auto line = theme_.ColorOf("stroke.subtle", Color{});
+    const auto text = theme_.ColorOf("text.secondary", Color{});
+    draw_.FillRect(topRect_, card);
+    draw_.FillRect({topRect_.x, topRect_.B() - 1, topRect_.w, 1}, line);
+    opMenu_.Paint(renderer, draw_, opMenu_.Style());
+    for (auto* control : topButtons_) control->Paint(renderer, draw_, control->Style());
+    if (!addrRect_.Empty()) {
+        draw_.FillRound(addrRect_, 4, base);
+        draw_.StrokeRound(addrRect_, 4, 1, line);
+        if (!lastPath_.empty()) {
+            TextSpec spec;
+            spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+            spec.size = 12;
+            spec.ellipsis = true;
+            const float maxWidth = std::max(1.f, addrRect_.w - 20);
+            const auto id = renderer.AddText(lastPath_, spec, maxWidth);
+            draw_.Text(id, {addrRect_.x + 10, addrRect_.y + 6, maxWidth, 18}, text);
+        }
+    }
+}
+
+void Workbench::PaintSectionTitle(Renderer& renderer, const PanelSection& section) {
+    TextSpec spec;
+    spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+    spec.size = 12;
+    spec.weight = 600;
+    spec.ellipsis = true;
+    const auto color = theme_.ColorOf("text.secondary", Color{});
+    const auto id = renderer.AddText(section.title, spec, std::max(1.f, section.header.w - 30));
+    draw_.Text(id, {section.header.x + 4, section.header.y + 5, std::max(1.f, section.header.w - 30), 18}, color);
+}
+
+void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
+    const auto primary = theme_.ColorOf("text.primary", Color{});
+    const auto secondary = theme_.ColorOf("text.secondary", Color{});
+    const auto tertiary = theme_.ColorOf("text.tertiary", Color{});
+    const auto disabled = theme_.ColorOf("text.disabled", Color{});
+    const auto accent = theme_.ColorOf("surface.accent", Color{});
+    const auto hover = theme_.ColorOf("item.hover", Color{});
+    const auto line = theme_.ColorOf("stroke.subtle", Color{});
+    const std::wstring key = std::to_wstring(row.type) + L"|" + Wide(row.id) + L"|" + row.path + L"|" +
+                             std::to_wstring(row.index) + L"|" + std::to_wstring(static_cast<int>(row.rect.y));
+    const bool hot = row.type != PanelRow::Info && !hotKey_.empty() && key == hotKey_;
+    const bool pressed = pressedRow_ && hot && mouse_.x >= row.rect.x && mouse_.x < row.rect.R();
+    TextSpec spec;
+    spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+    spec.size = 12;
+    spec.ellipsis = true;
+    if (row.type == PanelRow::Close) {
+        if (hot) draw_.FillRound(row.rect, 4, hover);
+        spec.align = 1;
+        spec.size = 11;
+        const auto id = renderer.AddText(L"✕", spec, row.rect.w);
+        draw_.Text(id, row.rect, hot ? primary : tertiary);
+        return;
+    }
+    if (hot) draw_.FillRound({row.rect.x, row.rect.y + 1, row.rect.w, row.rect.h - 2}, 4, pressed ? line : hover);
+    if (row.strong) draw_.FillRound({row.rect.x, row.rect.y + 1, row.rect.w, row.rect.h - 2}, 4, accent.WithAlpha(.12f));
+    Color fg = row.type == PanelRow::Info ? secondary : primary;
+    if (row.accent) fg = accent;
+    if (!row.enabled) fg = disabled;
+    const float trailW = row.trailing.empty() ? 0.f : 64.f;
+    const float textW = std::max(1.f, row.rect.w - 16 - trailW);
+    const auto id = renderer.AddText(row.text, spec, textW);
+    draw_.Text(id, {row.rect.x + 8, row.rect.y + 3, textW, 19}, fg);
+    if (!row.trailing.empty()) {
+        const bool removeButton = row.type == PanelRow::Favorite;
+        Color trailColor = row.type == PanelRow::Action ? tertiary : tertiary;
+        if (removeButton && hot && mouse_.x >= row.rect.R() - 24) trailColor = accent;
+        if (row.type == PanelRow::Action || row.type == PanelRow::Favorite) spec.size = 11;
+        spec.align = 2;
+        const float tw = removeButton ? 28.f : 60.f;
+        const auto tid = renderer.AddText(row.trailing, spec, tw);
+        if (removeButton && hot && mouse_.x >= row.rect.R() - 24)
+            draw_.FillRound({row.rect.R() - 24, row.rect.y + 2, 22, row.rect.h - 4}, 4, hover);
+        draw_.Text(tid, {row.rect.R() - 8 - tw, row.rect.y + (row.type == PanelRow::Favorite ? 4.f : 5.f), tw, 18}, trailColor);
+    }
+}
+
+void Workbench::PaintSplitter(Renderer&, int kind, const xgui::Rect& rect) {
+    if (rect.Empty()) return;
+    const bool active = dragKind_ == kind;
+    const bool hot = hotSplit_ == kind;
+    const auto accent = theme_.ColorOf("surface.accent", Color{});
+    const auto line = theme_.ColorOf("stroke.subtle", Color{});
+    if (active || hot) draw_.FillRect(rect, accent.WithAlpha(active ? .24f : .14f));
+    const Color handle = (active || hot) ? accent : theme_.ColorOf("text.tertiary", Color{}).WithAlpha(.6f);
+    if (kind == 3) {
+        draw_.FillRound({rect.CX() - 22, rect.CY() - 1.5f, 44, 3}, 1.5f, handle);
+        draw_.FillRect({rect.x, rect.y, rect.w, 1}, line);
+    } else {
+        draw_.FillRound({rect.CX() - 1.5f, rect.CY() - 22, 3, 44}, 1.5f, handle);
+        if (kind == 1) draw_.FillRect({rect.x, rect.y, 1, rect.h}, line);
+        else draw_.FillRect({rect.R() - 1, rect.y, 1, rect.h}, line);
+    }
+}
+
+void Workbench::PaintPalette(Renderer& renderer) {
+    const auto accent = theme_.ColorOf("surface.accent", Color{});
+    const auto overlay = theme_.ColorOf("surface.overlay", Color{});
+    const auto line = theme_.ColorOf("stroke.subtle", Color{});
+    const auto primary = theme_.ColorOf("text.primary", Color{});
+    const auto tertiary = theme_.ColorOf("text.tertiary", Color{});
+    const auto disabled = theme_.ColorOf("text.disabled", Color{});
+    draw_.FillRect(bounds_, Color::Black(.28f));
+    draw_.FillRound({paletteRect_.x, paletteRect_.y + 2, paletteRect_.w, paletteRect_.h}, 8, Color::Black(.14f));
+    draw_.FillRound(paletteRect_, 8, overlay);
+    draw_.StrokeRound(paletteRect_, 8, 1, line);
+    paletteInput_.Paint(renderer, draw_, paletteInput_.Style());
+    const float listY = paletteRect_.y + 54.f;
+    const int shown = std::clamp(static_cast<int>(paletteItems_.size()), 1, kPaletteRows);
+    const int scroll = std::max(0, paletteActive_ - (shown - 1));
+    const std::wstring family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+    draw_.PushClip({paletteRect_.x + 4, listY, paletteRect_.w - 8, shown * kPaletteRowH});
+    for (int r = 0; r < shown; ++r) {
+        const int index = scroll + r;
+        if (index >= static_cast<int>(paletteItems_.size())) break;
+        const auto& action = *paletteItems_[index];
+        const Rect row{paletteRect_.x + 6, listY + r * kPaletteRowH, paletteRect_.w - 12, kPaletteRowH - 2};
+        if (index == paletteActive_) {
+            draw_.FillRound(row, 4, accent.WithAlpha(.12f));
+            draw_.FillRound({row.x, row.y + 4, 3, row.h - 8}, 1.5f, accent);
+        }
+        const bool enabled = action.enabled && action.enabled();
+        TextSpec spec;
+        spec.family = family;
+        spec.size = 13;
+        spec.ellipsis = true;
+        const auto id = renderer.AddText(action.title, spec, std::max(1.f, row.w - 130));
+        draw_.Text(id, {row.x + 12, row.y + 5, std::max(1.f, row.w - 130), 20}, enabled ? primary : disabled);
+        const std::wstring shortcut = ShortcutLabel(action.key);
+        if (!shortcut.empty()) {
+            spec.size = 11;
+            spec.align = 2;
+            const auto sid = renderer.AddText(shortcut, spec, 104);
+            draw_.Text(sid, {row.R() - 114, row.y + 6, 100, 18}, tertiary);
+        }
+    }
+    draw_.PopClip();
+    TextSpec foot;
+    foot.family = family;
+    foot.size = 11;
+    const auto hint = renderer.AddText(L"↑↓ 选择   Enter 执行   Esc 关闭", foot, paletteRect_.w - 24);
+    draw_.Text(hint, {paletteRect_.x + 12, paletteRect_.B() - 22, paletteRect_.w - 24, 16}, tertiary);
+}
+
+}

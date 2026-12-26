@@ -39,12 +39,13 @@ add_library(filedeck_lib STATIC
     src/main/LocalDirectory.cpp
     src/main/ShellMenu.cpp
     src/ui/FileMenu.cpp
-    src/ui/FileView.cpp)
+    src/ui/FileView.cpp
+    src/ui/Workbench.cpp)
 target_include_directories(filedeck_lib PUBLIC src)
 target_compile_features(filedeck_lib PUBLIC cxx_std_20)
 target_compile_definitions(filedeck_lib PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(filedeck_lib PUBLIC /utf-8 /permissive- /W4)
-target_link_libraries(filedeck_lib PUBLIC XGCORE::xgcore XGUI::xgui XGUI::fluent2)
+target_link_libraries(filedeck_lib PUBLIC XGCORE::xgcore XGUI::xgui XGUI::fluent2 shell32 ole32)
 
 add_executable(FileDeck WIN32 src/main/Main.cpp)
 target_link_libraries(FileDeck PRIVATE filedeck_lib imm32)
@@ -73,7 +74,8 @@ if(BUILD_TESTING)
     add_test(NAME ui.context COMMAND FileDeckTests context)
     add_test(NAME ui.marquee COMMAND FileDeckTests marquee)
     add_test(NAME ui.offscreen COMMAND FileDeckTests offscreen)
+    add_test(NAME ui.workbench COMMAND FileDeckTests workbench)
     add_test(NAME ui.composition COMMAND FileDeckTests composition)
     set_tests_properties(core.local core.operations core.shellmenu ui.navigation ui.operations ui.context
-                         ui.marquee ui.offscreen ui.composition PROPERTIES TIMEOUT 30)
+                         ui.marquee ui.offscreen ui.workbench ui.composition PROPERTIES TIMEOUT 30)
 endif()
