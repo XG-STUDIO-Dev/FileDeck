@@ -1797,11 +1797,8 @@ void Workbench::PaintCaption(Renderer& renderer) {
                 draw_.StrokeRound({cx - 4.5f, cy - 4.5f, 9.f, 9.f}, 0.f, 1.f, glyph);
             }
         } else {
-            TextSpec closeSpec;
-            closeSpec.family = L"Segoe UI";
-            closeSpec.size = 13;
-            closeSpec.align = 1;
-            draw_.Text(renderer.AddText(L"\u00d7", closeSpec, 46), r, glyph);
+            draw_.Line({cx - 4.5f, cy - 4.5f}, {cx + 4.5f, cy + 4.5f}, 1.3f, glyph);
+            draw_.Line({cx + 4.5f, cy - 4.5f}, {cx - 4.5f, cy + 4.5f}, 1.3f, glyph);
         }
     }
 }

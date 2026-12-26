@@ -476,6 +476,17 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (msg == WM_NCCALCSIZE && wp) return 0;
     auto* window = reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCLBUTTONDOWN || msg == WM_NCLBUTTONUP) {
+        const bool captionBtn = wp == HTMINBUTTON || wp == HTMAXBUTTON || wp == HTCLOSE;
+        if (captionBtn) {
+            if (msg == WM_NCLBUTTONUP && window) {
+                if (wp == HTMINBUTTON) ShowWindow(hwnd, SW_MINIMIZE);
+                else if (wp == HTMAXBUTTON) ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+                else PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            return 0;
+        }
+    }
     if (msg == WM_NCHITTEST) {
         if (!window) return DefWindowProcW(hwnd, msg, wp, lp);
         const int hit = window->HitTestFrame(lp);
