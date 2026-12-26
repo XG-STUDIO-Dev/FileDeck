@@ -9,6 +9,8 @@
 
 namespace filedeck {
 
+struct TerminalTestAccess;
+
 // 底部终端面板：ConPTY 会话接到 libvterm，屏幕网格按主题配色自绘。
 // 输入经 libvterm 键盘层编码成 VT 序列，不手写转义表。
 class TerminalPanel {
@@ -38,6 +40,19 @@ public:
     bool Char(wchar_t ch);
     bool Paste(const std::wstring& text);
     bool Wheel(float steps);
+    void ScrollLines(int lines);
+    bool Tick(float dt);
+    bool ConsumeDirty();
+
+    bool PointerDown(const xgui::Point& p, bool doubleClick = false);
+    bool PointerMove(const xgui::Point& p);
+    void PointerUp(const xgui::Point& p);
+    void CancelPointer();
+
+    bool HasSelection() const;
+    void ClearSelection();
+    std::wstring SelectedText() const;
+    bool CopySelection();
 
     void Paint(xgui::Renderer& renderer, xgui::DrawList& dl);
     int Rows() const;
@@ -47,6 +62,14 @@ public:
     std::wstring StatusText() const;
 
 private:
+    friend struct TerminalTestAccess;
+    void SeedOffscreenTest(xgui::Renderer& renderer, const xgui::Rect& r, int lineCount);
+    float TestCellWidth() const;
+    float TestCellHeight() const;
+    size_t TestHistorySize() const;
+    xgui::Rect TestThumbRect() const;
+    void SetTestRunning(bool r);
+
     bool focused_ = false;
     std::wstring cwd_;
     struct Impl;

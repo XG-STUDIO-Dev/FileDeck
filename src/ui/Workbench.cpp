@@ -1005,6 +1005,10 @@ void Workbench::Move(xgui::Point point) {
         layoutDirty_ = true;
         return;
     }
+    if (termMouse_) {
+        terminal_.PointerMove(point);
+        return;
+    }
     if (pressedCtl_) {
         pressedCtl_->OnPointerMove(point);
         return;
@@ -1048,6 +1052,7 @@ void Workbench::Move(xgui::Point point) {
     } else {
         view_.Move({-1, -1});
     }
+    if (bottomShown_ && terminalRect_.Contains(point)) terminal_.PointerMove(point);
     std::wstring key;
     if (const auto* row = HitRow(point)) key = std::to_wstring(row->type) + L"|" + Wide(row->id) + L"|" + row->path + L"|" +
                                              std::to_wstring(row->index) + L"|" + std::to_wstring(static_cast<int>(row->rect.y));
@@ -1119,6 +1124,8 @@ void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
         if (terminal_.Started() && !terminal_.Running()) terminal_.Restart();
         termFocused_ = true;
         terminal_.SetFocused(true);
+        terminal_.PointerDown(point, doubleClick);
+        termMouse_ = true;
         layoutDirty_ = true;
         return;
     }
@@ -1136,6 +1143,11 @@ void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
 }
 
 void Workbench::Release(xgui::Point point) {
+    if (termMouse_) {
+        termMouse_ = false;
+        terminal_.PointerUp(point);
+        return;
+    }
     if (dragKind_) {
         dragKind_ = 0;
         SaveLayout();
@@ -1176,6 +1188,10 @@ void Workbench::Release(xgui::Point point) {
 }
 
 void Workbench::CancelPointer() {
+    if (termMouse_) {
+        termMouse_ = false;
+        terminal_.CancelPointer();
+    }
     if (dragKind_) {
         dragKind_ = 0;
         layoutDirty_ = true;
@@ -1195,12 +1211,27 @@ void Workbench::CancelPointer() {
 
 bool Workbench::ContextMenu(std::optional<xgui::Point> point) {
     if (paletteOpen_) return true;
+    if (point && bottomShown_ && terminalRect_.Contains(*point)) {
+        termFocused_ = true;
+        terminal_.SetFocused(true);
+        if (terminal_.HasSelection()) {
+            if (terminal_.CopySelection()) terminal_.ClearSelection();
+        } else {
+            PasteClipboardToTerminal();
+        }
+        layoutDirty_ = true;
+        return true;
+    }
     if (!point) return view_.ContextMenu();
     if (!viewFrame_.Contains(*point)) return true;
     return view_.ContextMenu(point);
 }
 
 void Workbench::Blur() {
+    if (termMouse_) {
+        termMouse_ = false;
+        terminal_.CancelPointer();
+    }
     if (paletteOpen_) ClosePalette();
     if (remoteOpen_) CloseRemoteDialog();
     termFocused_ = false;
@@ -1269,8 +1300,19 @@ bool Workbench::KeyDown(int key, int modifiers) {
         return true;
     }
     if (termFocused_ && bottomShown_) {
-        if (key == 'V' && (modifiers & (shortcut::Ctrl | shortcut::Shift | shortcut::Alt)) == shortcut::Ctrl) {
+        const int km = modifiers & (shortcut::Ctrl | shortcut::Shift | shortcut::Alt);
+        if (key == 'C' && (km == shortcut::Ctrl || km == (shortcut::Ctrl | shortcut::Shift)) && terminal_.HasSelection()) {
+            terminal_.CopySelection();
+            terminal_.ClearSelection();
+            return true;
+        }
+        if ((key == 'V' && (km == shortcut::Ctrl || km == (shortcut::Ctrl | shortcut::Shift))) ||
+            (key == VK_INSERT && km == shortcut::Shift)) {
             PasteClipboardToTerminal();
+            return true;
+        }
+        if (key == VK_ESCAPE && terminal_.HasSelection()) {
+            terminal_.ClearSelection();
             return true;
         }
         terminal_.KeyDown(key, modifiers);
@@ -1324,7 +1366,10 @@ xgui::Rect Workbench::Tick(float seconds) {
         if (control->Tick(seconds) || animated) dirty = dirty.Union(control->Bounds().Inflate(3));
     }
     SyncGit();
-    if (terminal_.Poll() && bottomShown_) dirty = dirty.Union(bottomRect_);
+    terminal_.Poll();
+    const bool termAnim = terminal_.Tick(seconds);
+    const bool termDirty = terminal_.ConsumeDirty();
+    if ((termAnim || termDirty) && bottomShown_) dirty = dirty.Union(bottomRect_);
     if (layoutDirty_) dirty = bounds_;
     return dirty;
 }

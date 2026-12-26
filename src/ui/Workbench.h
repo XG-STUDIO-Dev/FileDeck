@@ -153,6 +153,7 @@ private:
     xgui::Rect leftSplit_, rightSplit_, bottomSplit_;
     xgui::Rect terminalRect_;
     bool termFocused_ = false;
+    bool termMouse_ = false;
     bool leftShown_ = true, rightShown_ = true, bottomShown_ = true;
     bool layoutDirty_ = true;
     float leftW_ = 208.f, rightW_ = 248.f, bottomH_ = 152.f;

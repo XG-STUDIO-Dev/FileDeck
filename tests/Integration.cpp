@@ -1432,6 +1432,140 @@ void TestComposition() {
 
 }
 
+namespace filedeck {
+
+struct TerminalTestAccess {
+    static void Seed(TerminalPanel& panel, xgui::Renderer& renderer, const xgui::Rect& r, int lineCount) {
+        panel.SeedOffscreenTest(renderer, r, lineCount);
+    }
+    static float CellW(TerminalPanel& p) { return p.TestCellWidth(); }
+    static float CellH(TerminalPanel& p) { return p.TestCellHeight(); }
+    static size_t HistorySize(TerminalPanel& p) { return p.TestHistorySize(); }
+    static xgui::Rect ThumbRect(TerminalPanel& p) { return p.TestThumbRect(); }
+    static void SetRunning(TerminalPanel& p, bool r) { p.SetTestRunning(r); }
+};
+
+}
+
+namespace {
+
+std::wstring ReadClipboardText() {
+    std::wstring out;
+    if (!OpenClipboard(nullptr)) return out;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        if (const auto* p = static_cast<const wchar_t*>(GlobalLock(h))) {
+            out = p;
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return out;
+}
+
+void TestTerminalUi() {
+    auto& popups = xgui::PopupHost::Instance();
+    popups.CloseAll();
+    popups.Tick(.5f);
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(1320, 800), "terminal ui offscreen renderer");
+    popups.Attach(&renderer, renderer.ClientRect());
+
+    const std::wstring prevClipboard = ReadClipboardText();
+    const auto layout = std::filesystem::temp_directory_path() / L"filedeck-termui-test" / L"layout.json";
+    std::error_code ignored;
+    std::filesystem::remove(layout, ignored);
+
+    Workbench workbench([](std::wstring) {}, {}, {}, layout.wstring());
+    auto listing = std::make_shared<Listing>();
+    listing->path = L"C:\\Projects\\Anvil";
+    listing->complete = true;
+    listing->rows.push_back(std::make_shared<Entry>(L"alpha.txt", 10, false));
+    workbench.Show(listing);
+    auto drawFull = [&]() { workbench.Draw(renderer, renderer.ClientRect()); };
+    drawFull();
+
+    auto& term = workbench.Terminal();
+    const xgui::Rect t = workbench.TerminalRect();
+    Check(t.w > 100.f && t.h > 60.f, "terminal rect ready");
+    TerminalTestAccess::Seed(term, renderer, t, 60);
+    drawFull();
+    Check(TerminalTestAccess::HistorySize(term) > 20, "scrollback history populated");
+    Check(!TerminalTestAccess::ThumbRect(term).Empty(), "scrollbar thumb visible when history exists");
+    for (int i = 0; i < 5; ++i) workbench.Tick(.016f);
+    term.ConsumeDirty();
+
+    // 滚轮改变偏移后 Workbench::Tick 必须吐出非空脏区，否则 WM_TIMER 会停表导致“卡住不刷”
+    const float originX = t.x + 8.f;
+    const float originY = t.y + 6.f;
+    const float cellW = TerminalTestAccess::CellW(term);
+    const float cellH = TerminalTestAccess::CellH(term);
+    Check(workbench.Wheel({t.x + t.w * .5f, t.y + t.h * .5f}, .25f), "fractional wheel accepted");
+    Check(term.ScrollOffset() > 0, "fractional wheel accumulates to non-zero target");
+    Check(!workbench.Tick(.016f).Empty(), "wheel produces repaint dirty without shell output");
+    for (int i = 0; i < 80; ++i) {
+        workbench.Tick(.016f);
+        drawFull();
+    }
+    Check(term.ScrollOffset() > 0 && std::abs(term.ScrollOffset()) < 100, "smooth scroll converges");
+
+    // 拖动右侧滚动条滑块：松手后视口偏移保持变化
+    xgui::Rect thumb = TerminalTestAccess::ThumbRect(term);
+    const int beforeDrag = term.ScrollOffset();
+    TerminalTestAccess::SetRunning(term, true);
+    workbench.Press({thumb.x + thumb.w * .5f, thumb.y + 4.f}, false);
+    workbench.Move({thumb.x + thumb.w * .5f, thumb.y - 36.f});
+    workbench.Release({thumb.x + thumb.w * .5f, thumb.y - 36.f});
+    Check(term.ScrollOffset() > beforeDrag, "scrollbar thumb drag scrolls back");
+    for (int i = 0; i < 30; ++i) {
+        workbench.Tick(.016f);
+        drawFull();
+    }
+
+    // 回到底部后鼠标拖拽选中屏幕第 1~2 行，Ctrl+C 写入剪贴板并清除高亮
+    Check(workbench.Wheel({t.x + t.w * .5f, t.y + t.h * .5f}, -200.f), "wheel down to bottom");
+    for (int i = 0; i < 80; ++i) {
+        workbench.Tick(.016f);
+        drawFull();
+    }
+    Check(term.ScrollOffset() == 0, "returned to live bottom");
+
+    const xgui::Point selA{originX + .5f * cellW, originY + 1.5f * cellH};
+    const xgui::Point selB{originX + 12.f * cellW, originY + 2.5f * cellH};
+    TerminalTestAccess::SetRunning(term, true);
+    workbench.Press(selA, false);
+    workbench.Move(selB);
+    workbench.Release(selB);
+    Check(term.HasSelection(), "drag creates text selection");
+    const std::wstring selected = term.SelectedText();
+    Check(selected.find(L"line-") != std::wstring::npos && selected.find(L"\r\n") != std::wstring::npos,
+          "selected text spans multiple lines");
+    drawFull();
+    renderer.SavePng(L"workbench-terminal-ui.png");
+
+    workbench.KeyDown('C', shortcut::Ctrl);
+    Check(!term.HasSelection(), "Ctrl+C clears selection highlight");
+    Check(ReadClipboardText() == selected, "Ctrl+C copies selection to clipboard");
+
+    // 右键有选区时复制
+    TerminalTestAccess::SetRunning(term, true);
+    workbench.Press(selA, false);
+    workbench.Move(selB);
+    workbench.Release(selB);
+    Check(term.HasSelection(), "second drag selection");
+    const std::wstring selected2 = term.SelectedText();
+    Check(workbench.ContextMenu(selB), "right click handled by terminal");
+    Check(ReadClipboardText() == selected2, "right click copies selection");
+
+    std::filesystem::remove_all(layout.parent_path(), ignored);
+    if (!prevClipboard.empty() && OpenClipboard(nullptr)) {
+        EmptyClipboard();
+        CloseClipboard();
+    }
+    popups.CloseAll();
+}
+
+}
+
 int main(int argc, char** argv) {
     if (argc != 2 || FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
     int result = 0;
@@ -1450,6 +1584,7 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "remote") TestRemote();
         else if (std::string_view(argv[1]) == "composition") TestComposition();
         else if (std::string_view(argv[1]) == "dirty") TestDirty();
+        else if (std::string_view(argv[1]) == "terminal-ui") TestTerminalUi();
         else result = 1;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "%s\n", ex.what());

@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cwchar>
+#include <cstring>
 #include <deque>
 #include <string_view>
 #include <unordered_map>
@@ -28,6 +29,7 @@ using namespace xgui;
 constexpr size_t kMaxHistory = 2000;
 constexpr float kPadX = 8.f;
 constexpr float kPadY = 6.f;
+constexpr float kScrollbarW = 16.f;
 
 struct HistLine {
     std::vector<VTermScreenCell> cells;
@@ -101,6 +103,8 @@ bool SameStyle(const CellStyle& a, const CellStyle& b) {
 }
 
 struct TerminalPanel::Impl {
+    struct SelPos { int line = 0, col = 0; };
+
     explicit Impl(std::function<void()> notify) : process(std::move(notify)) {}
 
     TerminalProcess process;
@@ -125,9 +129,18 @@ struct TerminalPanel::Impl {
     std::wstring title;
 
     std::deque<HistLine> history;
-    int scrollOffset = 0;
+    float scrollTarget = 0.f;
+    float scrollPos = 0.f;
     int pushedSincePoll = 0;
+    ULONGLONG nextAutoStartTick = 0;
     wchar_t pendingHigh = 0;
+
+    SelPos selAnchor{}, selCaret{};
+    bool selectionActive = false;
+    bool selDragging = false;
+    bool thumbDragging = false;
+    bool scrollbarHover = false;
+    float thumbGrabOffset = 0.f;
 
     std::unordered_map<std::wstring, uint32_t> textCache;
     uint32_t textEpoch = 0;
@@ -149,7 +162,8 @@ struct TerminalPanel::Impl {
 
     std::pair<int, int> GridFor(const xgui::Rect& r) const {
         if (r.Empty() || cellW <= 0.f || cellH <= 0.f) return {0, 0};
-        const int c = std::max(1, static_cast<int>((r.w - kPadX * 2.f) / cellW));
+        const float availW = r.w - kPadX * 2.f - kScrollbarW;
+        const int c = std::max(1, static_cast<int>(availW / cellW));
         const int rw = std::max(1, static_cast<int>((r.h - kPadY * 2.f) / cellH));
         return {c, rw};
     }
@@ -161,7 +175,10 @@ struct TerminalPanel::Impl {
     static int ScreenResize(int, int, void*) { return 1; }
     static int ScreenPopLine(int, VTermScreenCell*, void*) { return 0; }
     static int ScreenClear(void* user) {
-        static_cast<Impl*>(user)->history.clear();
+        auto* self = static_cast<Impl*>(user);
+        self->history.clear();
+        self->scrollTarget = self->scrollPos = 0.f;
+        self->selectionActive = false;
         return 1;
     }
     static int ScreenPushLine(int cols, const VTermScreenCell* cells, void* user) {
@@ -169,7 +186,15 @@ struct TerminalPanel::Impl {
         HistLine line;
         line.cells.assign(cells, cells + std::max(0, cols));
         self->history.push_back(std::move(line));
-        while (self->history.size() > kMaxHistory) self->history.pop_front();
+        size_t dropped = 0;
+        while (self->history.size() > kMaxHistory) {
+            self->history.pop_front();
+            ++dropped;
+        }
+        if (dropped) {
+            self->selAnchor.line = std::max(0, self->selAnchor.line - static_cast<int>(dropped));
+            self->selCaret.line = std::max(0, self->selCaret.line - static_cast<int>(dropped));
+        }
         ++self->pushedSincePoll;
         return 1;
     }
@@ -207,10 +232,11 @@ struct TerminalPanel::Impl {
         rows = newRows;
         title.clear();
         history.clear();
-        scrollOffset = 0;
+        scrollTarget = scrollPos = 0.f;
         pushedSincePoll = 0;
         cursorVisible = true;
         pendingHigh = 0;
+        selectionActive = selDragging = thumbDragging = false;
     }
 
     void DestroyVTerm() {
@@ -229,7 +255,8 @@ struct TerminalPanel::Impl {
         cols = newCols;
         rows = newRows;
         vterm_set_size(vt, rows, cols);
-        scrollOffset = 0;
+        scrollTarget = scrollPos = 0.f;
+        selectionActive = false;
         if (resizeProcess) process.Resize(cols, rows);
         dirty = true;
     }
@@ -253,6 +280,80 @@ struct TerminalPanel::Impl {
     }
 
     int MaxScroll() const { return static_cast<int>(history.size()); }
+
+    xgui::Rect TrackRect() const {
+        if (rect.Empty()) return {};
+        return {rect.R() - 11.f, rect.y + 5.f, 7.f, std::max(0.f, rect.h - 10.f)};
+    }
+
+    float ThumbLength(const xgui::Rect& track) const {
+        const float total = static_cast<float>(history.size() + std::max(1, rows));
+        if (total <= 0.f || track.h <= 0.f) return track.h;
+        return std::max(28.f, std::min(track.h, track.h * std::max(1, rows) / total));
+    }
+
+    xgui::Rect ThumbRect() const {
+        const xgui::Rect track = TrackRect();
+        const int maxS = MaxScroll();
+        if (maxS <= 0 || track.Empty()) return {};
+        const float len = ThumbLength(track);
+        const float pos = std::clamp(scrollTarget / static_cast<float>(maxS), 0.f, 1.f);
+        return {track.x, track.y + (1.f - pos) * (track.h - len), track.w, len};
+    }
+
+    std::pair<SelPos, SelPos> OrderedSel() const {
+        auto keyOf = [](SelPos p) { return static_cast<long long>(p.line) * 1000000LL + p.col; };
+        return keyOf(selAnchor) <= keyOf(selCaret) ? std::make_pair(selAnchor, selCaret)
+                                                  : std::make_pair(selCaret, selAnchor);
+    }
+
+    bool HasSel() const {
+        if (!selectionActive) return false;
+        const auto [s, e] = OrderedSel();
+        return s.line != e.line || s.col != e.col;
+    }
+
+    std::pair<int, int> PointToCell(const xgui::Point& p) const {
+        const float originX = rect.x + kPadX;
+        const float originY = rect.y + kPadY;
+        const int total = std::max(1, static_cast<int>(history.size()) + rows);
+        const float maxS = static_cast<float>(MaxScroll());
+        const float topFloat = std::clamp(maxS - scrollPos, 0.f, static_cast<float>(total - 1));
+        const int topLine = static_cast<int>(std::floor(topFloat));
+        const float frac = topFloat - topLine;
+        const int visRow = std::clamp(static_cast<int>(std::floor((p.y - originY + frac * cellH) / cellH)),
+                                      0, std::max(0, rows - 1));
+        const int col = std::clamp(static_cast<int>(std::floor((p.x - originX) / cellW)), 0, std::max(0, cols - 1));
+        return {std::min(topLine + visRow, total - 1), col};
+    }
+
+    void ScrollBy(float lines) {
+        const float maxS = static_cast<float>(MaxScroll());
+        scrollTarget = std::clamp(scrollTarget + lines, 0.f, maxS);
+        dirty = true;
+    }
+
+    void SnapToBottom() {
+        if (scrollTarget != 0.f || scrollPos != 0.f) dirty = true;
+        scrollTarget = scrollPos = 0.f;
+    }
+
+    bool TickScroll(float dt) {
+        const float maxS = static_cast<float>(MaxScroll());
+        scrollTarget = std::clamp(scrollTarget, 0.f, maxS);
+        if (thumbDragging) {
+            if (scrollPos != scrollTarget) { scrollPos = scrollTarget; dirty = true; }
+            return false;
+        }
+        if (std::abs(scrollTarget - scrollPos) <= 0.02f) {
+            if (scrollPos != scrollTarget) { scrollPos = scrollTarget; dirty = true; }
+            return false;
+        }
+        const float k = dt > 0.f ? 1.f - std::exp(-dt * 28.f) : 0.f;
+        scrollPos += (scrollTarget - scrollPos) * k;
+        dirty = true;
+        return true;
+    }
 
     Color ResolveColor(const VTermColor& c, bool foreground) const {
         const TerminalTheme& theme = ThemeOf(dark);
@@ -307,7 +408,11 @@ struct TerminalPanel::Impl {
             pushedSincePoll = 0;
             vterm_input_write(vt, out.data(), out.size());
             vterm_screen_flush_damage(screen);
-            if (scrollOffset > 0) scrollOffset = std::clamp(scrollOffset + pushed, 0, MaxScroll());
+            if (scrollTarget > 0.f) {
+                const float maxS = static_cast<float>(MaxScroll());
+                scrollTarget = std::clamp(scrollTarget + pushed, 0.f, maxS);
+                scrollPos = std::clamp(scrollPos + pushed, 0.f, maxS);
+            }
             changed = true;
         }
         const bool nowRunning = process.Running();
@@ -333,6 +438,9 @@ struct TerminalPanel::Impl {
         } else {
             pendingHigh = 0;
         }
+        selectionActive = false;
+        SnapToBottom();
+        dirty = true;
         if (!process.Running()) return true;
         if (cp == '\r') vterm_keyboard_key(vt, VTERM_KEY_ENTER, VTERM_MOD_NONE);
         else if (cp == '\b' || cp == 127) vterm_keyboard_key(vt, VTERM_KEY_BACKSPACE, VTERM_MOD_NONE);
@@ -345,6 +453,9 @@ struct TerminalPanel::Impl {
 
     bool KeyDown(int key, int modifiers) {
         if (!vt || !process.Running()) return true;
+        const bool shiftOnly = (modifiers & shortcut::Shift) && !(modifiers & (shortcut::Ctrl | shortcut::Alt));
+        if (shiftOnly && key == VK_PRIOR) { ScrollBy(-static_cast<float>(std::max(1, rows - 1))); return true; }
+        if (shiftOnly && key == VK_NEXT) { ScrollBy(static_cast<float>(std::max(1, rows - 1))); return true; }
         VTermModifier mod = VTERM_MOD_NONE;
         if (modifiers & shortcut::Shift) mod = static_cast<VTermModifier>(mod | VTERM_MOD_SHIFT);
         if (modifiers & shortcut::Alt) mod = static_cast<VTermModifier>(mod | VTERM_MOD_ALT);
@@ -367,7 +478,8 @@ struct TerminalPanel::Impl {
         }
         if (mapped != VTERM_KEY_NONE) {
             vterm_keyboard_key(vt, mapped, mod);
-            scrollOffset = 0;
+            selectionActive = false;
+            SnapToBottom();
             dirty = true;
         }
         return true;
@@ -375,6 +487,7 @@ struct TerminalPanel::Impl {
 
     bool Paste(const std::wstring& text) {
         if (!vt || !process.Running() || text.empty()) return false;
+        selectionActive = false;
         vterm_keyboard_start_paste(vt);
         for (size_t i = 0; i < text.size(); ++i) {
             wchar_t ch = text[i];
@@ -393,7 +506,7 @@ struct TerminalPanel::Impl {
             vterm_keyboard_unichar(vt, static_cast<uint32_t>(ch), VTERM_MOD_NONE);
         }
         vterm_keyboard_end_paste(vt);
-        scrollOffset = 0;
+        SnapToBottom();
         dirty = true;
         return true;
     }
@@ -412,9 +525,134 @@ struct TerminalPanel::Impl {
         for (int col = 0; col < cols; ++col) vterm_screen_get_cell(screen, VTermPos{screenRow, col}, &out[col]);
     }
 
+    std::wstring SelectedText() const {
+        if (!HasSel()) return {};
+        const auto [s, e] = OrderedSel();
+        const int maxLine = static_cast<int>(history.size()) + std::max(0, rows - 1);
+        const int last = std::min(e.line, maxLine);
+        std::wstring result;
+        bool firstLine = true;
+        std::vector<VTermScreenCell> line;
+        for (int l = s.line; l <= last; ++l) {
+            if (l < 0) continue;
+            GetLine(l, line);
+            const int c0 = std::clamp(l == s.line ? s.col : 0, 0, cols);
+            const int c1 = std::clamp(l == e.line ? e.col : cols, c0, cols);
+            std::wstring part;
+            for (int c = c0; c < c1; ++c) {
+                if (line[c].width == 0) continue;
+                AppendCodepoint(part, line[c].chars[0] ? line[c].chars[0] : ' ');
+            }
+            while (!part.empty() && (part.back() == L' ' || part.back() == L'\t')) part.pop_back();
+            if (!firstLine) result += L"\r\n";
+            firstLine = false;
+            result += part;
+        }
+        return result;
+    }
+
+    bool CopySelection() {
+        const std::wstring text = SelectedText();
+        if (text.empty() || !OpenClipboard(nullptr)) return false;
+        const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+        HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        bool ok = false;
+        if (mem) {
+            if (void* dst = GlobalLock(mem)) {
+                std::memcpy(dst, text.c_str(), bytes);
+                GlobalUnlock(mem);
+                EmptyClipboard();
+                if (SetClipboardData(CF_UNICODETEXT, mem)) ok = true;
+            }
+        }
+        if (!ok && mem) GlobalFree(mem);
+        CloseClipboard();
+        return ok;
+    }
+
+    void SelectWordAt(int lineNo, int colNo) {
+        std::vector<VTermScreenCell> line;
+        GetLine(lineNo, line);
+        auto isSpace = [](const VTermScreenCell& c) {
+            return c.width == 0 || c.chars[0] == 0 || c.chars[0] == L' ' || c.chars[0] == L'\t';
+        };
+        int a = std::clamp(colNo, 0, std::max(0, cols - 1));
+        int b = a;
+        if (!isSpace(line[a])) {
+            while (a > 0 && !isSpace(line[a - 1])) --a;
+            while (b < cols - 1 && !isSpace(line[b + 1])) ++b;
+        }
+        selAnchor = {lineNo, a};
+        selCaret = {lineNo, std::min(cols, b + 1)};
+        selectionActive = true;
+        dirty = true;
+    }
+
+    bool PointerDown(const xgui::Point& p, bool doubleClick) {
+        const xgui::Rect thumb = ThumbRect();
+        const xgui::Rect track = TrackRect();
+        if (!thumb.Empty() && thumb.Inflate(3.f).Contains(p)) {
+            thumbDragging = true;
+            thumbGrabOffset = p.y - thumb.y;
+            dirty = true;
+            return true;
+        }
+        if (!thumb.Empty() && xgui::Rect(track.x - 4.f, track.y, track.w + 10.f, track.h).Contains(p)) {
+            ScrollBy(static_cast<float>(p.y < thumb.y ? -std::max(1, rows - 1) : std::max(1, rows - 1)));
+            return true;
+        }
+        if (!rect.Contains(p) || p.x >= track.x - 2.f) return false;
+        const auto [lineNo, colNo] = PointToCell(p);
+        if (doubleClick) {
+            SelectWordAt(lineNo, colNo);
+        } else {
+            selAnchor = selCaret = {lineNo, colNo};
+            selectionActive = true;
+            selDragging = true;
+            dirty = true;
+        }
+        return true;
+    }
+
+    bool PointerMove(const xgui::Point& p) {
+        if (thumbDragging) {
+            const xgui::Rect track = TrackRect();
+            const float len = ThumbLength(track);
+            const float travel = std::max(1.f, track.h - len);
+            const float ratio = std::clamp((p.y - thumbGrabOffset - track.y) / travel, 0.f, 1.f);
+            const float maxS = static_cast<float>(MaxScroll());
+            scrollTarget = (1.f - ratio) * maxS;
+            scrollPos = scrollTarget;
+            dirty = true;
+            return true;
+        }
+        if (selDragging) {
+            const auto [lineNo, colNo] = PointToCell(p);
+            selCaret = {lineNo, colNo};
+            dirty = true;
+            return true;
+        }
+        const bool overThumb = ThumbRect().Inflate(3.f).Contains(p) || TrackRect().Contains(p);
+        if (overThumb != scrollbarHover) {
+            scrollbarHover = overThumb;
+            dirty = true;
+        }
+        return false;
+    }
+
+    void PointerUp() {
+        if (!selDragging && !thumbDragging) return;
+        selDragging = false;
+        thumbDragging = false;
+        if (!HasSel()) selectionActive = false;
+        dirty = true;
+    }
+
     void Paint(Renderer& renderer, DrawList& dl) {
         if (rect.Empty()) return;
-        if (!started) Start(renderer, cwd);
+        if (!started && GetTickCount64() >= nextAutoStartTick) {
+            if (!Start(renderer, cwd)) nextAutoStartTick = GetTickCount64() + 2000;
+        }
         if (!metricsReady) return;
         const TerminalTheme& theme = ThemeOf(dark);
         dl.FillRound(rect, 4, theme.bg);
@@ -423,15 +661,21 @@ struct TerminalPanel::Impl {
         const float originX = rect.x + kPadX;
         const float originY = rect.y + kPadY;
         const int total = static_cast<int>(history.size()) + rows;
-        scrollOffset = std::clamp(scrollOffset, 0, std::max(0, total - rows));
-        const int top = std::max(0, total - rows - scrollOffset);
+        const int maxS = std::max(0, total - rows);
+        scrollPos = std::clamp(scrollPos, 0.f, static_cast<float>(maxS));
+        const float topFloat = static_cast<float>(maxS) - scrollPos;
+        const int topLine = static_cast<int>(std::floor(topFloat));
+        const float frac = topFloat - topLine;
+        const bool selOn = HasSel();
+        const auto [selS, selE] = OrderedSel();
+        const Color selColor = Color::Hex(0xFF0F6CBD).WithAlpha(dark ? .34f : .24f);
         std::vector<VTermScreenCell> line;
         const uint32_t defaultBg = theme.bg.Key();
-        for (int vis = 0; vis < rows; ++vis) {
-            const int logical = top + vis;
-            if (logical >= total) break;
+        for (int vis = 0; vis <= rows; ++vis) {
+            const int logical = topLine + vis;
+            if (logical < 0 || logical >= total) break;
             GetLine(logical, line);
-            const float rowY = originY + vis * cellH;
+            const float rowY = originY - frac * cellH + vis * cellH;
             int col = 0;
             while (col < cols) {
                 const VTermScreenCell& cell = line[col];
@@ -463,8 +707,13 @@ struct TerminalPanel::Impl {
                 if (style.underline) dl.FillRect({runX, rowY + cellH - 2.f, runW, 1.f}, Color::Hex(style.fg));
                 if (style.strike) dl.FillRect({runX, rowY + cellH * .55f, runW, 1.f}, Color::Hex(style.fg));
             }
+            if (selOn && logical >= selS.line && logical <= selE.line) {
+                const int sc = logical == selS.line ? std::clamp(selS.col, 0, cols) : 0;
+                const int ec = logical == selE.line ? std::clamp(selE.col, 0, cols) : cols;
+                if (ec > sc) dl.FillRect({originX + sc * cellW, rowY, (ec - sc) * cellW, cellH}, selColor);
+            }
         }
-        if (scrollOffset == 0 && cursorVisible && state && running) {
+        if (scrollPos <= 0.01f && cursorVisible && state && running) {
             VTermPos cursor{};
             vterm_state_get_cursorpos(state, &cursor);
             if (cursor.row >= 0 && cursor.row < rows && cursor.col >= 0 && cursor.col < cols) {
@@ -473,7 +722,17 @@ struct TerminalPanel::Impl {
                 else dl.StrokeRound(caret, 0.f, 1.f, Color::Hex(0xFF0F6CBD).WithAlpha(.7f));
             }
         }
+        const xgui::Rect thumb = ThumbRect();
+        if (!thumb.Empty()) {
+            const xgui::Rect track = TrackRect();
+            dl.FillRound(track, track.w * .5f, theme.ansi[7].WithAlpha(dark ? .10f : .08f));
+            Color tc = theme.ansi[7];
+            float alpha = (thumbDragging || scrollbarHover) ? .85f : .5f;
+            if (thumbDragging) tc = Color::Hex(0xFF0F6CBD);
+            dl.FillRound(thumb, thumb.w * .5f, tc.WithAlpha(alpha));
+        }
         dl.PopClip();
+        dirty = false;
     }
 
     std::wstring ScreenText() const {
@@ -484,9 +743,8 @@ struct TerminalPanel::Impl {
             GetLine(static_cast<int>(history.size()) + r, line);
             std::wstring text;
             for (int c = 0; c < cols; ++c) {
-                const auto& cell = line[c];
-                if (cell.width == 0) continue;
-                AppendCodepoint(text, cell.chars[0] ? cell.chars[0] : ' ');
+                if (line[c].width == 0) continue;
+                AppendCodepoint(text, line[c].chars[0] ? line[c].chars[0] : ' ');
             }
             while (!text.empty() && text.back() == L' ') text.pop_back();
             out += text;
@@ -540,6 +798,7 @@ void TerminalPanel::SetCwd(const std::wstring& cwd) {
 }
 
 bool TerminalPanel::Start(xgui::Renderer& renderer) {
+    impl_->nextAutoStartTick = 0;
     return impl_->Start(renderer, impl_->cwd);
 }
 
@@ -550,6 +809,8 @@ void TerminalPanel::Restart() {
     impl_->running = false;
     impl_->history.clear();
     impl_->textCache.clear();
+    impl_->nextAutoStartTick = 0;
+    impl_->scrollTarget = impl_->scrollPos = 0.f;
     impl_->dirty = true;
 }
 
@@ -579,18 +840,91 @@ bool TerminalPanel::Paste(const std::wstring& text) {
 
 bool TerminalPanel::Wheel(float steps) {
     if (!impl_->vt) return false;
-    impl_->scrollOffset = std::clamp(impl_->scrollOffset + static_cast<int>(steps * 3.f), 0, impl_->MaxScroll());
-    impl_->dirty = true;
+    impl_->ScrollBy(steps * 3.f);
     return true;
+}
+
+void TerminalPanel::ScrollLines(int lines) {
+    impl_->ScrollBy(static_cast<float>(lines));
+}
+
+bool TerminalPanel::Tick(float dt) {
+    return impl_->TickScroll(dt);
+}
+
+bool TerminalPanel::ConsumeDirty() {
+    const bool d = impl_->dirty;
+    impl_->dirty = false;
+    return d;
+}
+
+bool TerminalPanel::PointerDown(const xgui::Point& p, bool doubleClick) {
+    return impl_->PointerDown(p, doubleClick);
+}
+
+bool TerminalPanel::PointerMove(const xgui::Point& p) {
+    return impl_->PointerMove(p);
+}
+
+void TerminalPanel::PointerUp(const xgui::Point&) {
+    impl_->PointerUp();
+}
+
+void TerminalPanel::CancelPointer() {
+    impl_->selDragging = false;
+    impl_->thumbDragging = false;
+}
+
+bool TerminalPanel::HasSelection() const {
+    return impl_->HasSel();
+}
+
+void TerminalPanel::ClearSelection() {
+    impl_->selectionActive = false;
+    impl_->selDragging = false;
+    impl_->dirty = true;
+}
+
+std::wstring TerminalPanel::SelectedText() const {
+    return impl_->SelectedText();
+}
+
+bool TerminalPanel::CopySelection() {
+    return impl_->CopySelection();
 }
 
 void TerminalPanel::Paint(xgui::Renderer& renderer, xgui::DrawList& dl) {
     impl_->Paint(renderer, dl);
 }
 
+void TerminalPanel::SeedOffscreenTest(xgui::Renderer& renderer, const xgui::Rect& r, int lineCount) {
+    impl_->rect = r;
+    impl_->ComputeMetrics(renderer);
+    const auto [gc, gr] = impl_->GridFor(r);
+    impl_->CreateVTerm(gc, gr);
+    impl_->started = true;
+    impl_->running = false;
+    impl_->pixelCols = gc;
+    impl_->pixelRows = gr;
+    std::string bytes;
+    for (int i = 0; i < lineCount; ++i) {
+        bytes += "line-" + (i < 10 ? std::string("0") : std::string()) + std::to_string(i) + " alpha beta gamma\r\n";
+    }
+    vterm_input_write(impl_->vt, bytes.data(), bytes.size());
+    vterm_screen_flush_damage(impl_->screen);
+    impl_->pushedSincePoll = 0;
+    impl_->dirty = true;
+}
+
+float TerminalPanel::TestCellWidth() const { return impl_->cellW; }
+float TerminalPanel::TestCellHeight() const { return impl_->cellH; }
+size_t TerminalPanel::TestHistorySize() const { return impl_->history.size(); }
+xgui::Rect TerminalPanel::TestThumbRect() const { return impl_->ThumbRect(); }
+void TerminalPanel::SetTestRunning(bool r) { impl_->running = r; }
+
 int TerminalPanel::Rows() const { return impl_->rows; }
 int TerminalPanel::Cols() const { return impl_->cols; }
-int TerminalPanel::ScrollOffset() const { return impl_->scrollOffset; }
+int TerminalPanel::ScrollOffset() const { return static_cast<int>(std::lround(impl_->scrollTarget)); }
 
 std::wstring TerminalPanel::ScreenText() const {
     return impl_->ScreenText();
