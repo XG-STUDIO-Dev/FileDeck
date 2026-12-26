@@ -63,7 +63,7 @@ public:
 
 private:
     friend struct TerminalTestAccess;
-    void SeedOffscreenTest(xgui::Renderer& renderer, const xgui::Rect& r, int lineCount);
+    void SeedOffscreenTest(xgui::Renderer& renderer, const xgui::Rect& r, int lineCount, const std::string& tag = "line");
     float TestCellWidth() const;
     float TestCellHeight() const;
     size_t TestHistorySize() const;

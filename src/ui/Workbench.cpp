@@ -25,6 +25,8 @@ using namespace xgui;
 constexpr float kSideBand = 6.f;
 constexpr float kRowH = 25.f;
 constexpr float kSectionH = 28.f;
+constexpr float kFileTabH = 32.f;
+constexpr size_t kMaxTermTabs = 16;
 constexpr float kPaletteRowH = 32.f;
 constexpr int kPaletteRows = 7;
 constexpr size_t kMaxTabs = 8;
@@ -34,6 +36,27 @@ std::wstring LeafName(const std::wstring& path) {
     const std::filesystem::path p(path);
     const auto leaf = p.filename().wstring();
     return leaf.empty() ? path : leaf;
+}
+
+std::wstring PathCompareKey(std::wstring p) {
+    const bool remote = p.starts_with(L"sftp://");
+    while (p.size() > (remote ? 8u : 3u) && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+    if (!remote) {
+        for (auto& ch : p) ch = static_cast<wchar_t>(towlower(ch));
+    }
+    return p;
+}
+
+std::wstring FolderTabTitle(const std::wstring& path) {
+    if (path.empty() || path == L".") return L"文件夹";
+    if (path.starts_with(L"sftp://")) {
+        const size_t slash = path.find_last_of(L'/');
+        return slash != std::wstring::npos && slash + 1 < path.size() ? path.substr(slash + 1) : path;
+    }
+    std::wstring p = path;
+    while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+    const std::wstring leaf = std::filesystem::path(p).filename().wstring();
+    return leaf.empty() ? p : leaf;
 }
 
 std::string Utf8(const std::wstring& text) {
@@ -182,8 +205,10 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
     : open_(std::move(open)),
       remoteConnect_(std::move(remoteConnect)),
       remoteDisconnect_(std::move(remoteDisconnect)),
-      view_([this](std::wstring path) { if (open_) open_(std::move(path)); }, std::move(close), std::move(operation), icons),
-      terminal_(std::move(terminalNotify)) {
+      closeCallback_(std::move(close)),
+      operationCallback_(std::move(operation)),
+      shellIcons_(icons),
+      terminalNotify_(std::move(terminalNotify)) {
     for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.tabs", "panel.quick",
                            "panel.favorites", "panel.pc", "panel.network", "panel.terminal"})
         panels_[id] = true;
@@ -195,8 +220,8 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
             CoTaskMemFree(base);
         }
     }
-    view_.SetPanelHooks([this](std::string_view id) { return PanelVisible(id); },
-                        [this](std::string_view id) { TogglePanel(id); });
+    fileTabs_.push_back(MakeFileTab({}));
+    termTabs_.push_back(MakeTermTab());
     controls_ = {&opMenu_, &paletteButton_, &btnNew_, &btnRefresh_, &btnRename_, &btnDelete_, &paletteInput_,
                  &remoteTarget_, &remotePassword_};
     topButtons_ = {&paletteButton_, &btnNew_, &btnRefresh_, &btnRename_, &btnDelete_};
@@ -210,7 +235,7 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
         button.SetText(std::move(text));
         button.SetVariant("subtle");
         const std::string command = id;
-        button.SetOnPress([this, command] { view_.Invoke(command); });
+        button.SetOnPress([this, command] { ActiveView().Invoke(command); });
     };
     bind(btnNew_, "folder.new", L"新建文件夹");
     bind(btnRefresh_, "folder.refresh", L"刷新");
@@ -241,15 +266,178 @@ void Workbench::SetDark(bool dark) {
     if (dark) ApplyFluent2Dark(theme_);
     else ApplyFluent2(theme_);
     theme_.SetDark(dark);
-    view_.SetDark(dark);
-    terminal_.SetDark(dark);
+    dark_ = dark;
+    for (auto& tab : fileTabs_) tab->view->SetDark(dark);
+    for (auto& tab : termTabs_) tab->term->SetDark(dark);
     for (auto* control : controls_) control->InvalidateStyle();
     layoutDirty_ = true;
 }
 
+std::unique_ptr<Workbench::FileTab> Workbench::MakeFileTab(const std::wstring& path) {
+    auto tab = std::make_unique<FileTab>();
+    tab->id = nextFileTabId_++;
+    tab->requested = path;
+    const uint64_t id = tab->id;
+    tab->view = std::make_unique<FileView>([this, id](std::wstring p) { OnTabOpen(id, std::move(p)); },
+                                          closeCallback_, operationCallback_, shellIcons_);
+    tab->view->SetDark(dark_);
+    tab->view->SetPanelHooks([this](std::string_view key) { return PanelVisible(key); },
+                             [this](std::string_view key) { TogglePanel(key); });
+    if (shellMenuSend_) tab->view->SetShellMenu(shellMenuSend_);
+    if (!viewFrame_.Empty()) tab->view->SetFrame(viewFrame_);
+    return tab;
+}
+
+std::unique_ptr<Workbench::TermTab> Workbench::MakeTermTab() {
+    auto tab = std::make_unique<TermTab>();
+    tab->id = nextTermTabId_++;
+    tab->title = L"PowerShell " + std::to_wstring(nextTermTitleSeq_++);
+    tab->term = std::make_unique<TerminalPanel>(terminalNotify_);
+    tab->term->SetDark(dark_);
+    const auto& cur = ActiveView().Current();
+    if (cur && !cur->path.starts_with(L"sftp://")) tab->term->SetCwd(cur->path);
+    if (!terminalRect_.Empty()) tab->term->SetRect(terminalRect_);
+    return tab;
+}
+
+void Workbench::OnTabOpen(uint64_t id, std::wstring path) {
+    for (auto& tab : fileTabs_) {
+        if (tab->id == id) {
+            tab->requested = path;
+            break;
+        }
+    }
+    if (open_) open_(std::move(path));
+}
+
+void Workbench::RequestPathForActive(const std::wstring& path) {
+    if (path.empty()) return;
+    fileTabs_[activeFile_]->requested = path;
+    if (open_) open_(path);
+}
+
+void Workbench::NewFileTab(const std::wstring& path) {
+    std::wstring target = path;
+    if (target.empty()) {
+        const auto& cur = ActiveView().Current();
+        target = cur ? cur->path : (lastPath_.empty() ? L"." : lastPath_);
+    }
+    ActiveView().Blur();
+    fileTabs_.push_back(MakeFileTab(target));
+    activeFile_ = fileTabs_.size() - 1;
+    termFocused_ = false;
+    ActiveTerm().SetFocused(false);
+    RequestPathForActive(target);
+    layoutDirty_ = true;
+}
+
+void Workbench::SelectFileTab(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= fileTabs_.size()) return;
+    ActiveView().Blur();
+    activeFile_ = static_cast<size_t>(index);
+    termFocused_ = false;
+    ActiveTerm().SetFocused(false);
+    auto& tab = fileTabs_[activeFile_];
+    if (!tab->view->Current() && !tab->requested.empty()) {
+        RequestPathForActive(tab->requested);
+    } else {
+        UpdatePath();
+    }
+    layoutDirty_ = true;
+}
+
+void Workbench::CloseFileTab(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= fileTabs_.size() || fileTabs_.size() <= 1) return;
+    const size_t idx = static_cast<size_t>(index);
+    const bool closingActive = idx == activeFile_;
+    fileTabs_.erase(fileTabs_.begin() + idx);
+    if (idx < activeFile_) --activeFile_;
+    if (activeFile_ >= fileTabs_.size()) activeFile_ = fileTabs_.size() - 1;
+    if (closingActive) {
+        auto& tab = fileTabs_[activeFile_];
+        if (!tab->view->Current() && !tab->requested.empty()) RequestPathForActive(tab->requested);
+        else UpdatePath();
+    }
+    layoutDirty_ = true;
+}
+
+void Workbench::NewTerminalTab() {
+    if (termTabs_.size() >= kMaxTermTabs) return;
+    if (!PanelVisible("panel.terminal")) panels_["panel.terminal"] = true;
+    ActiveTerm().SetFocused(false);
+    ActiveTerm().CancelPointer();
+    termTabs_.push_back(MakeTermTab());
+    activeTerm_ = termTabs_.size() - 1;
+    termMouse_ = false;
+    termFocused_ = true;
+    ActiveTerm().SetFocused(true);
+    layoutDirty_ = true;
+}
+
+void Workbench::SelectTerminalTab(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= termTabs_.size()) return;
+    ActiveTerm().SetFocused(false);
+    ActiveTerm().CancelPointer();
+    activeTerm_ = static_cast<size_t>(index);
+    termMouse_ = false;
+    ActiveTerm().SetFocused(termFocused_);
+    layoutDirty_ = true;
+}
+
+void Workbench::CloseTerminalTab(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= termTabs_.size()) return;
+    termMouse_ = false;
+    if (termTabs_.size() == 1) {
+        termTabs_[0] = MakeTermTab();
+        activeTerm_ = 0;
+    } else {
+        const size_t idx = static_cast<size_t>(index);
+        termTabs_.erase(termTabs_.begin() + idx);
+        if (idx < activeTerm_) --activeTerm_;
+        if (activeTerm_ >= termTabs_.size()) activeTerm_ = termTabs_.size() - 1;
+    }
+    ActiveTerm().SetFocused(termFocused_);
+    layoutDirty_ = true;
+}
+
+void Workbench::SetShellMenu(std::function<void(ShellRequest)> send) {
+    shellMenuSend_ = std::move(send);
+    for (auto& tab : fileTabs_) if (shellMenuSend_) tab->view->SetShellMenu(shellMenuSend_);
+}
+
+void Workbench::UpdateMenu(ShellUpdate update) {
+    for (auto& tab : fileTabs_) tab->view->UpdateMenu(update);
+}
+
+void Workbench::OperationFinished(const FileOperationResult& result) {
+    ActiveView().OperationFinished(result);
+}
+
+int Workbench::LiveRows() const { return ActiveView().LiveRows(); }
+int Workbench::VisibleRows() const { return ActiveView().VisibleRows(); }
+int Workbench::SelectedCount() const { return ActiveView().SelectedCount(); }
+Row Workbench::VisibleRow(int index) const { return ActiveView().VisibleRow(index); }
+const std::wstring& Workbench::OperationStatus() const { return ActiveView().OperationStatus(); }
+
 void Workbench::Show(Snapshot snapshot) {
-    view_.Show(std::move(snapshot));
-    UpdatePath();
+    if (!snapshot || fileTabs_.empty()) return;
+    const std::wstring key = PathCompareKey(snapshot->path);
+    size_t target = activeFile_;
+    bool matched = !fileTabs_[activeFile_]->requested.empty() &&
+                   PathCompareKey(fileTabs_[activeFile_]->requested) == key;
+    if (!matched) {
+        for (size_t i = 0; i < fileTabs_.size(); ++i) {
+            if (!fileTabs_[i]->requested.empty() && PathCompareKey(fileTabs_[i]->requested) == key) {
+                target = i;
+                matched = true;
+                break;
+            }
+        }
+    }
+    fileTabs_[target]->view->Show(snapshot);
+    fileTabs_[target]->requested = snapshot->path;
+    if (target == activeFile_) UpdatePath();
+    layoutDirty_ = true;
 }
 
 bool Workbench::PanelVisible(std::string_view id) const {
@@ -262,14 +450,14 @@ void Workbench::TogglePanel(std::string_view id) {
     panels_[key] = !PanelVisible(id);
     if (key == "panel.terminal" && !panels_[key]) {
         termFocused_ = false;
-        terminal_.SetFocused(false);
+        ActiveTerm().SetFocused(false);
     }
     SaveLayout();
     layoutDirty_ = true;
 }
 
 void Workbench::UpdatePath() {
-    const auto& current = view_.Current();
+    const auto& current = ActiveView().Current();
     if (!current) return;
     const std::wstring& path = current->path;
     if (path == lastPath_) return;
@@ -281,7 +469,7 @@ void Workbench::UpdatePath() {
         gitRequested_.clear();
         remoteNotice_.clear();
     } else {
-        terminal_.SetCwd(path);
+        ActiveTerm().SetCwd(path);
         QueryGit(path);
     }
     const auto it = std::find(tabs_.begin(), tabs_.end(), path);
@@ -415,6 +603,43 @@ void Workbench::LoadLayout() {
             }
         }
     }
+    const auto ftPos = text.find(L"\"fileTabs\"");
+    if (ftPos != std::wstring::npos) {
+        const auto open = text.find(L'[', ftPos);
+        const auto close = text.find(L']', open == std::wstring::npos ? ftPos : open);
+        if (open != std::wstring::npos && close != std::wstring::npos) {
+            std::vector<std::wstring> paths;
+            const std::wstring body = text.substr(open + 1, close - open - 1);
+            size_t i = 0;
+            while (i < body.size() && paths.size() < 16) {
+                const auto q = body.find(L'"', i);
+                if (q == std::wstring::npos) break;
+                std::wstring value;
+                size_t j = q + 1;
+                for (; j < body.size(); ++j) {
+                    if (body[j] == L'\\' && j + 1 < body.size()) {
+                        const wchar_t next = body[j + 1];
+                        if (next == L'\\' || next == L'"') { value.push_back(next); ++j; continue; }
+                    }
+                    if (body[j] == L'"') break;
+                    value.push_back(body[j]);
+                }
+                if (!value.empty()) paths.push_back(value);
+                i = j + 1;
+            }
+            if (!paths.empty()) {
+                fileTabs_.clear();
+                for (const auto& p : paths) fileTabs_.push_back(MakeFileTab(p));
+                const auto ap = text.find(L"\"activeFileTab\"");
+                size_t idx = 0;
+                if (ap != std::wstring::npos) {
+                    const auto colon = text.find(L':', ap);
+                    if (colon != std::wstring::npos) idx = static_cast<size_t>(std::wcstoul(text.c_str() + colon + 1, nullptr, 10));
+                }
+                activeFile_ = std::min(idx, fileTabs_.size() - 1);
+            }
+        }
+    }
 }
 
 void Workbench::SaveLayout() const {
@@ -440,7 +665,19 @@ void Workbench::SaveLayout() const {
         }
         text += (i ? L", \"" : L"\"") + escaped + L"\"";
     }
-    text += L"]\n}\n";
+    text += L"],\n  \"fileTabs\": [";
+    for (size_t i = 0; i < fileTabs_.size(); ++i) {
+        const auto& tab = *fileTabs_[i];
+        const auto& cur = tab.view->Current();
+        std::wstring raw = cur ? cur->path : tab.requested;
+        std::wstring escaped;
+        for (const wchar_t ch : raw) {
+            if (ch == L'\\' || ch == L'"') escaped.push_back(L'\\');
+            escaped.push_back(ch);
+        }
+        text += (i ? L", \"" : L"\"") + escaped + L"\"";
+    }
+    text += L"],\n  \"activeFileTab\": " + std::to_wstring(activeFile_) + L"\n}\n";
     const std::string bytes = Utf8(text);
     std::ofstream file(std::filesystem::path(layoutPath_), std::ios::binary | std::ios::trunc);
     if (file) file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
@@ -451,7 +688,7 @@ void Workbench::FillOpMenu(Menu& menu) {
                                       "folder.up", "folder.address", "folder.filter", "", "file.selectAll"};
     menu.SetCheckGlyph(0xE73E);
     std::vector<std::string> picks;
-    const auto& all = view_.AllActions();
+    const auto& all = ActiveView().AllActions();
     for (const char* id : ids) {
         if (!*id) {
             menu.AddSeparator();
@@ -472,11 +709,19 @@ void Workbench::FillOpMenu(Menu& menu) {
     picks.emplace_back("view.dark");
     menu.AddSeparator();
     picks.emplace_back();
+    menu.AddItem(L"新建文件标签页", ShortcutLabel(shortcut::Ctrl | 'T'));
+    picks.emplace_back("app.newFileTab");
+    menu.AddItem(L"新建终端标签页", ShortcutLabel(shortcut::Ctrl | shortcut::Shift | 'T'));
+    picks.emplace_back("app.newTermTab");
+    menu.AddSeparator();
+    picks.emplace_back();
     menu.AddItem(L"退出", ShortcutLabel(shortcut::Alt | VK_F4));
     picks.emplace_back("app.close");
     menu.SetOnPick([this, picks = std::move(picks)](size_t i) {
         if (i >= picks.size() || picks[i].empty()) return;
-        view_.Invoke(picks[i]);
+        if (picks[i] == "app.newFileTab") { NewFileTab(); return; }
+        if (picks[i] == "app.newTermTab") { NewTerminalTab(); return; }
+        ActiveView().Invoke(picks[i]);
     });
 }
 
@@ -498,25 +743,25 @@ void Workbench::Layout(Renderer& renderer) {
 
     const float bodyH = std::max(1.f, h - topH);
     const float midBottom = client.y + h - (bottomShown_ ? bottomH_ + kSideBand : 0.f);
-    const float midH = std::max(1.f, midBottom - (client.y + topH));
     topRect_ = {client.x, client.y, w, topH};
     const float frameX = client.x + (leftShown_ ? leftW_ + kSideBand : 0.f);
     const float rightEdge = client.x + w - (rightShown_ ? rightW_ + kSideBand : 0.f);
     const float centerW = std::max(1.f, rightEdge - frameX);
     leftRect_ = leftShown_ ? Rect{client.x, client.y + topH, leftW_, bodyH} : Rect{};
     rightRect_ = rightShown_ ? Rect{client.x + w - rightW_, client.y + topH, rightW_, bodyH} : Rect{};
-    viewFrame_ = {frameX, client.y + topH, centerW, midH};
+    fileTabBarRect_ = {frameX, client.y + topH, centerW, kFileTabH};
+    viewFrame_ = {frameX, client.y + topH + kFileTabH, centerW, std::max(1.f, midBottom - (client.y + topH + kFileTabH))};
     leftSplit_ = leftShown_ ? Rect{client.x + leftW_, client.y + topH, kSideBand, bodyH} : Rect{};
     rightSplit_ = rightShown_ ? Rect{rightEdge, client.y + topH, kSideBand, bodyH} : Rect{};
-    bottomSplit_ = bottomShown_ ? Rect{frameX, client.y + topH + midH, centerW, kSideBand} : Rect{};
-    bottomRect_ = bottomShown_ ? Rect{frameX, client.y + topH + midH + kSideBand, centerW, bottomH_} : Rect{};
+    bottomSplit_ = bottomShown_ ? Rect{frameX, viewFrame_.B(), centerW, kSideBand} : Rect{};
+    bottomRect_ = bottomShown_ ? Rect{frameX, viewFrame_.B() + kSideBand, centerW, bottomH_} : Rect{};
     if (bottomShown_) {
         terminalRect_ = {bottomRect_.x + 4, bottomRect_.y + kSectionH, std::max(0.f, bottomRect_.w - 8.f),
                          std::max(0.f, bottomRect_.h - kSectionH - 4.f)};
-        terminal_.SetRect(terminalRect_);
+        ActiveTerm().SetRect(terminalRect_);
     } else {
         terminalRect_ = {};
-        terminal_.SetRect({});
+        ActiveTerm().SetRect({});
     }
 
     auto arrange = [&](Control& control, Rect box) {
@@ -530,10 +775,10 @@ void Workbench::Layout(Renderer& renderer) {
     arrange(btnRefresh_, {client.x + 312, client.y + 5, 66, 30});
     arrange(btnRename_, {client.x + 382, client.y + 5, 78, 30});
     arrange(btnDelete_, {client.x + 464, client.y + 5, 66, 30});
-    btnRefresh_.SetStateBit(ControlState::Disabled, !view_.ActionEnabled("folder.refresh"));
-    btnNew_.SetStateBit(ControlState::Disabled, !view_.ActionEnabled("folder.new"));
-    btnRename_.SetStateBit(ControlState::Disabled, !view_.ActionEnabled("file.rename"));
-    btnDelete_.SetStateBit(ControlState::Disabled, !view_.ActionEnabled("file.delete"));
+    btnRefresh_.SetStateBit(ControlState::Disabled, !ActiveView().ActionEnabled("folder.refresh"));
+    btnNew_.SetStateBit(ControlState::Disabled, !ActiveView().ActionEnabled("folder.new"));
+    btnRename_.SetStateBit(ControlState::Disabled, !ActiveView().ActionEnabled("file.rename"));
+    btnDelete_.SetStateBit(ControlState::Disabled, !ActiveView().ActionEnabled("file.delete"));
     const float addrX = client.x + 542;
     addrRect_ = w > 680 ? Rect{addrX, client.y + 5, std::max(0.f, client.x + w - 12 - addrX), 30} : Rect{};
 
@@ -553,7 +798,7 @@ void Workbench::Layout(Renderer& renderer) {
         arrange(remoteTarget_, remoteTargetRect_);
         arrange(remotePassword_, remotePasswordRect_);
     }
-    view_.SetFrame(viewFrame_);
+    ActiveView().SetFrame(viewFrame_);
     BuildPanels();
     layoutDirty_ = false;
 }
@@ -586,7 +831,7 @@ void Workbench::BuildPanels() {
         return true;
     };
     auto gap = [&](float& y) { y += 6.f; };
-    const auto& all = view_.AllActions();
+    const auto& all = ActiveView().AllActions();
 
     if (leftShown_) {
         const float x = leftRect_.x + 6, w = leftRect_.w - 12, bottom = leftRect_.B();
@@ -774,7 +1019,7 @@ xgui::Control* Workbench::HitControl(xgui::Point point) {
     if (opMenu_.Bounds().Contains(point) && opMenu_.AcceptsPointer()) return &opMenu_;
     for (auto* control : topButtons_)
         if (control->Bounds().Contains(point) && control->AcceptsPointer()) return control;
-    if (viewFrame_.Contains(point)) return view_.HitTest(point);
+    if (viewFrame_.Contains(point)) return ActiveView().HitTest(point);
     return nullptr;
 }
 
@@ -796,7 +1041,7 @@ int Workbench::HitSplitter(xgui::Point point) const {
 void Workbench::ActivateRow(const PanelRow& row, float pointX) {
     switch (row.type) {
     case PanelRow::Action:
-        view_.Invoke(row.id);
+        ActiveView().Invoke(row.id);
         layoutDirty_ = true;
         break;
     case PanelRow::Path:
@@ -957,7 +1202,7 @@ void Workbench::RefreshPalette() {
     paletteItems_.clear();
     std::wstring query = paletteQuery_;
     for (auto& ch : query) ch = static_cast<wchar_t>(towlower(ch));
-    for (const auto& action : view_.AllActions()) {
+    for (const auto& action : ActiveView().AllActions()) {
         if (std::string_view(action.id).starts_with("menu.")) continue;
         if (!query.empty()) {
             std::wstring title = action.title;
@@ -993,7 +1238,7 @@ xgui::Control* Workbench::HitTest(xgui::Point point) {
 }
 
 bool Workbench::NeedsLayout() const {
-    return layoutDirty_ || view_.NeedsLayout();
+    return layoutDirty_ || ActiveView().NeedsLayout();
 }
 
 void Workbench::Move(xgui::Point point) {
@@ -1006,7 +1251,7 @@ void Workbench::Move(xgui::Point point) {
         return;
     }
     if (termMouse_) {
-        terminal_.PointerMove(point);
+        ActiveTerm().PointerMove(point);
         return;
     }
     if (pressedCtl_) {
@@ -1014,7 +1259,7 @@ void Workbench::Move(xgui::Point point) {
         return;
     }
     if (viewPressed_) {
-        view_.Move(point);
+        ActiveView().Move(point);
         return;
     }
     if (remoteOpen_) {
@@ -1026,6 +1271,33 @@ void Workbench::Move(xgui::Point point) {
     if (paletteOpen_) {
         if (paletteInputRect_.Contains(point)) paletteInput_.OnPointerMove(point);
         return;
+    }
+    if (fileTabBarRect_.Contains(point)) {
+        int hov = -2;
+        const auto geom = ComputeFileTabs();
+        for (size_t i = 0; i < geom.tabs.size(); ++i)
+            if (geom.tabs[i].Contains(point)) { hov = static_cast<int>(i); break; }
+        if (hov != hotFileTab_) { hotFileTab_ = hov; layoutDirty_ = true; }
+        if (hoverCtl_) {
+            hoverCtl_->SetStateBit(ControlState::Hovered, false);
+            hoverCtl_ = nullptr;
+        }
+        if (hotKey_.empty() == false || hotSplit_ != 0) { hotKey_.clear(); hotSplit_ = 0; layoutDirty_ = true; }
+        return;
+    } else if (hotFileTab_ != -1) {
+        hotFileTab_ = -1;
+        layoutDirty_ = true;
+    }
+    if (bottomShown_ && ComputeTermTabs().hitBand.Contains(point)) {
+        int hov = -2;
+        const auto geom = ComputeTermTabs();
+        for (size_t i = 0; i < geom.tabs.size(); ++i)
+            if (geom.tabs[i].Contains(point)) { hov = static_cast<int>(i); break; }
+        if (hov != hotTermTab_) { hotTermTab_ = hov; layoutDirty_ = true; }
+        return;
+    } else if (hotTermTab_ != -1) {
+        hotTermTab_ = -1;
+        layoutDirty_ = true;
     }
     Control* target = nullptr;
     if (opMenu_.Bounds().Contains(point) && opMenu_.AcceptsPointer()) target = &opMenu_;
@@ -1044,15 +1316,15 @@ void Workbench::Move(xgui::Point point) {
     }
     if (target) {
         target->OnPointerMove(point);
-        view_.Move({-1, -1});
+        ActiveView().Move({-1, -1});
         return;
     }
     if (viewFrame_.Contains(point)) {
-        view_.Move(point);
+        ActiveView().Move(point);
     } else {
-        view_.Move({-1, -1});
+        ActiveView().Move({-1, -1});
     }
-    if (bottomShown_ && terminalRect_.Contains(point)) terminal_.PointerMove(point);
+    if (bottomShown_ && terminalRect_.Contains(point)) ActiveTerm().PointerMove(point);
     std::wstring key;
     if (const auto* row = HitRow(point)) key = std::to_wstring(row->type) + L"|" + Wide(row->id) + L"|" + row->path + L"|" +
                                              std::to_wstring(row->index) + L"|" + std::to_wstring(static_cast<int>(row->rect.y));
@@ -1103,7 +1375,46 @@ void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
     }
     if (termFocused_ && !terminalRect_.Contains(point)) {
         termFocused_ = false;
-        terminal_.SetFocused(false);
+        ActiveTerm().SetFocused(false);
+    }
+    if (fileTabBarRect_.Contains(point)) {
+        const auto geom = ComputeFileTabs();
+        for (size_t i = 0; i < geom.tabs.size(); ++i) {
+            if (geom.closes[i].Contains(point)) {
+                CloseFileTab(static_cast<int>(i));
+                return;
+            }
+            if (geom.tabs[i].Contains(point)) {
+                SelectFileTab(static_cast<int>(i));
+                layoutDirty_ = true;
+                return;
+            }
+        }
+        if (geom.plus.Contains(point)) NewFileTab();
+        layoutDirty_ = true;
+        return;
+    }
+    if (bottomShown_) {
+        const auto geom = ComputeTermTabs();
+        if (geom.hitBand.Contains(point)) {
+            for (size_t i = 0; i < geom.tabs.size(); ++i) {
+                if (geom.closes[i].Contains(point)) {
+                    CloseTerminalTab(static_cast<int>(i));
+                    termFocused_ = true;
+                    ActiveTerm().SetFocused(true);
+                    return;
+                }
+                if (geom.tabs[i].Contains(point)) {
+                    SelectTerminalTab(static_cast<int>(i));
+                    termFocused_ = true;
+                    ActiveTerm().SetFocused(true);
+                    return;
+                }
+            }
+            if (!geom.plus.Empty() && geom.plus.Contains(point)) NewTerminalTab();
+            layoutDirty_ = true;
+            return;
+        }
     }
     if (const int kind = HitSplitter(point)) {
         dragKind_ = kind;
@@ -1121,17 +1432,17 @@ void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
         return;
     }
     if (bottomShown_ && terminalRect_.Contains(point)) {
-        if (terminal_.Started() && !terminal_.Running()) terminal_.Restart();
+        if (ActiveTerm().Started() && !ActiveTerm().Running()) ActiveTerm().Restart();
         termFocused_ = true;
-        terminal_.SetFocused(true);
-        terminal_.PointerDown(point, doubleClick);
+        ActiveTerm().SetFocused(true);
+        ActiveTerm().PointerDown(point, doubleClick);
         termMouse_ = true;
         layoutDirty_ = true;
         return;
     }
     if (viewFrame_.Contains(point)) {
         viewPressed_ = true;
-        view_.Press(point, doubleClick, modifiers);
+        ActiveView().Press(point, doubleClick, modifiers);
         return;
     }
     if (auto* control = HitControl(point)) {
@@ -1145,7 +1456,7 @@ void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
 void Workbench::Release(xgui::Point point) {
     if (termMouse_) {
         termMouse_ = false;
-        terminal_.PointerUp(point);
+        ActiveTerm().PointerUp(point);
         return;
     }
     if (dragKind_) {
@@ -1183,14 +1494,14 @@ void Workbench::Release(xgui::Point point) {
     }
     if (viewPressed_) {
         viewPressed_ = false;
-        view_.Release(point);
+        ActiveView().Release(point);
     }
 }
 
 void Workbench::CancelPointer() {
     if (termMouse_) {
         termMouse_ = false;
-        terminal_.CancelPointer();
+        ActiveTerm().CancelPointer();
     }
     if (dragKind_) {
         dragKind_ = 0;
@@ -1203,47 +1514,47 @@ void Workbench::CancelPointer() {
     pressedRow_ = false;
     if (viewPressed_) {
         viewPressed_ = false;
-        view_.CancelPointer();
+        ActiveView().CancelPointer();
         return;
     }
-    view_.CancelPointer();
+    ActiveView().CancelPointer();
 }
 
 bool Workbench::ContextMenu(std::optional<xgui::Point> point) {
     if (paletteOpen_) return true;
     if (point && bottomShown_ && terminalRect_.Contains(*point)) {
         termFocused_ = true;
-        terminal_.SetFocused(true);
-        if (terminal_.HasSelection()) {
-            if (terminal_.CopySelection()) terminal_.ClearSelection();
+        ActiveTerm().SetFocused(true);
+        if (ActiveTerm().HasSelection()) {
+            if (ActiveTerm().CopySelection()) ActiveTerm().ClearSelection();
         } else {
             PasteClipboardToTerminal();
         }
         layoutDirty_ = true;
         return true;
     }
-    if (!point) return view_.ContextMenu();
+    if (!point) return ActiveView().ContextMenu();
     if (!viewFrame_.Contains(*point)) return true;
-    return view_.ContextMenu(point);
+    return ActiveView().ContextMenu(point);
 }
 
 void Workbench::Blur() {
     if (termMouse_) {
         termMouse_ = false;
-        terminal_.CancelPointer();
+        ActiveTerm().CancelPointer();
     }
     if (paletteOpen_) ClosePalette();
     if (remoteOpen_) CloseRemoteDialog();
     termFocused_ = false;
-    terminal_.SetFocused(false);
-    view_.Blur();
+    ActiveTerm().SetFocused(false);
+    ActiveView().Blur();
 }
 
 bool Workbench::Wheel(xgui::Point point, float steps) {
     if (remoteOpen_ || paletteOpen_) return true;
-    if (bottomShown_ && terminalRect_.Contains(point)) return terminal_.Wheel(steps);
+    if (bottomShown_ && terminalRect_.Contains(point)) return ActiveTerm().Wheel(steps);
     if (leftRect_.Contains(point) || rightRect_.Contains(point) || bottomRect_.Contains(point)) return true;
-    return view_.Wheel(point, steps);
+    return ActiveView().Wheel(point, steps);
 }
 
 int Workbench::Cursor() const {
@@ -1251,7 +1562,7 @@ int Workbench::Cursor() const {
     if (remoteOpen_) return remoteTargetRect_.Contains(mouse_) || remotePasswordRect_.Contains(mouse_) ? 2 : 0;
     if (paletteOpen_) return paletteInputRect_.Contains(mouse_) ? 2 : 0;
     if (hoverCtl_) return hoverCtl_->CursorKind();
-    if (viewFrame_.Contains(mouse_)) return view_.Cursor();
+    if (viewFrame_.Contains(mouse_)) return ActiveView().Cursor();
     if (bottomShown_ && terminalRect_.Contains(mouse_)) return 2;
     return hotKey_.empty() ? 0 : 1;
 }
@@ -1299,11 +1610,20 @@ bool Workbench::KeyDown(int key, int modifiers) {
         OpenPalette();
         return true;
     }
+    const int kmGlobal = modifiers & (shortcut::Ctrl | shortcut::Shift | shortcut::Alt);
+    if (key == 'T' && kmGlobal == shortcut::Ctrl) {
+        NewFileTab();
+        return true;
+    }
+    if (key == 'T' && kmGlobal == (shortcut::Ctrl | shortcut::Shift)) {
+        NewTerminalTab();
+        return true;
+    }
     if (termFocused_ && bottomShown_) {
         const int km = modifiers & (shortcut::Ctrl | shortcut::Shift | shortcut::Alt);
-        if (key == 'C' && (km == shortcut::Ctrl || km == (shortcut::Ctrl | shortcut::Shift)) && terminal_.HasSelection()) {
-            terminal_.CopySelection();
-            terminal_.ClearSelection();
+        if (key == 'C' && (km == shortcut::Ctrl || km == (shortcut::Ctrl | shortcut::Shift)) && ActiveTerm().HasSelection()) {
+            ActiveTerm().CopySelection();
+            ActiveTerm().ClearSelection();
             return true;
         }
         if ((key == 'V' && (km == shortcut::Ctrl || km == (shortcut::Ctrl | shortcut::Shift))) ||
@@ -1311,14 +1631,14 @@ bool Workbench::KeyDown(int key, int modifiers) {
             PasteClipboardToTerminal();
             return true;
         }
-        if (key == VK_ESCAPE && terminal_.HasSelection()) {
-            terminal_.ClearSelection();
+        if (key == VK_ESCAPE && ActiveTerm().HasSelection()) {
+            ActiveTerm().ClearSelection();
             return true;
         }
-        terminal_.KeyDown(key, modifiers);
+        ActiveTerm().KeyDown(key, modifiers);
         return true;
     }
-    return view_.KeyDown(key, modifiers);
+    return ActiveView().KeyDown(key, modifiers);
 }
 
 void Workbench::Char(wchar_t ch) {
@@ -1333,10 +1653,10 @@ void Workbench::Char(wchar_t ch) {
         return;
     }
     if (termFocused_ && bottomShown_) {
-        terminal_.Char(ch);
+        ActiveTerm().Char(ch);
         return;
     }
-    view_.Char(ch);
+    ActiveView().Char(ch);
 }
 
 void Workbench::PasteClipboardToTerminal() {
@@ -1350,25 +1670,25 @@ void Workbench::PasteClipboardToTerminal() {
         }
         CloseClipboard();
     }
-    if (!text.empty()) terminal_.Paste(text);
+    if (!text.empty()) ActiveTerm().Paste(text);
 }
 
 xgui::Input* Workbench::FocusedInput() {
     if (remoteOpen_) return remoteFocus_ == 0 ? &remoteTarget_ : &remotePassword_;
     if (paletteOpen_) return &paletteInput_;
-    return view_.FocusedInput();
+    return ActiveView().FocusedInput();
 }
 
 xgui::Rect Workbench::Tick(float seconds) {
-    xgui::Rect dirty = view_.Tick(seconds);
+    xgui::Rect dirty = ActiveView().Tick(seconds);
     for (auto* control : controls_) {
         const bool animated = control->TickAnimation(seconds);
         if (control->Tick(seconds) || animated) dirty = dirty.Union(control->Bounds().Inflate(3));
     }
     SyncGit();
-    terminal_.Poll();
-    const bool termAnim = terminal_.Tick(seconds);
-    const bool termDirty = terminal_.ConsumeDirty();
+    for (auto& tab : termTabs_) tab->term->Poll();
+    const bool termAnim = ActiveTerm().Tick(seconds);
+    const bool termDirty = ActiveTerm().ConsumeDirty();
     if ((termAnim || termDirty) && bottomShown_) dirty = dirty.Union(bottomRect_);
     if (layoutDirty_) dirty = bounds_;
     return dirty;
@@ -1396,10 +1716,12 @@ void Workbench::Paint(Renderer& renderer) {
         draw_.FillRound(bottomRect_, 4, card);
         draw_.StrokeRound(bottomRect_, 4, 1, line);
     }
-    view_.Paint(renderer, draw_, bounds_);
+    ActiveView().Paint(renderer, draw_, bounds_);
+    if (!fileTabBarRect_.Empty()) PaintFileTabs(renderer);
     if (leftShown_) draw_.FillRect(leftSplit_, base);
     if (rightShown_) draw_.FillRect(rightSplit_, base);
-    for (const auto& section : sections_) PaintSectionTitle(renderer, section);
+    for (const auto& section : sections_)
+        if (section.panel != "panel.terminal") PaintSectionTitle(renderer, section);
     for (const auto& row : rows_) PaintRow(renderer, row);
     if (bottomShown_) PaintTerminal(renderer);
     if (bottomShown_) {
@@ -1437,19 +1759,133 @@ void Workbench::PaintTopBar(Renderer& renderer) {
     }
 }
 
+Workbench::FileTabsGeom Workbench::ComputeFileTabs() const {
+    FileTabsGeom g;
+    if (fileTabBarRect_.Empty()) return g;
+    const float y = fileTabBarRect_.y + 3.f, h = kFileTabH - 6.f;
+    const float x0 = fileTabBarRect_.x + 6.f;
+    const float rightLimit = fileTabBarRect_.R() - 36.f;
+    const size_t n = std::max<size_t>(1, fileTabs_.size());
+    const float avail = std::max(120.f, rightLimit - x0 - 30.f);
+    const float tw = std::clamp(avail / static_cast<float>(n), 88.f, 196.f);
+    float x = x0;
+    for (size_t i = 0; i < fileTabs_.size() && x + tw <= rightLimit + 1.f; ++i) {
+        g.tabs.push_back({x, y, tw, h});
+        g.closes.push_back({x + tw - 22.f, y + 4.f, 18.f, 18.f});
+        x += tw + 2.f;
+    }
+    const float endX = g.tabs.empty() ? x0 : g.tabs.back().R();
+    g.plus = {endX + 4.f, y + 2.f, 24.f, 22.f};
+    return g;
+}
+
+Workbench::TermTabsGeom Workbench::ComputeTermTabs() const {
+    TermTabsGeom g;
+    if (bottomRect_.Empty()) return g;
+    const float y = bottomRect_.y + 3.f, h = kSectionH - 6.f;
+    const float x0 = bottomRect_.x + 6.f;
+    const float rightLimit = bottomRect_.R() - 48.f;
+    const size_t n = std::max<size_t>(1, termTabs_.size());
+    const float avail = std::max(80.f, rightLimit - x0 - 30.f);
+    const float tw = std::clamp(avail / static_cast<float>(n), 64.f, 124.f);
+    float x = x0;
+    for (size_t i = 0; i < termTabs_.size() && x + tw <= rightLimit + 1.f; ++i) {
+        g.tabs.push_back({x, y, tw, h});
+        g.closes.push_back({x + tw - 21.f, y + 2.f, 17.f, 18.f});
+        x += tw + 2.f;
+    }
+    g.tabsEnd = g.tabs.empty() ? x0 : g.tabs.back().R();
+    g.plus = {g.tabsEnd + 4.f, y, 24.f, h};
+    if (g.plus.R() > rightLimit) g.plus = {};
+    g.hitBand = {x0 - 2.f, bottomRect_.y + 2.f, std::max(0.f, rightLimit - x0 + 2.f), kSectionH - 4.f};
+    return g;
+}
+
+void Workbench::PaintFileTabs(Renderer& renderer) {
+    const auto stripBg = theme_.ColorOf("surface.card", Color{});
+    const auto activeBg = theme_.ColorOf("surface.base", Color{});
+    const auto hoverBg = theme_.ColorOf("item.hover", Color{});
+    const auto line = theme_.ColorOf("stroke.subtle", Color{});
+    draw_.FillRect(fileTabBarRect_, stripBg);
+    draw_.FillRect({fileTabBarRect_.x, fileTabBarRect_.B() - 1.f, fileTabBarRect_.w, 1.f}, line);
+    const auto geom = ComputeFileTabs();
+    const auto accent = Color::Hex(0xFF0F6CBD);
+    for (size_t i = 0; i < geom.tabs.size(); ++i) {
+        const auto& r = geom.tabs[i];
+        const bool active = static_cast<int>(i) == static_cast<int>(activeFile_);
+        if (active) draw_.FillRound(r, 4, activeBg);
+        else if (hotFileTab_ == static_cast<int>(i)) draw_.FillRound(r, 4, hoverBg);
+        if (active) draw_.FillRect({r.x + 10.f, r.B() - 2.f, r.w - 20.f, 2.f}, accent);
+        const auto& tab = *fileTabs_[i];
+        const auto& cur = tab.view->Current();
+        const std::wstring title = FolderTabTitle(cur ? cur->path : tab.requested);
+        TextSpec spec;
+        spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+        spec.size = 12;
+        spec.ellipsis = true;
+        const float textW = std::max(12.f, r.w - 32.f);
+        draw_.Text(renderer.AddText(title, spec, textW), {r.x + 10.f, r.y + 4.f, textW, 18},
+                   theme_.ColorOf(active ? "text.primary" : "text.secondary", Color{}));
+        TextSpec closeSpec;
+        closeSpec.family = spec.family;
+        closeSpec.size = 13;
+        closeSpec.align = 1;
+        draw_.Text(renderer.AddText(L"\u00d7", closeSpec, 18), geom.closes[i],
+                   theme_.ColorOf("text.tertiary", Color{}));
+    }
+    TextSpec plusSpec;
+    plusSpec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+    plusSpec.size = 15;
+    plusSpec.align = 1;
+    draw_.Text(renderer.AddText(L"+", plusSpec, 24), geom.plus, theme_.ColorOf("text.secondary", Color{}));
+}
+
 void Workbench::PaintTerminal(Renderer& renderer) {
     if (terminalRect_.Empty()) return;
-    terminal_.Paint(renderer, draw_);
-    const std::wstring status = terminal_.StatusText();
-    if (status.empty()) return;
-    TextSpec spec;
-    spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-    spec.size = 11;
-    spec.align = 2;
-    spec.ellipsis = true;
-    const float maxW = std::min(420.f, std::max(60.f, bottomRect_.w * .45f));
-    const auto id = renderer.AddText(status, spec, maxW);
-    draw_.Text(id, {bottomRect_.R() - 34 - maxW, bottomRect_.y + 5, maxW, 18}, theme_.ColorOf("text.tertiary", Color{}));
+    ActiveTerm().Paint(renderer, draw_);
+    const auto geom = ComputeTermTabs();
+    const auto activeBg = theme_.ColorOf("surface.base", Color{});
+    const auto hoverBg = theme_.ColorOf("item.hover", Color{});
+    for (size_t i = 0; i < geom.tabs.size(); ++i) {
+        const auto& r = geom.tabs[i];
+        const bool active = static_cast<int>(i) == static_cast<int>(activeTerm_);
+        if (active) draw_.FillRound(r, 4, activeBg);
+        else if (hotTermTab_ == static_cast<int>(i)) draw_.FillRound(r, 4, hoverBg);
+        if (active) draw_.FillRect({r.x + 10.f, r.B() - 2.f, r.w - 20.f, 2.f}, Color::Hex(0xFF0F6CBD));
+        TextSpec spec;
+        spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+        spec.size = 11.5f;
+        spec.ellipsis = true;
+        const float tw = std::max(10.f, r.w - 28.f);
+        draw_.Text(renderer.AddText(termTabs_[i]->title, spec, tw), {r.x + 8.f, r.y + 2.f, tw, 18},
+                   theme_.ColorOf(active ? "text.primary" : "text.secondary", Color{}));
+        TextSpec closeSpec;
+        closeSpec.family = spec.family;
+        closeSpec.size = 12;
+        closeSpec.align = 1;
+        draw_.Text(renderer.AddText(L"\u00d7", closeSpec, 17), geom.closes[i],
+                   theme_.ColorOf("text.tertiary", Color{}));
+    }
+    if (!geom.plus.Empty()) {
+        TextSpec plusSpec;
+        plusSpec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+        plusSpec.size = 14;
+        plusSpec.align = 1;
+        draw_.Text(renderer.AddText(L"+", plusSpec, 24), geom.plus, theme_.ColorOf("text.secondary", Color{}));
+    }
+    const std::wstring status = ActiveTerm().StatusText();
+    const float leftBound = geom.tabsEnd + 42.f;
+    const float rightBound = bottomRect_.R() - 48.f;
+    if (!status.empty() && rightBound - leftBound > 110.f) {
+        TextSpec spec;
+        spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+        spec.size = 11;
+        spec.align = 2;
+        spec.ellipsis = true;
+        const float maxW = rightBound - leftBound;
+        draw_.Text(renderer.AddText(status, spec, maxW), {leftBound, bottomRect_.y + 5, maxW, 18},
+                   theme_.ColorOf("text.tertiary", Color{}));
+    }
 }
 
 void Workbench::PaintSectionTitle(Renderer& renderer, const PanelSection& section) {

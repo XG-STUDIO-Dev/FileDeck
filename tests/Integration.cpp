@@ -955,8 +955,8 @@ void TestWorkbench() {
     Check(renderer.SavePng(L"workbench-light.png"), "save workbench light");
 
     // 修改时间列排序：左栏 208 + 分隔条 6 → 视图 frame.x = 214，表头 y = 40 + 77
-    workbench.Press({820, 130}, false);
-    workbench.Release({820, 130});
+    workbench.Press({820, 162}, false);
+    workbench.Release({820, 162});
     workbench.Draw(renderer, renderer.ClientRect());
     Check(workbench.VisibleRow(1)->name == L"main.cpp" && workbench.VisibleRow(3)->name == L"README.md",
           "workbench sort by modified time");
@@ -1184,11 +1184,11 @@ void TestRemote() {
     workbench.Draw(renderer, renderer.ClientRect());
     Check(renderer.SavePng(L"remote-browse.png"), "save remote browse");
     opened.clear();
-    workbench.Press({420, 168}, true);
-    workbench.Release({420, 168});
+    workbench.Press({420, 200}, true);
+    workbench.Release({420, 200});
     Check(opened == L"sftp://3/docs/assets", "remote folder navigates");
-    workbench.Press({420, 204}, true);
-    workbench.Release({420, 204});
+    workbench.Press({420, 236}, true);
+    workbench.Release({420, 236});
     Check(workbench.OperationStatus() == L"远程文件首版仅支持浏览", "remote file is read-only");
     workbench.KeyDown(VK_F2);
     Check(!workbench.FocusedInput(), "rename disabled on remote");
@@ -1435,8 +1435,9 @@ void TestComposition() {
 namespace filedeck {
 
 struct TerminalTestAccess {
-    static void Seed(TerminalPanel& panel, xgui::Renderer& renderer, const xgui::Rect& r, int lineCount) {
-        panel.SeedOffscreenTest(renderer, r, lineCount);
+    static void Seed(TerminalPanel& panel, xgui::Renderer& renderer, const xgui::Rect& r, int lineCount,
+                     const std::string& tag = "line") {
+        panel.SeedOffscreenTest(renderer, r, lineCount, tag);
     }
     static float CellW(TerminalPanel& p) { return p.TestCellWidth(); }
     static float CellH(TerminalPanel& p) { return p.TestCellHeight(); }
@@ -1564,6 +1565,96 @@ void TestTerminalUi() {
     popups.CloseAll();
 }
 
+std::shared_ptr<Listing> MakeTabListing(const wchar_t* path, const wchar_t* file) {
+    auto listing = std::make_shared<Listing>();
+    listing->path = path;
+    listing->complete = listing->watching = true;
+    listing->rows.push_back(std::make_shared<Entry>(file, 42, false));
+    return listing;
+}
+
+void TestTabs() {
+    auto& popups = xgui::PopupHost::Instance();
+    popups.CloseAll();
+    popups.Tick(.5f);
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(1320, 800), "tabs offscreen renderer");
+    popups.Attach(&renderer, renderer.ClientRect());
+
+    const auto layout = std::filesystem::temp_directory_path() / L"filedeck-tabs-test" / L"layout.json";
+    std::error_code ignored;
+    std::filesystem::remove(layout, ignored);
+    std::vector<std::wstring> openedPaths;
+    Workbench workbench([&](std::wstring p) { openedPaths.push_back(std::move(p)); }, {}, {}, layout.wstring());
+    workbench.Show(MakeTabListing(L"C:\\Alpha", L"alpha-one.txt"));
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(workbench.FileTabCount() == 1 && workbench.CurrentPath() == L"C:\\Alpha", "initial folder tab");
+
+    workbench.NewFileTab(L"C:\\Beta");
+    Check(workbench.FileTabCount() == 2 && workbench.ActiveFileTab() == 1 && openedPaths.back() == L"C:\\Beta",
+          "new folder tab requests its own path");
+    workbench.Show(MakeTabListing(L"C:\\Beta", L"beta-one.txt"));
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(workbench.CurrentPath() == L"C:\\Beta" && workbench.VisibleRow(0)->name == L"beta-one.txt",
+          "folder tab 2 has independent view state");
+
+    const xgui::Rect bar = workbench.FileTabBarRect();
+    Check(bar.h > 20.f && bar.y >= 39.f && bar.y < 80.f, "folder tab bar sits between top bar and view");
+    workbench.Press({bar.x + 24.f, bar.y + bar.h * .5f}, false);
+    workbench.Release({bar.x + 24.f, bar.y + bar.h * .5f});
+    Check(workbench.ActiveFileTab() == 0 && workbench.CurrentPath() == L"C:\\Alpha",
+          "click folder tab switches to its directory");
+
+    // 后台标签返回的目录快照必须投递到它自己的 FileView，不能覆盖当前视图
+    workbench.Show(MakeTabListing(L"C:\\Beta", L"beta-two.txt"));
+    Check(workbench.CurrentPath() == L"C:\\Alpha" && workbench.VisibleRow(0)->name == L"alpha-one.txt",
+          "background snapshot does not hijack active tab");
+    workbench.SelectFileTab(1);
+    Check(workbench.CurrentPath() == L"C:\\Beta" && workbench.VisibleRow(0)->name == L"beta-two.txt",
+          "background snapshot routed to owning folder tab");
+
+    Check(workbench.KeyDown('T', shortcut::Ctrl), "Ctrl+T handled");
+    Check(workbench.FileTabCount() == 3, "Ctrl+T adds folder tab");
+    workbench.CloseFileTab(2);
+    Check(workbench.FileTabCount() == 2, "close folder tab");
+
+    workbench.Draw(renderer, renderer.ClientRect());
+    TerminalTestAccess::Seed(workbench.Terminal(), renderer, workbench.TerminalRect(), 40, "tabzero");
+    Check(workbench.Terminal().ScreenText().find(L"tabzero-") != std::wstring::npos, "terminal tab 0 buffer seeded");
+    workbench.NewTerminalTab();
+    Check(workbench.TerminalTabCount() == 2 && workbench.ActiveTerminalTab() == 1, "new terminal tab selected");
+    workbench.Draw(renderer, renderer.ClientRect());
+    TerminalTestAccess::Seed(workbench.Terminal(), renderer, workbench.TerminalRect(), 40, "tabtwo");
+    Check(workbench.Terminal().ScreenText().find(L"tabtwo-") != std::wstring::npos &&
+          workbench.Terminal().ScreenText().find(L"tabzero") == std::wstring::npos,
+          "terminal tab 1 owns a separate terminal screen");
+    workbench.SelectTerminalTab(0);
+    Check(workbench.Terminal().ScreenText().find(L"tabzero-") != std::wstring::npos,
+          "switching back preserves terminal tab 0 session screen");
+
+    const float stripY = workbench.TerminalRect().y - 14.f;
+    const float stripX = workbench.TerminalRect().x + 12.f;
+    workbench.Press({stripX, stripY}, false);
+    workbench.Release({stripX, stripY});
+    Check(workbench.ActiveTerminalTab() == 0, "mouse click terminal tab strip selects session");
+    Check(workbench.KeyDown('T', shortcut::Ctrl | shortcut::Shift) && workbench.TerminalTabCount() == 3,
+          "Ctrl+Shift+T creates another terminal tab");
+    workbench.CloseTerminalTab(2);
+    Check(workbench.TerminalTabCount() == 2, "close terminal tab removes session");
+
+    workbench.TogglePanel("panel.toolbox");
+    workbench.TogglePanel("panel.toolbox");
+    {
+        std::ifstream file(layout);
+        const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        Check(text.find("\"fileTabs\"") != std::string::npos, "layout persists folder tabs");
+    }
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(renderer.SavePng(L"workbench-tabs.png"), "save tabs preview");
+    std::filesystem::remove_all(layout.parent_path(), ignored);
+    popups.CloseAll();
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1585,6 +1676,7 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "composition") TestComposition();
         else if (std::string_view(argv[1]) == "dirty") TestDirty();
         else if (std::string_view(argv[1]) == "terminal-ui") TestTerminalUi();
+        else if (std::string_view(argv[1]) == "tabs") TestTabs();
         else result = 1;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "%s\n", ex.what());

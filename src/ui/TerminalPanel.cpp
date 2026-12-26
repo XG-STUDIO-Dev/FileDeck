@@ -897,7 +897,7 @@ void TerminalPanel::Paint(xgui::Renderer& renderer, xgui::DrawList& dl) {
     impl_->Paint(renderer, dl);
 }
 
-void TerminalPanel::SeedOffscreenTest(xgui::Renderer& renderer, const xgui::Rect& r, int lineCount) {
+void TerminalPanel::SeedOffscreenTest(xgui::Renderer& renderer, const xgui::Rect& r, int lineCount, const std::string& tag) {
     impl_->rect = r;
     impl_->ComputeMetrics(renderer);
     const auto [gc, gr] = impl_->GridFor(r);
@@ -908,7 +908,7 @@ void TerminalPanel::SeedOffscreenTest(xgui::Renderer& renderer, const xgui::Rect
     impl_->pixelRows = gr;
     std::string bytes;
     for (int i = 0; i < lineCount; ++i) {
-        bytes += "line-" + (i < 10 ? std::string("0") : std::string()) + std::to_string(i) + " alpha beta gamma\r\n";
+        bytes += tag + "-" + (i < 10 ? std::string("0") : std::string()) + std::to_string(i) + " alpha beta gamma\r\n";
     }
     vterm_input_write(impl_->vt, bytes.data(), bytes.size());
     vterm_screen_flush_damage(impl_->screen);

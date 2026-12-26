@@ -35,17 +35,19 @@ C++ 统一使用 MSVC `/MD`（不用 `/MT`），VC 运行库随应用 app-local 
 ```text
 ┌ 顶栏：操作 | 命令面板 | 快捷操作 | 地址栏 ─────────────┐
 ├──────────┬────────────────────────────┬──────────────┤
-│ 左栏      │ 中央：虚拟文件列表           │ 右栏          │
+│ 左栏      │ 文件夹标签栏（多标签 + 切换） │ 右栏          │
+│          │ 中央：虚拟文件列表           │ 右栏          │
 │ 工具箱    │                            │ 标签          │
 │ 远程文件  │                            │ 快速访问      │
 │ Git 更改  │                            │ 收藏夹        │
 │ Git 提交  │                            │ 此电脑        │
 │          ├────────────────────────────┤              │
-│          │ 底部：终端（夹在左右栏中间）  │              │
+│          │ 底部：多标签终端（夹在两栏间）│              │
 └──────────┴────────────────────────────┴──────────────┘
 ```
 
 - 顶栏的操作菜单、命令面板、快捷操作和快捷键必须共用 `ActionRegistry`：命令 ID、标题、图标、快捷键、启用条件、执行函数只注册一次。
+- 中央文件区与底部终端都支持多标签页：每个文件夹标签持有独立的 `FileView`（各自的历史、滚动和选区互不覆盖，后台标签的异步目录快照按路径投递回所属标签），底部终端每个标签持有独立的 ConPTY + libvterm 会话（后台会话继续 `Poll` 读取管道避免阻塞）。支持标签点击切换、`×` 关闭、`+` 新建及快捷键 `Ctrl+T`（新建文件夹标签）/`Ctrl+Shift+T`（新建终端标签）；文件夹标签至少保留一个；文件夹标签路径写入 `layout.json` 的 `fileTabs` 并在重新激活时懒加载。
 - 所有面板都接入统一的 View 系统：可关闭、可从“视图”菜单恢复，显示状态/尺寸写 JSON 持久化。分隔条必须有始终可见的拖动带和把手，不能只做透明热区。
 - 第一版只做分隔条缩放、关闭/恢复和布局持久化；跨区域拖拽停靠放二期，不要一上来做完整 VS Code docking。
 - 左侧的“工具箱”先放高频动作入口，不要变成插件平台或脚本市场。
@@ -100,7 +102,7 @@ cmake --install .build --config Release --prefix .build/package
 
 - 依赖目录默认名为 `XGStudio-cpp-Core` 和 `XGStudio-cpp-UI-Pro`。也可在首次配置时传 `-DXGSTUDIO_ROOT=<共同父目录>`，或分别用 CMake 变量 `XG_CORE_DIR`、`XG_UI_PRO_DIR` 指定源码根目录。
 - 程序为 `.build/Release/FileDeck.exe`，可传入一个目录参数，默认浏览当前工作目录。安装目录包含程序、`filedeck-sidecar.exe` 和 app-local VC 运行库；sidecar 由 CMake 调用 Go 工具链构建（找不到 `go` 时警告并跳过；也可用环境变量 `FILEDECK_SIDECAR` 覆盖 sidecar 路径）。
-- `core.local` 使用临时目录验证枚举和监听；`ui.navigation` 离屏验证地址栏、面包屑、导航历史和筛选焦点；`ui.offscreen` 在构建目录生成 `light.png`、`dark.png`；`ui.composition` 用隐藏窗口验证 DirectComposition；`ui.dirty` 离屏模拟局部 `rcPaint` 与 `WM_TIMER` 先后顺序，差分比对场景纹理像素，验证切换/关闭下拉菜单与关闭终端面板无残影且菜单关闭后不残留悬停项；`ui.terminal-ui` 不依赖 ConPTY 直接注入 libvterm 滚屏历史，离屏验证小数滚轮平滑滚动与即时脏区重绘、滚动条滑块拖动、鼠标拖拽选区高亮、`Ctrl+C`/右键复制到剪贴板；`core.remote` 启动真实 sidecar 验证握手和连接失败事件；`remote.sidecar` 在 `src/sidecar/` 运行 Go 端到端测试（内置 ssh+sftp 测试服务器）。
+- `core.local` 使用临时目录验证枚举和监听；`ui.navigation` 离屏验证地址栏、面包屑、导航历史和筛选焦点；`ui.offscreen` 在构建目录生成 `light.png`、`dark.png`；`ui.composition` 用隐藏窗口验证 DirectComposition；`ui.dirty` 离屏模拟局部 `rcPaint` 与 `WM_TIMER` 先后顺序，差分比对场景纹理像素，验证切换/关闭下拉菜单与关闭终端面板无残影且菜单关闭后不残留悬停项；`ui.terminal-ui` 不依赖 ConPTY 直接注入 libvterm 滚屏历史，离屏验证小数滚轮平滑滚动与即时脏区重绘、滚动条滑块拖动、鼠标拖拽选区高亮、`Ctrl+C`/右键复制到剪贴板；`ui.tabs` 离屏验证文件夹多标签切换与后台快照隔离路由、终端多标签会话缓冲独立与标签栏鼠标切换；`core.remote` 启动真实 sidecar 验证握手和连接失败事件；`remote.sidecar` 在 `src/sidecar/` 运行 Go 端到端测试（内置 ssh+sftp 测试服务器）。
 
 - 代码落地后按改动范围完成编译和相关验证；涉及 UI/窗口时优先离屏渲染验证，不在用户主桌面随意弹出可见 GUI 窗口。
 - 用无头 Edge/Chrome 做界面测试时，只清理本次启动的进程树，禁止按进程名批量关闭浏览器。

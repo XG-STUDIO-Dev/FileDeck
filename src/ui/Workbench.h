@@ -40,29 +40,46 @@ public:
     void Release(xgui::Point point);
     void CancelPointer();
     bool ContextMenu(std::optional<xgui::Point> point = {});
-    void SetShellMenu(std::function<void(ShellRequest)> send) { view_.SetShellMenu(std::move(send)); }
-    xgui::Rect MenuAnchor() const { return view_.MenuAnchor(); }
-    void UpdateMenu(ShellUpdate update) { view_.UpdateMenu(std::move(update)); }
+    void SetShellMenu(std::function<void(ShellRequest)> send);
+    xgui::Rect MenuAnchor() const { return ActiveView().MenuAnchor(); }
+    void UpdateMenu(ShellUpdate update);
     void Blur();
-    void OperationFinished(const FileOperationResult& result) { view_.OperationFinished(result); }
+    void OperationFinished(const FileOperationResult& result);
     bool Wheel(xgui::Point point, float steps);
     int Cursor() const;
     int OpenMenuIndex() const { return opMenu_.OpenIndex(); }
     xgui::Control* HitTest(xgui::Point point);
     bool NeedsLayout() const;
-    int LiveRows() const { return view_.LiveRows(); }
-    int VisibleRows() const { return view_.VisibleRows(); }
-    int SelectedCount() const { return view_.SelectedCount(); }
-    Row VisibleRow(int index) const { return view_.VisibleRow(index); }
-    const std::wstring& OperationStatus() const { return view_.OperationStatus(); }
+    int LiveRows() const;
+    int VisibleRows() const;
+    int SelectedCount() const;
+    Row VisibleRow(int index) const;
+    const std::wstring& OperationStatus() const;
 
     bool PanelVisible(std::string_view id) const;
     void TogglePanel(std::string_view id);
     void OpenPalette();
     void ClosePalette();
-    TerminalPanel& Terminal() { return terminal_; }
+    TerminalPanel& Terminal() { return ActiveTerm(); }
     bool TerminalFocused() const { return termFocused_; }
     const xgui::Rect& TerminalRect() const { return terminalRect_; }
+
+    int FileTabCount() const { return static_cast<int>(fileTabs_.size()); }
+    int ActiveFileTab() const { return static_cast<int>(activeFile_); }
+    void NewFileTab(const std::wstring& path = {});
+    void SelectFileTab(int index);
+    void CloseFileTab(int index);
+
+    int TerminalTabCount() const { return static_cast<int>(termTabs_.size()); }
+    int ActiveTerminalTab() const { return static_cast<int>(activeTerm_); }
+    void NewTerminalTab();
+    void SelectTerminalTab(int index);
+    void CloseTerminalTab(int index);
+    const xgui::Rect& FileTabBarRect() const { return fileTabBarRect_; }
+    std::wstring CurrentPath() const {
+        const auto& cur = ActiveView().Current();
+        return cur ? cur->path : std::wstring();
+    }
 
     void SetRemoteConnections(std::vector<RemoteConnection> connections);
     void SetRemoteNotice(std::wstring text);
@@ -72,6 +89,42 @@ public:
     const std::vector<RemoteConnection>& RemoteConnections() const { return remoteConns_; }
 
 private:
+    struct FileTab {
+        uint64_t id = 0;
+        std::wstring requested;
+        std::unique_ptr<FileView> view;
+    };
+    struct TermTab {
+        uint64_t id = 0;
+        std::wstring title;
+        std::unique_ptr<TerminalPanel> term;
+    };
+    struct TermTabsGeom {
+        std::vector<xgui::Rect> tabs;
+        std::vector<xgui::Rect> closes;
+        xgui::Rect plus;
+        xgui::Rect hitBand;
+        float tabsEnd = 0.f;
+    };
+    struct FileTabsGeom {
+        std::vector<xgui::Rect> tabs;
+        std::vector<xgui::Rect> closes;
+        xgui::Rect plus;
+    };
+
+    FileView& ActiveView() { return *fileTabs_[activeFile_]->view; }
+    const FileView& ActiveView() const { return *fileTabs_[activeFile_]->view; }
+    TerminalPanel& ActiveTerm() { return *termTabs_[activeTerm_]->term; }
+    const TerminalPanel& ActiveTerm() const { return *termTabs_[activeTerm_]->term; }
+
+    std::unique_ptr<FileTab> MakeFileTab(const std::wstring& path);
+    std::unique_ptr<TermTab> MakeTermTab();
+    void OnTabOpen(uint64_t id, std::wstring path);
+    void RequestPathForActive(const std::wstring& path);
+    TermTabsGeom ComputeTermTabs() const;
+    FileTabsGeom ComputeFileTabs() const;
+    void PaintFileTabs(xgui::Renderer& renderer);
+
     struct GitInfo {
         std::wstring key;
         bool repo = false;
@@ -137,8 +190,19 @@ private:
     std::function<void(std::wstring)> open_;
     std::function<void(std::wstring, int, std::wstring, std::wstring)> remoteConnect_;
     std::function<void(uint32_t)> remoteDisconnect_;
-    FileView view_;
-    TerminalPanel terminal_;
+    std::vector<std::unique_ptr<FileTab>> fileTabs_;
+    size_t activeFile_ = 0;
+    uint64_t nextFileTabId_ = 1;
+    std::vector<std::unique_ptr<TermTab>> termTabs_;
+    size_t activeTerm_ = 0;
+    uint64_t nextTermTabId_ = 1;
+    uint64_t nextTermTitleSeq_ = 1;
+    std::function<void()> terminalNotify_;
+    std::function<void()> closeCallback_;
+    std::function<void(FileOperationRequest)> operationCallback_;
+    ShellIcons* shellIcons_ = nullptr;
+    std::function<void(ShellRequest)> shellMenuSend_;
+    bool dark_ = false;
     xgui::Theme theme_;
     xgui::DrawList draw_;
     xgui::MenuBar opMenu_;
@@ -152,6 +216,9 @@ private:
     xgui::Rect topRect_, leftRect_, rightRect_, bottomRect_, viewFrame_, addrRect_;
     xgui::Rect leftSplit_, rightSplit_, bottomSplit_;
     xgui::Rect terminalRect_;
+    xgui::Rect fileTabBarRect_;
+    int hotFileTab_ = -1;
+    int hotTermTab_ = -1;
     bool termFocused_ = false;
     bool termMouse_ = false;
     bool leftShown_ = true, rightShown_ = true, bottomShown_ = true;
