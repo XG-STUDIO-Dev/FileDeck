@@ -20,6 +20,12 @@ namespace {
 
 using namespace xgui;
 
+// VirtualList 只管理可见行，命中和悬停由 FileView 按文件处理。
+class FileRows final : public VirtualList {
+    void OnPointerDown(const Point&) override {}
+    void OnPointerMove(const Point&) override {}
+};
+
 bool IsRemotePath(std::wstring_view path) {
     return path.starts_with(L"sftp://");
 }
@@ -55,6 +61,64 @@ void Bind(Button& button, const Action& action) {
     button.SetOnPress([&action] { ActionRegistry::Invoke(action); });
 }
 
+void DrawGenericIcon(DrawList& dl, const Entry& entry, Rect box, bool dark) {
+    const float unit = box.w / 16;
+    auto fill = [&](float x, float y, float w, float h, Color color) {
+        dl.FillRect({box.x + x * unit, box.y + y * unit, w * unit, h * unit}, color);
+    };
+    if (entry.directory) {
+        const auto back = Color::Hex(0xFFCF8219);
+        fill(0, 2, 6, 3, back);
+        fill(0, 3.5f, 16, 10.5f, back);
+        fill(1, 4.5f, 14, 2, Color::Hex(0xFFFFF3D0));
+        fill(0, 5.5f, 16, 8, Color::Hex(0xFFFFC342));
+        fill(0, 5.5f, 16, 1, Color::Hex(0xFFFFD878));
+        return;
+    }
+    const auto dot = entry.name.rfind(L'.');
+    const auto ext = dot == std::wstring::npos ? std::wstring_view{} : std::wstring_view(entry.name).substr(dot);
+    auto is = [&](std::wstring_view suffix) {
+        return ext.size() == suffix.size() && CompareStringOrdinal(ext.data(), int(ext.size()),
+                suffix.data(), int(suffix.size()), TRUE) == CSTR_EQUAL;
+    };
+    const bool code = is(L".cpp") || is(L".h") || is(L".go") || is(L".js") || is(L".json") || is(L".xml");
+    const bool image = is(L".png") || is(L".jpg") || is(L".jpeg") || is(L".svg") || is(L".webp");
+    const bool app = is(L".bat") || is(L".exe") || is(L".ps1") || is(L".cmd");
+    const auto ink = Color::Hex(dark ? 0xFFB7C6D7 : 0xFF566D83);
+    const auto mark = Color::Hex(code ? (dark ? 0xFF80C5FF : 0xFF116CB4) :
+                                 image ? (dark ? 0xFF64DCC1 : 0xFF057965) :
+                                 app ? (dark ? 0xFFC7A3FF : 0xFF7546AF) :
+                                       (dark ? 0xFFB7C6D7 : 0xFF566D83));
+    auto line = [&](float x, float y, float x1, float y1, Color color, float weight = .55f) {
+        dl.Line({box.x + x * unit, box.y + y * unit}, {box.x + x1 * unit, box.y + y1 * unit},
+                std::max(1.f, weight * unit), color);
+    };
+    line(2.5f, 1.5f, 9.5f, 1.5f, ink);
+    line(9.5f, 1.5f, 13.5f, 5.5f, ink);
+    line(13.5f, 5.5f, 13.5f, 14.5f, ink);
+    line(13.5f, 14.5f, 2.5f, 14.5f, ink);
+    line(2.5f, 14.5f, 2.5f, 1.5f, ink);
+    line(9.5f, 1.5f, 9.5f, 5.5f, ink);
+    line(9.5f, 5.5f, 13.5f, 5.5f, ink);
+    if (code || app) {
+        const float dx = app ? -1.f : 1.f;
+        line(5.5f + dx, 8, 5.5f - dx, 10, mark, .85f);
+        line(5.5f - dx, 10, 5.5f + dx, 12, mark, .85f);
+        if (app) line(8, 12, 11, 12, mark, .85f);
+        else {
+            line(9.5f, 8, 11.5f, 10, mark, .85f);
+            line(11.5f, 10, 9.5f, 12, mark, .85f);
+        }
+    } else if (image) {
+        dl.Circle({box.x + 5.5f * unit, box.y + 7 * unit}, unit, mark);
+        line(4.5f, 12, 8.5f, 8, mark, .9f);
+        line(8.5f, 8, 11.5f, 11, mark, .9f);
+    } else {
+        fill(5, 8, 6, 1, mark);
+        fill(5, 11, 4, 1, mark);
+    }
+}
+
 std::wstring TypeLabel(const Entry& entry) {
     if (entry.directory) return L"文件夹";
     const auto dot = entry.name.rfind(L'.');
@@ -81,14 +145,14 @@ struct Columns {
 
 Columns ColumnsFor(float width) {
     Columns c{};
-    c.sizeW = 88;
-    c.timeW = 144;
-    c.typeW = 104;
+    c.sizeW = width >= 260 ? 88.f : 0.f;
+    c.timeW = width >= 410 ? 144.f : 0.f;
+    c.typeW = width >= 520 ? 104.f : 0.f;
     c.sizeX = width - 20 - c.sizeW;
     c.timeX = c.sizeX - c.timeW;
     c.typeX = c.timeX - c.typeW;
     c.nameX = 44;
-    c.nameW = std::max(60.f, c.typeX - 12 - c.nameX);
+    c.nameW = std::max(1.f, c.typeX - 12 - c.nameX);
     return c;
 }
 
@@ -134,8 +198,10 @@ std::unordered_map<std::wstring_view, bool> RowTypes(const std::vector<Row>& row
 }
 
 FileView::FileView(std::function<void(std::wstring)> open, std::function<void()> close,
-                   std::function<void(FileOperationRequest)> operation, ShellIcons* icons)
-    : open_(std::move(open)), close_(std::move(close)), operation_(std::move(operation)), shellIcons_(icons), actions_({
+                   std::function<void(FileOperationRequest)> operation, ShellIcons* icons,
+                   std::shared_ptr<FileIconCache> cache)
+    : open_(std::move(open)), close_(std::move(close)), operation_(std::move(operation)), shellIcons_(icons),
+      iconCache_(cache ? std::move(cache) : std::make_shared<FileIconCache>()), actions_({
         {"folder.back", L"后退", 0xE72B, shortcut::Alt | VK_LEFT,
             [this] { return historyIndex_ > 0; },
             [this] { Navigate(history_[historyIndex_ - 1], historyIndex_ - 1); }},
@@ -189,7 +255,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
         {"menu.window", L"窗口", 0, shortcut::Alt | 'W',
             [] { return true; }, [this] { menuBar_.OpenItem(3); }},
         {"view.dark", L"深色主题", 0, -1,
-            [] { return true; }, [this] { SetDark(!dark_); }},
+            [] { return true; }, [this] { if (changeTheme_) changeTheme_(!dark_); else SetDark(!dark_); }},
         {"sort.name", L"名称", 0, -1,
             [this] { return current_ != nullptr; }, [this] { SetSort(SortColumn::Name); }},
         {"sort.size", L"大小", 0, -1,
@@ -197,7 +263,15 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
         {"sort.time", L"修改时间", 0, -1,
             [this] { return current_ != nullptr; }, [this] { SetSort(SortColumn::Modified); }},
         {"sort.type", L"类型", 0, -1,
-            [this] { return current_ != nullptr; }, [this] { SetSort(SortColumn::Type); }}
+            [this] { return current_ != nullptr; }, [this] { SetSort(SortColumn::Type); }},
+        {"view.details", L"详细信息", 0, -1,
+            [] { return true; }, [this] { SetViewMode(ViewMode::Details); }},
+        {"view.list", L"列表", 0, -1,
+            [] { return true; }, [this] { SetViewMode(ViewMode::List); }},
+        {"view.medium", L"中图标", 0, -1,
+            [] { return true; }, [this] { SetViewMode(ViewMode::MediumIcons); }},
+        {"view.large", L"大图标", 0, -1,
+            [] { return true; }, [this] { SetViewMode(ViewMode::LargeIcons); }}
     }), contextMenu_([this](ShellRequest::Kind kind, UINT id) { MenuCommand(kind, id); }) {
     for (auto* control : controls_) control->AttachTheme(&theme_);
     contextMenu_.AttachTheme(&theme_);
@@ -210,11 +284,16 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
     Bind(sortType_, actions_.Get("sort.type"));
     Bind(sortTime_, actions_.Get("sort.time"));
     Bind(sortSize_, actions_.Get("sort.size"));
+    Bind(viewDetails_, actions_.Get("view.details"));
+    Bind(viewList_, actions_.Get("view.list"));
+    Bind(viewMedium_, actions_.Get("view.medium"));
+    Bind(viewLarge_, actions_.Get("view.large"));
     AddMenu("menu.file", {"folder.address", "folder.refresh", "folder.up", "", "file.open",
                           "folder.new", "file.rename", "file.delete", "", "app.close"});
-    AddMenu("menu.view", {"folder.filter", "sort.name", "sort.type", "sort.time", "sort.size", "", "view.dark",
-                          "", "panel.toolbox", "panel.remote", "panel.git", "panel.tabs", "panel.quick",
-                          "panel.favorites", "panel.pc", "panel.network", "panel.terminal"});
+    AddMenu("menu.view", {"view.details", "view.list", "view.medium", "view.large", "",
+                           "folder.filter", "sort.name", "sort.type", "sort.time", "sort.size", "", "view.dark",
+                           "", "panel.toolbox", "panel.remote", "panel.git", "panel.tabs", "panel.quick",
+                           "panel.favorites", "panel.pc", "panel.network", "panel.terminal"});
     AddMenu("menu.tools", {"folder.refresh", "folder.address", "folder.filter", "", "file.selectAll", "file.rename", "file.delete"});
     AddMenu("menu.window", {"app.close"});
     crumbs_.SetOnItemClick([this](int i) { Navigate(paths_.at(i)); });
@@ -233,7 +312,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
         RebuildRows();
     });
 
-    list_ = new VirtualList;
+    list_ = new FileRows;
     scroll_.SetContent(list_);
     list_->SetRowHeight(36);
     SetDark(false);
@@ -263,8 +342,13 @@ void FileView::FillMenu(Menu& menu, const std::vector<std::string_view>& command
         items.push_back([&action] { ActionRegistry::Invoke(action); });
         std::wstring title = action.title;
         if (command.starts_with("sort.")) title = L"按" + title + L"排序";
-        if (command == "view.dark" && dark_ && !icons_) title += L" (已启用)";
-        const auto index = command == "view.dark" ? menu.AddToggle(title, dark_) :
+        const bool checked = command == "view.dark" ? dark_ :
+            (command == "view.details" && viewMode_ == ViewMode::Details) ||
+            (command == "view.list" && viewMode_ == ViewMode::List) ||
+            (command == "view.medium" && viewMode_ == ViewMode::MediumIcons) ||
+            (command == "view.large" && viewMode_ == ViewMode::LargeIcons);
+        if (checked && !icons_) title += L" (当前)";
+        const auto index = command.starts_with("view.") ? menu.AddToggle(title, checked) :
             menu.AddItem(title, ShortcutLabel(action.key), icons_ ? action.glyph : 0);
         menu.SetEnabledItem(index, action.enabled());
         if (command == "file.delete") menu.SetDanger(index, true);
@@ -290,12 +374,12 @@ bool FileView::ContextMenu(std::optional<Point> point) {
     if (point) {
         anchor = *point;
         scroll_.ScrollTo(scroll_.Offset());
-        list_->OnPointerDown({anchor.x, anchor.y + scroll_.Offset()});
-        const int index = list_->Selected();
+        const int index = ItemAt(anchor);
         if (!std::binary_search(selection_.begin(), selection_.end(), index)) SelectRow(index);
     } else if (Selected()) {
         RevealSelection();
-        anchor.y = viewport.y + (list_->Selected() + 1) * list_->RowHeight() - scroll_.Offset();
+        const auto box = ItemBounds(focusIndex_);
+        anchor = {box.x + 24, box.B()};
     }
 
     std::vector<const Action*> commands;
@@ -428,6 +512,7 @@ void FileView::ToolbarInput::OnPointerMove(const Point& point) {
 void FileView::FocusInput(Input& input, bool selectAll) {
     if (focused_ != &input) Blur();
     focused_ = &input;
+    layoutDirty_ = true;
     input.SetStateBit(ControlState::Focused, true);
     if (selectAll) {
         input.SetCaret(static_cast<int>(input.Text().size()));
@@ -573,9 +658,9 @@ void FileView::OperationFinished(const FileOperationResult& result) {
     if (!request.names.empty() && !selection_.empty()) {
         std::unordered_set<std::wstring_view> affected(request.names.begin(), request.names.end());
         std::erase_if(selection_, [&](int i) { return affected.contains(visible_[i]->name); });
-        if (!std::binary_search(selection_.begin(), selection_.end(), list_->Selected()))
-            list_->SetSelected(selection_.empty() ? -1 : selection_.front());
-        rangeAnchor_ = list_->Selected();
+        if (!std::binary_search(selection_.begin(), selection_.end(), focusIndex_))
+            focusIndex_ = selection_.empty() ? -1 : selection_.front();
+        rangeAnchor_ = focusIndex_;
     }
     selectName_ = request.newName;
     SelectResult();
@@ -619,7 +704,7 @@ void FileView::SelectRow(int index, int modifiers) {
         }
         rangeAnchor_ = index;
     }
-    list_->SetSelected(index);
+    focusIndex_ = index;
     layoutDirty_ = true;
     scroll_.Invalidate();
 }
@@ -628,8 +713,7 @@ void FileView::SelectAll() {
     followUp_ = FollowUp::None;
     selection_.resize(visible_.size());
     std::iota(selection_.begin(), selection_.end(), 0);
-    rangeAnchor_ = std::max(0, list_->Selected());
-    list_->SetSelected(rangeAnchor_);
+    rangeAnchor_ = focusIndex_ = std::max(0, focusIndex_);
     layoutDirty_ = true;
     scroll_.Invalidate();
 }
@@ -645,7 +729,8 @@ bool FileView::RowHighlighted(int index) const {
     if (!marquee_ || !marquee_->active)
         return std::binary_search(selection_.begin(), selection_.end(), index);
     const auto& drag = *marquee_;
-    const bool inside = index >= drag.first && index < drag.end;
+    const bool inside = index >= drag.first && index < drag.end &&
+                        index % columns_ >= drag.left && index % columns_ < drag.right;
     if (!(drag.modifiers & (shortcut::Ctrl | shortcut::Shift))) return inside;
     const bool selected = std::binary_search(drag.initial.begin(), drag.initial.end(), index);
     return drag.modifiers & shortcut::Ctrl ? inside != selected : inside || selected;
@@ -654,11 +739,16 @@ bool FileView::RowHighlighted(int index) const {
 int FileView::SelectedCount() const {
     if (!marquee_ || !marquee_->active) return static_cast<int>(selection_.size());
     const auto& drag = *marquee_;
-    const int count = drag.end - drag.first;
+    const int span = drag.right - drag.left;
+    const int length = drag.end - drag.first;
+    const int count = length / columns_ * span + std::clamp(length % columns_ - drag.left, 0, span);
     if (!(drag.modifiers & (shortcut::Ctrl | shortcut::Shift))) return count;
     const auto first = std::lower_bound(drag.initial.begin(), drag.initial.end(), drag.first);
     const auto end = std::lower_bound(first, drag.initial.end(), drag.end);
-    const int overlap = static_cast<int>(end - first);
+    const int overlap = span == columns_ ? static_cast<int>(end - first) :
+        static_cast<int>(std::count_if(first, end, [&](int i) {
+            return i % columns_ >= drag.left && i % columns_ < drag.right;
+        }));
     return static_cast<int>(drag.initial.size()) + count - overlap * (drag.modifiers & shortcut::Ctrl ? 2 : 1);
 }
 
@@ -668,7 +758,7 @@ void FileView::UpdateMarquee(Point p) {
         if (std::abs(p.x - drag.start.x) < 4 && std::abs(p.y - drag.start.y) < 4) return;
         drag.active = true;
         selection_.clear();
-        list_->SetSelected(-1);
+        focusIndex_ = -1;
         scroll_.OnPointerLeave();
     }
     drag.pointer = p;
@@ -677,9 +767,12 @@ void FileView::UpdateMarquee(Point p) {
     const float from = drag.start.y - viewport.y + drag.offset;
     const float to = std::clamp(p.y - viewport.y, 0.f, viewport.h) + scroll_.Offset();
     const float row = list_->RowHeight();
-    drag.first = std::clamp(static_cast<int>(std::floor(std::min(from, to) / row)), 0, VisibleRows());
+    drag.first = std::clamp(static_cast<int>(std::floor(std::min(from, to) / row)) * columns_, 0, VisibleRows());
     const int end = static_cast<int>(std::ceil(std::max(from, to) / row));
-    drag.end = std::min(VisibleRows(), std::max(drag.first + 1, end));
+    drag.end = std::min(VisibleRows(), std::max(drag.first + columns_, end * columns_));
+    auto col = [&](float x) { return std::clamp(int((x - viewport.x) / cellWidth_), 0, columns_ - 1); };
+    drag.left = col(std::min(p.x, drag.start.x));
+    drag.right = col(std::max(p.x, drag.start.x)) + 1;
 }
 
 void FileView::FinishMarquee(bool commit) {
@@ -688,12 +781,17 @@ void FileView::FinishMarquee(bool commit) {
     if (!commit) {
         selection_ = std::move(drag.initial);
         rangeAnchor_ = drag.anchor;
-        list_->SetSelected(drag.focus);
+        focusIndex_ = drag.focus;
         if (drag.active) scroll_.ScrollTo(drag.offset);
     } else if (drag.active) {
         // 拖动时只判断可见行，松手才生成整段索引并与按下前的选区合并。
-        selection_.resize(drag.end - drag.first);
-        std::iota(selection_.begin(), selection_.end(), drag.first);
+        selection_.clear();
+        for (int base = drag.first; base < drag.end; base += columns_)
+            for (int i = base + drag.left; i < std::min(base + drag.right, drag.end); ++i)
+                selection_.push_back(i);
+        const bool down = drag.pointer.y + scroll_.Offset() >= drag.start.y + drag.offset;
+        const int focus = selection_.empty() ? -1 : down ? selection_.back() : selection_.front();
+        rangeAnchor_ = selection_.empty() ? -1 : down ? selection_.front() : selection_.back();
         if (drag.modifiers & (shortcut::Ctrl | shortcut::Shift)) {
             std::vector<int> merged;
             merged.reserve(drag.initial.size() + selection_.size());
@@ -703,12 +801,9 @@ void FileView::FinishMarquee(bool commit) {
                 std::ranges::set_union(drag.initial, selection_, std::back_inserter(merged));
             selection_ = std::move(merged);
         }
-        const bool down = drag.pointer.y + scroll_.Offset() >= drag.start.y + drag.offset;
-        const int focus = down ? drag.end - 1 : drag.first;
-        rangeAnchor_ = down ? drag.first : drag.end - 1;
-        if (std::binary_search(selection_.begin(), selection_.end(), focus)) list_->SetSelected(focus);
-        else list_->SetSelected(selection_.empty() ? -1 : selection_.front());
-        if (!std::binary_search(selection_.begin(), selection_.end(), rangeAnchor_)) rangeAnchor_ = list_->Selected();
+        focusIndex_ = std::binary_search(selection_.begin(), selection_.end(), focus) ? focus :
+                      selection_.empty() ? -1 : selection_.front();
+        if (!std::binary_search(selection_.begin(), selection_.end(), rangeAnchor_)) rangeAnchor_ = focusIndex_;
     }
     if (drag.active || !commit) {
         layoutDirty_ = true;
@@ -718,8 +813,8 @@ void FileView::FinishMarquee(bool commit) {
 }
 
 void FileView::RevealSelection() {
-    if (list_->Selected() < 0) return;
-    const float y = list_->Selected() * list_->RowHeight();
+    if (focusIndex_ < 0) return;
+    const float y = (focusIndex_ / columns_) * list_->RowHeight();
     const float bottom = y + list_->RowHeight() - scroll_.ViewportHeight();
     scroll_.ScrollTo(std::clamp(scroll_.Offset(), std::min(y, bottom), y));
 }
@@ -727,15 +822,15 @@ void FileView::RevealSelection() {
 void FileView::SetDark(bool dark) {
     if (dark) ApplyFluent2Dark(theme_);
     else ApplyFluent2(theme_);
-    // 选中高亮统一由 DrawIcons 画成蓝色半透明，列表自带的灰底不再叠加。
-    theme_.SetColor("item.selected", Color::Transparent(), Origin::Code);
+    theme_.SetNumber("button.font.size", 13, Origin::Code);
+    theme_.SetNumber("menubar.padx", 10, Origin::Code);
     theme_.SetDark(dark);
     dark_ = dark;
     layoutDirty_ = true;
 }
 
 Row FileView::Selected() const {
-    const int i = list_->Selected();
+    const int i = focusIndex_;
     return i >= 0 && i < static_cast<int>(visible_.size()) ? visible_[i] : nullptr;
 }
 
@@ -755,6 +850,20 @@ void FileView::SetSort(SortColumn column) {
         descending_ = false;
     }
     RebuildRows();
+}
+
+void FileView::SetViewMode(ViewMode mode) {
+    if (viewMode_ == mode) return;
+    if (marquee_) CancelPointer();
+    viewMode_ = mode;
+    const float height = mode == ViewMode::Details ? 36.f :
+                         mode == ViewMode::List ? 30.f :
+                         mode == ViewMode::MediumIcons ? 86.f : 116.f;
+    list_->SetRowHeight(height);
+    revealSelection_ = true;
+    scroll_.ScrollTo(0);
+    layoutDirty_ = true;
+    scroll_.Invalidate();
 }
 
 void FileView::RebuildRows() {
@@ -784,7 +893,7 @@ void FileView::RebuildRows() {
         });
     }
 
-    list_->SetItemCount(static_cast<int>(visible_.size()));
+    list_->SetItemCount((VisibleRows() + columns_ - 1) / columns_);
     selection_.clear();
     int focus = -1;
     rangeAnchor_ = -1;
@@ -802,7 +911,7 @@ void FileView::RebuildRows() {
         }
     }
     if (focus < 0 && !selection_.empty()) focus = selection_.front();
-    list_->SetSelected(focus);
+    focusIndex_ = focus;
     if (rangeAnchor_ < 0) rangeAnchor_ = focus;
     if (selection_.size() != previous.size()) {
         if (focused_ == &rename_) Blur();
@@ -832,9 +941,16 @@ void FileView::Show(Snapshot snapshot) {
     SelectResult();
 }
 
-void FileView::SetFrame(Rect frame) {
-    if (hasFrame_ && frame_.x == frame.x && frame_.y == frame.y && frame_.w == frame.w && frame_.h == frame.h) return;
+void FileView::SetWorkbenchActions(std::function<void(Menu&)> operations, std::function<void(bool)> changeTheme) {
+    menuBar_.AddItem(L"操作", std::move(operations));
+    changeTheme_ = std::move(changeTheme);
+}
+
+void FileView::SetFrame(Rect frame, Rect toolbar) {
+    if (hasFrame_ && frame_.x == frame.x && frame_.y == frame.y && frame_.w == frame.w && frame_.h == frame.h &&
+        toolbar_.x == toolbar.x && toolbar_.y == toolbar.y && toolbar_.w == toolbar.w && toolbar_.h == toolbar.h) return;
     frame_ = frame;
+    toolbar_ = toolbar;
     hasFrame_ = true;
     layoutDirty_ = true;
 }
@@ -853,10 +969,38 @@ bool FileView::Invoke(std::string_view id) {
     return false;
 }
 
+// VirtualList 的一行对应一排图标；选区和焦点始终使用文件索引。
+void FileView::UpdateGrid(float width) {
+    const float pitch = viewMode_ == ViewMode::LargeIcons ? 136.f :
+                        viewMode_ == ViewMode::MediumIcons ? 108.f : width;
+    const int n = std::max(1, int(width / pitch));
+    cellWidth_ = width / n;
+    if (n == columns_) return;
+    columns_ = n;
+    list_->SetItemCount((VisibleRows() + n - 1) / n);
+    revealSelection_ = true;
+}
+
+int FileView::ItemAt(Point p) const {
+    const auto viewport = scroll_.Bounds();
+    if (!viewport.Contains(p)) return -1;
+    const int col = int((p.x - viewport.x) / cellWidth_);
+    const int row = int((p.y - viewport.y + scroll_.Offset()) / list_->RowHeight());
+    const int index = row * columns_ + col;
+    return col < columns_ && index < VisibleRows() ? index : -1;
+}
+
+Rect FileView::ItemBounds(int index) const {
+    const auto viewport = scroll_.Bounds();
+    return {viewport.x + index % columns_ * cellWidth_,
+            viewport.y + index / columns_ * list_->RowHeight() - scroll_.Offset(),
+            cellWidth_, list_->RowHeight()};
+}
+
 void FileView::Layout(Renderer& renderer) {
     const Rect client = hasFrame_ ? frame_ : renderer.ClientRect();
     if (!layoutDirty_ && client.w == bounds_.w && client.h == bounds_.h) return;
-    if (client.w != bounds_.w) list_->SetItemCount(list_->ItemCount());
+    if (client.w != bounds_.w && marquee_) CancelPointer();
     bounds_ = client;
     layoutDirty_ = false;
     icons_ = renderer.HasFontFamily(L"Segoe Fluent Icons") || renderer.HasFontFamily(L"Segoe MDL2 Assets");
@@ -865,62 +1009,95 @@ void FileView::Layout(Renderer& renderer) {
         control.Measure({box.w, box.h}, &renderer);
         control.Arrange(box);
     };
-    auto button = [&](Button& control, const Action& action, float x, const wchar_t* fallback) {
+    const Rect bar = toolbar_.Empty() ? Rect{client.x, client.y, client.w, 32} : toolbar_;
+    const float navY = toolbar_.Empty() ? bar.B() : client.y;
+    const float step = client.w < 420 ? 28.f : 38.f;
+    auto button = [&](Button& control, const Action& action, int index, const wchar_t* fallback) {
         control.SetText(icons_ ? L"" : fallback);
         control.SetGlyph(icons_ ? action.glyph : 0);
         control.SetStateBit(ControlState::Disabled, !action.enabled());
-        arrange(control, {client.x + x, client.y + 34, 36, 32});
+        arrange(control, {client.x + 8 + step * index, navY + 6, step - 2, 32});
     };
-    arrange(menuBar_, {client.x + 8, client.y, std::max(1.f, client.w - 16), 32});
-    button(back_, actions_.Get("folder.back"), 8, L"←");
-    button(forward_, actions_.Get("folder.forward"), 46, L"→");
-    button(up_, actions_.Get("folder.up"), 84, L"↑");
-    button(refresh_, actions_.Get("folder.refresh"), 122, L"↻");
-    const float filterWidth = std::clamp(client.w * .24f, 132.f, 230.f);
+    arrange(menuBar_, {bar.x + 8, bar.CY() - 16, std::min(252.f, bar.w - 8), 32});
+    button(back_, actions_.Get("folder.back"), 0, L"←");
+    button(forward_, actions_.Get("folder.forward"), 1, L"→");
+    button(up_, actions_.Get("folder.up"), 2, L"↑");
+    button(refresh_, actions_.Get("folder.refresh"), 3, L"↻");
+    const float filterWidth = client.w >= 420 ? std::clamp(client.w * .24f, 132.f, 230.f) : 0.f;
     const float filterX = client.w - filterWidth - 12;
-    arrange(crumbs_, {client.x + 172, client.y + 34, std::max(1.f, filterX - 186), 32});
+    const float pathX = 20 + 4 * step;
+    arrange(crumbs_, {client.x + pathX, navY + 6, std::max(1.f, filterX - pathX - 14), 32});
     arrange(address_, crumbs_.Bounds().Inflate(Insets(6, 0, 6, 0)));
-    arrange(filter_, {client.x + filterX, client.y + 34, filterWidth, 32});
+    arrange(filter_, filterWidth ? Rect{client.x + filterX, navY + 6, filterWidth, 32} : address_.Bounds());
+    float viewX = bar.R() - 300;
+    auto mode = [&](Button& b, float w) {
+        arrange(b, {viewX, bar.CY() - 14, w, 28});
+        viewX += w + 2;
+    };
+    mode(viewDetails_, 84);
+    mode(viewList_, 56);
+    mode(viewMedium_, 72);
+    mode(viewLarge_, 72);
     const auto cols = ColumnsFor(client.w);
     auto header = [&](Button& control, const Action& action, SortColumn column, float x, float w) {
         std::wstring label = action.title;
         if (sortColumn_ == column) label += descending_ ? L" ↓" : L" ↑";
         control.SetText(std::move(label));
         control.SetStateBit(ControlState::Disabled, !action.enabled());
-        arrange(control, {client.x + x, client.y + 77, w, 30});
+        arrange(control, {client.x + x, navY + 45, w, 30});
     };
-    header(sortName_, actions_.Get("sort.name"), SortColumn::Name, 8, 92);
-    header(sortType_, actions_.Get("sort.type"), SortColumn::Type, cols.typeX, cols.typeW);
-    header(sortTime_, actions_.Get("sort.time"), SortColumn::Modified, cols.timeX, cols.timeW);
-    header(sortSize_, actions_.Get("sort.size"), SortColumn::Size, cols.sizeX, cols.sizeW);
-    arrange(scroll_, {client.x + 6, client.y + 110, std::max(1.f, client.w - 18), std::max(1.f, client.h - 142)});
+    header(sortName_, actions_.Get("sort.name"), SortColumn::Name, 22, 84);
+    header(sortType_, actions_.Get("sort.type"), SortColumn::Type, cols.typeX - 20, std::min(72.f, cols.typeW));
+    header(sortTime_, actions_.Get("sort.time"), SortColumn::Modified, cols.timeX - 20, std::min(96.f, cols.timeW));
+    header(sortSize_, actions_.Get("sort.size"), SortColumn::Size, cols.sizeX + 28, std::min(72.f, cols.sizeW));
+    const float top = navY + (viewMode_ == ViewMode::Details ? 78.f : 46.f);
+    const float width = std::max(1.f, client.w - 18);
+    UpdateGrid(width);
+    arrange(scroll_, {client.x + 6, top, width, std::max(1.f, client.B() - top - 32)});
     if (revealSelection_ || focused_ == &rename_) RevealSelection();
     revealSelection_ = false;
     if (focused_ == &rename_) {
-        const auto viewport = scroll_.Bounds();
-        const float y = viewport.y + list_->Selected() * list_->RowHeight() - scroll_.Offset();
-        arrange(rename_, {viewport.x + 34, y + 2, std::max(1.f, viewport.w - 112), 32});
+        const auto box = ItemBounds(focusIndex_);
+        if (IconGrid())
+            arrange(rename_, {box.x + 4, box.B() - 34, std::max(1.f, box.w - 8), 32});
+        else
+            arrange(rename_, {box.x + 34, box.y + 1, std::max(1.f, box.w - 60), box.h - 2});
     }
 }
 
 bool FileView::IsVisible(const Control* control) const {
+    if (control == &viewDetails_ || control == &viewList_ || control == &viewMedium_ || control == &viewLarge_)
+        return (toolbar_.Empty() ? bounds_.w : toolbar_.w) >= 560;
+    if (bounds_.w < 420) {
+        if (control == &filter_) return focused_ == &filter_;
+        if (control == &crumbs_ && focused_ == &filter_) return false;
+    }
     if (control == &address_) return focused_ == &address_;
     if (control == &crumbs_) return focused_ != &address_;
     if (control == &rename_) return focused_ == &rename_;
+    if (IsSortControl(control)) return viewMode_ == ViewMode::Details && control->Bounds().w > 0;
     return true;
+}
+
+bool FileView::IsSortControl(const Control* control) const {
+    return control == &sortName_ || control == &sortType_ || control == &sortTime_ || control == &sortSize_;
 }
 
 void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
     if (!list_->ItemCount()) return;
     const auto viewport = scroll_.Bounds();
     const auto accent = theme_.ColorOf("surface.accent", Color{});
-    const auto file = theme_.ColorOf("text.secondary", Color{});
     const auto primary = theme_.ColorOf("text.primary", Color{});
     const auto secondary = theme_.ColorOf("text.secondary", Color{});
     const auto cols = ColumnsFor(bounds_.w);
+    const bool details = viewMode_ == ViewMode::Details;
+    const bool list = viewMode_ == ViewMode::List;
+    const bool grid = IconGrid();
+    const float iconSize = grid ? (viewMode_ == ViewMode::MediumIcons ? 40.f : 64.f) : 16.f;
     TextSpec nameSpec;
     nameSpec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-    nameSpec.size = 14;
+    nameSpec.size = grid ? 13.f : 14.f;
+    nameSpec.align = grid ? 1 : 0;
     nameSpec.ellipsis = true;
     TextSpec detailSpec = nameSpec;
     detailSpec.size = 12;
@@ -932,32 +1109,32 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
         dl.Text(id, {x, y, w, 20}, color);
     };
     dl.PushClip(viewport);
-    for (int i = list_->LastFirst(); i < list_->LastLast(); ++i) {
-        const float x = viewport.x + 18;
-        const float rowY = viewport.y + i * list_->RowHeight() - scroll_.Offset();
-        const float y = std::round(rowY + 10);
+    const int end = std::min(VisibleRows(), list_->LastLast() * columns_);
+    const int hot = ItemAt(pointer_);
+    for (int i = list_->LastFirst() * columns_; i < end; ++i) {
+        const auto box = ItemBounds(i);
+        const float x = grid ? std::round(box.CX() - iconSize / 2) : viewport.x + 14;
+        const float rowY = box.y;
+        const float y = std::round(rowY + (list ? 7.f : 10.f));
+        const Rect highlight{box.x + 4, rowY + 2, box.w - 8, box.h - 4};
         if (RowHighlighted(i)) {
-            dl.FillRound({viewport.x + 4, y - 10, viewport.w - 8, list_->RowHeight()}, 4, accent.WithAlpha(.10f));
-            dl.FillRound({viewport.x + 5, y - 2, 3, list_->RowHeight() - 16}, 1.5f, accent);
-        }
+            dl.FillRound(highlight, 4, accent.WithAlpha(dark_ ? .23f : .12f));
+            if (grid) dl.StrokeRound(highlight, 4, 1, accent.WithAlpha(.65f));
+            else dl.FillRound({box.x + 5, rowY + 8, 3, box.h - 16}, 1.5f, accent);
+        } else if (i == hot && !marquee_) dl.FillRound(highlight, 4, theme_.ColorOf("item.hover", Color{}));
         const auto& row = *visible_[i];
-        const Rect iconBox{x, std::round(rowY + 10), 16, 16};
-        if (!DrawShellIcon(renderer, dl, visible_[i], iconBox)) {
-            if (row.directory) {
-                dl.FillRect({x, y + 2, 7, 3}, accent);
-                dl.FillRect({x, y + 4, 16, 10}, accent);
-            } else {
-                dl.StrokeRound({x + 2.5f, y + 1.5f, 11, 13}, 0, 1, file);
-                dl.FillRect({x + 5, y + 6, 6, 1}, file);
-                dl.FillRect({x + 5, y + 9, 4, 1}, file);
-            }
-        }
-        const float ty = std::round(rowY + 8);
-        const float bx = bounds_.x;
-        cell(row.name, bx + cols.nameX, ty, cols.nameW, primary, nameSpec);
-        cell(TypeLabel(row), bx + cols.typeX, ty, cols.typeW - 8, secondary, detailSpec);
-        cell(ModifiedLabel(row.modified), bx + cols.timeX, ty, cols.timeW - 8, secondary, detailSpec);
-        if (!row.directory) cell(SizeLabel(row.size), bx + cols.sizeX, ty, cols.sizeW, secondary, rightSpec);
+        const Rect iconBox{x, y, iconSize, iconSize};
+        if (!DrawShellIcon(renderer, dl, visible_[i], iconBox)) DrawGenericIcon(dl, row, iconBox, dark_);
+        if (details) {
+            const float ty = std::round(rowY + 8);
+            const float bx = bounds_.x;
+            cell(row.name, bx + cols.nameX, ty, cols.nameW, primary, nameSpec);
+            if (cols.typeW) cell(TypeLabel(row), bx + cols.typeX, ty, cols.typeW - 8, secondary, detailSpec);
+            if (cols.timeW) cell(ModifiedLabel(row.modified), bx + cols.timeX, ty, cols.timeW - 8, secondary, detailSpec);
+            if (cols.sizeW && !row.directory) cell(SizeLabel(row.size), bx + cols.sizeX, ty, cols.sizeW, secondary, rightSpec);
+        } else if (grid)
+            cell(row.name, box.x + 9, box.B() - 28, box.w - 18, primary, nameSpec);
+        else cell(row.name, box.x + 40, rowY + 5, box.w - 56, primary, nameSpec);
     }
     if (marquee_ && marquee_->active) {
         const auto& drag = *marquee_;
@@ -971,6 +1148,15 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
     dl.PopClip();
 }
 
+uint32_t FileIconCache::Upload(Renderer& renderer, const Image& image) {
+    if (auto it = handles_.find(image); it != handles_.end()) return it->second;
+    // 为应用资源和系统菜单留出空间，超过预算时保留通用矢量图标。
+    if (handles_.size() >= 512 || image->width > 64 || image->height > 64) return 0xFFFFFFFFu;
+    const auto handle = renderer.AddImagePixels(image->bgra.data(), image->width, image->height);
+    if (handle != 0xFFFFFFFFu) handles_.emplace(image, handle);
+    return handle;
+}
+
 bool FileView::DrawShellIcon(Renderer& renderer, DrawList& dl, const Row& row, Rect box) {
     if (!shellIcons_ || !current_ || IsRemotePath(current_->path)) return false;
     std::wstring key = current_->path;
@@ -979,20 +1165,14 @@ bool FileView::DrawShellIcon(Renderer& renderer, DrawList& dl, const Row& row, R
     for (auto& ch : key) ch = static_cast<wchar_t>(towlower(ch));
     auto it = iconTextures_.find(key);
     if (it == iconTextures_.end()) {
-        IconTexture texture;
-        if (const auto image = shellIcons_->Get(key)) {
-            texture.image = image;
-            const uint32_t handle = renderer.AddImagePixels(image->bgra.data(), image->width, image->height);
-            if (handle != 0xFFFFFFFFu) {
-                texture.handle = handle;
-                texture.valid = true;
-            }
-        }
+        const auto image = shellIcons_->Get(key);
+        if (!image) return false;
+        const uint32_t handle = iconCache_->Upload(renderer, image);
         if (iconTextures_.size() >= 512) iconTextures_.clear();
-        it = iconTextures_.emplace(std::move(key), std::move(texture)).first;
+        it = iconTextures_.emplace(std::move(key), handle).first;
     }
-    if (!it->second.valid) return false;
-    dl.Bitmap(it->second.handle, box, 0);
+    if (it->second == 0xFFFFFFFFu) return false;
+    dl.Bitmap(it->second, box, 0);
     return true;
 }
 
@@ -1013,13 +1193,25 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
     const Rect area = bounds_;
     const float w = area.w, h = area.h;
     const float x0 = area.x, y0 = area.y;
-    out.FillRect(area, base);
+    const float navY = toolbar_.Empty() ? y0 + 32 : y0;
+    out.FillRect(area, card);
+    out.FillRect({x0, navY, w, 44}, base);
+    out.FillRect({x0, area.B() - 30, w, 30}, base);
+    if (IsVisible(&viewDetails_)) {
+        const auto active = viewMode_ == ViewMode::Details ? viewDetails_.Bounds() :
+                            viewMode_ == ViewMode::List ? viewList_.Bounds() :
+                            viewMode_ == ViewMode::MediumIcons ? viewMedium_.Bounds() : viewLarge_.Bounds();
+        const auto accent = theme_.ColorOf("surface.accent", Color{});
+        out.FillRound(active, 4, accent.WithAlpha(dark_ ? .22f : .12f));
+        out.FillRect({active.x + 12, active.B() - 2, active.w - 24, 2}, accent);
+        out.FillRect({viewDetails_.Bounds().x - 9, active.y + 4, 1, 20}, line);
+    }
     if (IsVisible(&crumbs_)) {
         out.FillRound(address_.Bounds(), 4, card);
         out.StrokeRound(address_.Bounds(), 4, 1, line);
     }
-    out.FillRound({x0 + 4, y0 + 76, std::max(1.f, w - 8), std::max(1.f, h - 106)}, 6, card);
-    for (const float y : {32.f, 76.f, 107.f, h - 30}) out.FillRect({x0, y0 + y, w, 1}, line);
+    for (const float y : {navY + 44, area.B() - 30}) out.FillRect({x0, y, w, 1}, line);
+    if (viewMode_ == ViewMode::Details) out.FillRect({x0, navY + 75, w, 1}, line);
     for (auto* control : controls_) {
         if (IsVisible(control)) control->Paint(renderer, out, control->Style());
     }
@@ -1032,9 +1224,9 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
         const auto id = renderer.AddText(value, label);
         out.Text(id, {x, y, renderer.TextBounds(id).w, 20}, text);
     };
-    std::wstring status = std::to_wstring(list_->ItemCount()) + L" 个项目";
+    std::wstring status = std::to_wstring(VisibleRows()) + L" 个项目";
     if (current_ && !filter_.Text().empty())
-        status = std::to_wstring(list_->ItemCount()) + L" / " +
+        status = std::to_wstring(VisibleRows()) + L" / " +
                  std::to_wstring(current_->rows.size()) + L" 个项目";
     if (!current_ || !current_->complete) status += L"    正在读取…";
     else if (!current_->detail.empty()) status = current_->detail;
@@ -1043,7 +1235,7 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
         if (IsRemotePath(current_->path)) status += L"    SFTP 只读浏览";
         else if (!current_->watching) status += L"    自动更新不可用";
         if (!list_->ItemCount())
-            write(filter_.Text().empty() ? L"此文件夹为空" : L"没有匹配项", x0 + 24, y0 + 122);
+            write(filter_.Text().empty() ? L"此文件夹为空" : L"没有匹配项", x0 + 24, scroll_.Bounds().y + 12);
     }
     if (const int count = SelectedCount()) status += L"    已选择 " + std::to_wstring(count) + L" 项";
     if (!operationStatus_.empty()) status += L"    " + operationStatus_;
@@ -1090,7 +1282,8 @@ bool FileView::KeyDown(int key, int modifiers) {
     }
     if (contextMenu_.IsOpen()) return contextMenu_.PopupKey(key);
     if (focused_ && focused_->Composing()) return true;
-    const bool extend = !focused_ && (key == VK_UP || key == VK_DOWN) && modifiers == shortcut::Shift;
+    const bool horizontal = IconGrid() && (key == VK_LEFT || key == VK_RIGHT);
+    const bool extend = !focused_ && (horizontal || key == VK_UP || key == VK_DOWN) && modifiers == shortcut::Shift;
     if ((modifiers && !extend) || key == VK_F5) {
         if (actions_.HandleKey(key | modifiers)) return true;
         if (!focused_ || (modifiers & shortcut::Alt) || key == VK_F5) return false;
@@ -1105,11 +1298,13 @@ bool FileView::KeyDown(int key, int modifiers) {
         }
         return true;
     }
-    if (key != VK_DOWN && key != VK_UP) return actions_.HandleKey(key);
+    if (!horizontal && key != VK_DOWN && key != VK_UP) return actions_.HandleKey(key);
     if (!list_->ItemCount()) return false;
     followUp_ = FollowUp::None;
-    int index = list_->Selected();
-    index = std::clamp(index + (key == VK_UP ? -1 : 1), 0, list_->ItemCount() - 1);
+    if (focusIndex_ >= 0 && ((key == VK_UP && focusIndex_ < columns_) ||
+        (key == VK_DOWN && focusIndex_ / columns_ == list_->ItemCount() - 1))) return true;
+    const int delta = horizontal ? (key == VK_LEFT ? -1 : 1) : (key == VK_UP ? -columns_ : columns_);
+    const int index = focusIndex_ < 0 ? 0 : std::clamp(focusIndex_ + delta, 0, VisibleRows() - 1);
     SelectRow(index, modifiers);
     RevealSelection();
     return true;
@@ -1135,6 +1330,8 @@ Control* FileView::Hit(Point p) {
 }
 
 void FileView::Move(Point p) {
+    if (ItemAt(pointer_) != ItemAt(p)) scroll_.Invalidate();
+    pointer_ = p;
     if (marquee_) {
         UpdateMarquee(p);
         if (marquee_->active) return;
@@ -1164,19 +1361,16 @@ void FileView::Press(Point p, bool doubleClick, int modifiers) {
     else if (pressed_ != focused_) Blur();
     if (!pressed_) return;
     pressed_->SetStateBit(ControlState::Pressed, true);
-    const int previous = list_->Selected();
+    const int previous = focusIndex_;
     pressed_->OnPointerDown(p);
     if (pressed_ == &scroll_) {
-        if (scroll_.MaxOffset() > 0 && p.x >= scroll_.Bounds().R() - 16) {
-            list_->SetSelected(previous);
-            return;
-        }
+        if (scroll_.MaxOffset() > 0 && p.x >= scroll_.Bounds().R() - 16) return;
         if (!doubleClick && !navigating_ && !visible_.empty()) {
             scroll_.ScrollTo(scroll_.Offset());
             auto initial = modifiers ? selection_ : std::move(selection_);
             marquee_.emplace(Marquee{p, p, scroll_.Offset(), modifiers, previous, rangeAnchor_, std::move(initial)});
         }
-        SelectRow(list_->Selected(), modifiers);
+        SelectRow(ItemAt(p), modifiers);
         if (doubleClick && !modifiers) ActionRegistry::Invoke(actions_.Get("file.open"));
     }
 }
@@ -1205,9 +1399,9 @@ void FileView::Blur() {
     CancelShellMenu();
     followUp_ = FollowUp::None;
     if (!focused_) return;
+    layoutDirty_ = true;
     if (focused_ == &rename_) {
         operationStatus_.clear();
-        layoutDirty_ = true;
     }
     focused_->SetComposition({});
     focused_->SetCaret(focused_->Caret());

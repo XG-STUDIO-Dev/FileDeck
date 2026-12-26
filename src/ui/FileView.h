@@ -24,6 +24,24 @@
 
 namespace filedeck {
 
+// UI Pro 的位图图集按渲染器分配，已上传的槽位无法单独回收。
+class FileIconCache {
+public:
+    uint32_t Upload(xgui::Renderer& renderer, const std::shared_ptr<const ShellIconImage>& image);
+
+private:
+    using Image = std::shared_ptr<const ShellIconImage>;
+    struct Hash {
+        size_t operator()(const Image& a) const { return a->pixelHash; }
+    };
+    struct Equal {
+        bool operator()(const Image& a, const Image& b) const {
+            return a == b || (a->width == b->width && a->height == b->height && a->bgra == b->bgra);
+        }
+    };
+    std::unordered_map<Image, uint32_t, Hash, Equal> handles_;
+};
+
 class FileView {
 public:
     enum class SortColumn {
@@ -32,14 +50,25 @@ public:
         Modified,
         Type,
     };
+    enum class ViewMode {
+        Details,
+        List,
+        MediumIcons,
+        LargeIcons,
+    };
 
     explicit FileView(std::function<void(std::wstring)> open, std::function<void()> close = {},
-                      std::function<void(FileOperationRequest)> operation = {}, ShellIcons* icons = nullptr);
+                      std::function<void(FileOperationRequest)> operation = {}, ShellIcons* icons = nullptr,
+                      std::shared_ptr<FileIconCache> cache = {});
     void SetDark(bool dark);
-    void SetFrame(xgui::Rect frame);
+    void SetFrame(xgui::Rect frame, xgui::Rect toolbar = {});
+    void SetWorkbenchActions(std::function<void(xgui::Menu&)> operations, std::function<void(bool)> changeTheme);
     void Show(Snapshot snapshot);
     void SetFilter(std::wstring filter);
     void SetSort(SortColumn column);
+    void SetViewMode(ViewMode mode);
+    ViewMode View() const { return viewMode_; }
+    const Action& Command(std::string_view id) const { return actions_.Get(id); }
     void Draw(xgui::Renderer& renderer, xgui::Rect dirty);
     void Paint(xgui::Renderer& renderer, xgui::DrawList& out, xgui::Rect dirty);
     bool Invoke(std::string_view id);
@@ -92,12 +121,17 @@ private:
         int modifiers, focus, anchor;
         std::vector<int> initial;
         int first = 0, end = 0;
+        int left = 0, right = 1;
         bool active = false, changed = false;
         Snapshot pending;
     };
     void UpdateMarquee(xgui::Point point);
     void FinishMarquee(bool commit);
     bool RowHighlighted(int index) const;
+    bool IconGrid() const { return viewMode_ == ViewMode::MediumIcons || viewMode_ == ViewMode::LargeIcons; }
+    int ItemAt(xgui::Point point) const;
+    xgui::Rect ItemBounds(int index) const;
+    void UpdateGrid(float width);
     void AddMenu(std::string_view id, std::vector<std::string_view> commands);
     void FillMenu(xgui::Menu& menu, const std::vector<std::string_view>& commands);
     void MenuCommand(ShellRequest::Kind kind, UINT id);
@@ -122,6 +156,7 @@ private:
     void Layout(xgui::Renderer& renderer);
     void DrawIcons(xgui::Renderer& renderer, xgui::DrawList& dl);
     bool DrawShellIcon(xgui::Renderer& renderer, xgui::DrawList& dl, const Row& row, xgui::Rect box);
+    bool IsSortControl(const xgui::Control* control) const;
     xgui::Control* Hit(xgui::Point point);
     Row Selected() const;
 
@@ -129,12 +164,9 @@ private:
     std::function<void()> close_;
     std::function<void(FileOperationRequest)> operation_;
     ShellIcons* shellIcons_ = nullptr;
-    struct IconTexture {
-        uint32_t handle = 0;   // 0 也是合法句柄；valid 标记能否绘制，全 false 表示负缓存
-        bool valid = false;
-        std::shared_ptr<const ShellIconImage> image;
-    };
-    std::unordered_map<std::wstring, IconTexture> iconTextures_;
+    std::shared_ptr<FileIconCache> iconCache_;
+    std::unordered_map<std::wstring, uint32_t> iconTextures_;
+    std::function<void(bool)> changeTheme_;
     std::function<bool(std::string_view)> panelVisible_;
     std::function<void(std::string_view)> panelToggle_;
     Snapshot current_;
@@ -150,6 +182,7 @@ private:
     xgui::Theme theme_;
     xgui::DrawList draw_;
     xgui::Button back_, forward_, up_, refresh_, sortName_, sortType_, sortTime_, sortSize_;
+    xgui::Button viewDetails_, viewList_, viewMedium_, viewLarge_;
     xgui::MenuBar menuBar_;
     FileMenu contextMenu_;
     std::function<void(ShellRequest)> sendMenu_;
@@ -167,17 +200,22 @@ private:
     bool revealSelection_ = false;
     bool icons_ = false;
     xgui::VirtualList* list_;
-    std::array<xgui::Control*, 13> controls_{
+    std::array<xgui::Control*, 17> controls_{
         &menuBar_, &back_, &forward_, &up_, &refresh_, &crumbs_, &address_, &filter_,
-        &sortName_, &sortType_, &sortTime_, &sortSize_, &scroll_};
+        &sortName_, &sortType_, &sortTime_, &sortSize_,
+        &viewDetails_, &viewList_, &viewMedium_, &viewLarge_, &scroll_};
     xgui::Control* hover_ = nullptr;
     xgui::Control* pressed_ = nullptr;
     xgui::Input* focused_ = nullptr;
     xgui::Rect bounds_;
-    xgui::Rect frame_;
+    xgui::Rect frame_, toolbar_;
     bool hasFrame_ = false;
     SortColumn sortColumn_ = SortColumn::Name;
     bool descending_ = false;
+    ViewMode viewMode_ = ViewMode::Details;
+    int columns_ = 1, focusIndex_ = -1;
+    float cellWidth_ = 1;
+    xgui::Point pointer_{-1, -1};
     bool dark_ = false;
     bool layoutDirty_ = true;
 };

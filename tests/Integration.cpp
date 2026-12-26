@@ -868,6 +868,102 @@ void TestOffscreen() {
     CheckTheme(renderer, false);
 }
 
+void TestViews() {
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(840, 520), "views renderer");
+    auto& popups = xgui::PopupHost::Instance();
+    popups.Attach(&renderer, renderer.ClientRect());
+    auto listing = std::make_shared<Listing>();
+    listing->path = L"C:\\Projects\\Anvil";
+    listing->complete = listing->watching = true;
+    for (const auto* name : {L"assets", L"docs", L"src", L"tests", L"third_party", L"tools", L"设计稿"})
+        listing->rows.push_back(std::make_shared<Entry>(name, 0, true));
+    for (const auto* name : {L"build.bat", L"CMakeLists.txt", L"FileDeck.exe", L"layout.json", L"main.cpp",
+                             L"README.md", L"workbench-light.png", L"界面设计与交互说明.txt", L"调试日志.log"})
+        listing->rows.push_back(std::make_shared<Entry>(name, 1024, false));
+    std::vector<Row> targets;
+    std::wstring opened;
+    FileView view([&](std::wstring path) { opened = std::move(path); }, {}, [](FileOperationRequest) {});
+    view.SetShellMenu([&](ShellRequest r) {
+        if (r.kind == ShellRequest::Load) targets = std::move(r.target.rows);
+    });
+    auto draw = [&] { view.Draw(renderer, renderer.ClientRect()); };
+    auto click = [&](xgui::Point p, int mods = 0) {
+        view.Press(p, false, mods);
+        view.Release(p);
+        draw();
+    };
+    auto checkFocus = [&](int i) {
+        Check(view.KeyDown(VK_F2), "rename in current mode");
+        draw();
+        Check(view.FocusedInput() && view.FocusedInput()->Text() == view.VisibleRow(i)->name, "rename exact item");
+        const auto box = view.FocusedInput()->Bounds();
+        Check(view.KeyDown(VK_ESCAPE), "cancel rename");
+        return box;
+    };
+    using Mode = FileView::ViewMode;
+    view.Show(listing);
+    draw();
+    Check(view.View() == Mode::Details, "default details mode");
+    click({650, 16});
+    Check(view.View() == Mode::List && renderer.SavePng(L"view-list.png"), "toolbar list mode");
+    click({100, 122});
+    checkFocus(1);
+    click({790, 16});
+    Check(view.View() == Mode::LargeIcons && renderer.SavePng(L"view-large.png"), "toolbar large icons");
+    const auto edit = checkFocus(1);
+    Check(edit.Contains({211, 172}) && !edit.Contains({74, 172}), "rename follows second icon");
+    Check(view.KeyDown(VK_DOWN) && view.KeyDown(VK_RIGHT), "grid navigation");
+    checkFocus(8);
+    Check(view.KeyDown(VK_LEFT, shortcut::Shift) && view.SelectedCount() == 2, "extend horizontally");
+    Check(view.ContextMenu() && targets.size() == 2 && targets[0] == view.VisibleRow(7) &&
+          targets[1] == view.VisibleRow(8) && view.MenuAnchor().x > 140, "keyboard menu on current cell");
+    popups.Key(VK_ESCAPE);
+    popups.Tick(.25f);
+    click({755, 350});
+    Check(view.SelectedCount() == 0, "empty last-row cell clears selection");
+    view.Press({211, 120}, false);
+    view.Move({348, 236});
+    Check(view.SelectedCount() == 4, "rectangular preview across two rows");
+    view.Release({348, 236});
+    Check(view.ContextMenu(xgui::Point{348, 236}) && targets.size() == 4 &&
+          targets[0] == view.VisibleRow(1) && targets[1] == view.VisibleRow(2) &&
+          targets[2] == view.VisibleRow(7) && targets[3] == view.VisibleRow(8), "grid context targets");
+    popups.Key(VK_ESCAPE);
+    popups.Tick(.25f);
+    view.Press({348, 236}, false, shortcut::Ctrl);
+    view.Move({622, 350});
+    Check(view.SelectedCount() == 7, "toggle rectangle clipped by partial row");
+    view.Release({622, 350});
+    Check(view.SelectedCount() == 7, "grid toggle commit agrees with preview");
+    Check(view.KeyDown('V', shortcut::Alt) && view.OpenMenuIndex() == 1, "open view menu");
+    for (int i = 0; i < 3; ++i) Check(popups.Key(VK_DOWN), "navigate view menu");
+    Check(popups.Key(VK_RETURN) && view.View() == Mode::MediumIcons, "medium icons from menu");
+    popups.Tick(.25f);
+    view.SetDark(true);
+    draw();
+    Check(view.SelectedCount() == 7 && renderer.SavePng(L"view-medium.png"), "selection across modes");
+    click({182, 190});
+    checkFocus(8);
+    view.SetFrame({0, 0, 364, 520});
+    draw();
+    Check(checkFocus(8).Contains({294, 314}), "reflow to three columns");
+    Check(view.KeyDown('F', shortcut::Ctrl), "narrow filter");
+    draw();
+    Check(view.FocusedInput()->Bounds().w >= 100, "narrow filter has space");
+    view.Char('j');
+    Check(view.VisibleRows() == 1 && view.KeyDown(VK_ESCAPE), "filter in grid");
+    Check(view.Invoke("view.details") && view.View() == Mode::Details, "return to details");
+    view.SetFrame(renderer.ClientRect());
+    draw();
+    Check(view.Invoke("view.large"), "large icon action");
+    draw();
+    view.Press({211, 120}, true);
+    view.Release({211, 120});
+    Check(opened == L"C:\\Projects\\Anvil\\docs", "grid double-click opens correct folder");
+    popups.CloseAll();
+}
+
 void TestIcons() {
     const auto dir = std::filesystem::temp_directory_path() / L"filedeck-icons-test";
     std::error_code ignored;
@@ -925,6 +1021,9 @@ void TestIcons() {
     }
     view.Draw(renderer, renderer.ClientRect());
     Check(renderer.SavePng(L"icons.png"), "save icons preview");
+    view.SetViewMode(FileView::ViewMode::LargeIcons);
+    view.Draw(renderer, renderer.ClientRect());
+    Check(renderer.SavePng(L"icons-large.png"), "large shell icon preview");
     std::filesystem::remove_all(dir, ignored);
 }
 
@@ -954,9 +1053,9 @@ void TestWorkbench() {
     Check(workbench.Terminal().Started() && workbench.Terminal().Cols() > 20, "workbench terminal started");
     Check(renderer.SavePng(L"workbench-light.png"), "save workbench light");
 
-    // 修改时间列排序：左栏 208 + 分隔条 6 → 视图 frame.x = 214，表头 y = 40 + 77
-    workbench.Press({820, 192}, false);
-    workbench.Release({820, 192});
+    const float headerY = workbench.FileTabBarRect().B() + 60;
+    workbench.Press({820, headerY}, false);
+    workbench.Release({820, headerY});
     workbench.Draw(renderer, renderer.ClientRect());
     Check(workbench.VisibleRow(1)->name == L"main.cpp" && workbench.VisibleRow(3)->name == L"README.md",
           "workbench sort by modified time");
@@ -1184,11 +1283,12 @@ void TestRemote() {
     workbench.Draw(renderer, renderer.ClientRect());
     Check(renderer.SavePng(L"remote-browse.png"), "save remote browse");
     opened.clear();
-    workbench.Press({420, 230}, true);
-    workbench.Release({420, 230});
+    const float firstY = workbench.FileTabBarRect().B() + 96;
+    workbench.Press({420, firstY}, true);
+    workbench.Release({420, firstY});
     Check(opened == L"sftp://3/docs/assets", "remote folder navigates");
-    workbench.Press({420, 266}, true);
-    workbench.Release({420, 266});
+    workbench.Press({420, firstY + 36}, true);
+    workbench.Release({420, firstY + 36});
     Check(workbench.OperationStatus() == L"远程文件首版仅支持浏览", "remote file is read-only");
     workbench.KeyDown(VK_F2);
     Check(!workbench.FocusedInput(), "rename disabled on remote");
@@ -1736,6 +1836,7 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "context") TestContext();
         else if (std::string_view(argv[1]) == "marquee") TestMarquee();
         else if (std::string_view(argv[1]) == "offscreen") TestOffscreen();
+        else if (std::string_view(argv[1]) == "views") TestViews();
         else if (std::string_view(argv[1]) == "workbench") TestWorkbench();
         else if (std::string_view(argv[1]) == "icons") TestIcons();
         else if (std::string_view(argv[1]) == "terminal") TestTerminal();

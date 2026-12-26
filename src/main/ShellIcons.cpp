@@ -6,6 +6,7 @@
 #include <shobjidl.h>
 #include <wrl/client.h>
 
+#include <string_view>
 #include <utility>
 
 namespace filedeck {
@@ -63,7 +64,7 @@ std::shared_ptr<const ShellIconImage> LoadShellIcon(const std::wstring& path) {
     ComPtr<IShellItemImageFactory> factory;
     if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&factory)))) return nullptr;
     HBITMAP bitmap = nullptr;
-    if (FAILED(factory->GetImage({32, 32}, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &bitmap)) || !bitmap) return nullptr;
+    if (FAILED(factory->GetImage({64, 64}, SIIGBF_ICONONLY, &bitmap)) || !bitmap) return nullptr;
     int width = 0, height = 0;
     auto pixels = ToPremultipliedBgra(bitmap, width, height);
     DeleteObject(bitmap);
@@ -71,6 +72,7 @@ std::shared_ptr<const ShellIconImage> LoadShellIcon(const std::wstring& path) {
     auto image = std::make_shared<ShellIconImage>();
     image->width = width;
     image->height = height;
+    image->pixelHash = std::hash<std::string_view>{}({reinterpret_cast<const char*>(pixels.data()), pixels.size()});
     image->bgra = std::move(pixels);
     return image;
 }

@@ -47,7 +47,7 @@ public:
     void OperationFinished(const FileOperationResult& result);
     bool Wheel(xgui::Point point, float steps);
     int Cursor() const;
-    int OpenMenuIndex() const { return opMenu_.OpenIndex(); }
+    int OpenMenuIndex() const { return ActiveView().OpenMenuIndex(); }
     xgui::Control* HitTest(xgui::Point point);
     bool NeedsLayout() const;
     int LiveRows() const;
@@ -150,6 +150,7 @@ private:
         std::wstring trailing;
         std::string id;
         std::wstring path;
+        unsigned glyph = 0;
         int index = -1;
         bool enabled = true;
         bool accent = false;
@@ -206,11 +207,12 @@ private:
     std::function<void()> closeCallback_;
     std::function<void(FileOperationRequest)> operationCallback_;
     ShellIcons* shellIcons_ = nullptr;
+    std::shared_ptr<FileIconCache> iconCache_ = std::make_shared<FileIconCache>();
     std::function<void(ShellRequest)> shellMenuSend_;
     bool dark_ = false;
     xgui::Theme theme_;
     xgui::DrawList draw_;
-    xgui::MenuBar opMenu_;
+    std::wstring iconFamily_;
     xgui::Button paletteButton_, btnNew_, btnRefresh_, btnRename_, btnDelete_;
     xgui::Input paletteInput_;
     xgui::Input remoteTarget_, remotePassword_;
@@ -218,7 +220,7 @@ private:
     std::vector<xgui::Control*> topButtons_;
 
     xgui::Rect bounds_;
-    xgui::Rect captionRect_, topRect_, leftRect_, rightRect_, bottomRect_, viewFrame_, addrRect_;
+    xgui::Rect captionRect_, topRect_, leftRect_, rightRect_, bottomRect_, viewFrame_;
     int captionHot_ = 0;
     uint32_t logoBmp_ = 0xFFFFFFFFu;
     const xgui::Renderer* logoBmpRenderer_ = nullptr;

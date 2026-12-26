@@ -224,25 +224,22 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
     }
     fileTabs_.push_back(MakeFileTab({}));
     termTabs_.push_back(MakeTermTab());
-    controls_ = {&opMenu_, &paletteButton_, &btnNew_, &btnRefresh_, &btnRename_, &btnDelete_, &paletteInput_,
+    controls_ = {&paletteButton_, &btnNew_, &btnRefresh_, &btnRename_, &btnDelete_, &paletteInput_,
                  &remoteTarget_, &remotePassword_};
     topButtons_ = {&paletteButton_, &btnNew_, &btnRefresh_, &btnRename_, &btnDelete_};
     for (auto* control : controls_) control->AttachTheme(&theme_);
-    opMenu_.AddItem(L"操作", [this](Menu& menu) { FillOpMenu(menu); });
-    paletteButton_.SetText(L"命令面板");
-    paletteButton_.SetVariant("subtle");
-    paletteButton_.SetGlyph(0xE721);
+    paletteButton_.SetVariant("secondary");
     paletteButton_.SetOnPress([this] { OpenPalette(); });
-    auto bind = [this](Button& button, const char* id, std::wstring text) {
-        button.SetText(std::move(text));
+    auto bind = [this](Button& button, const char* id) {
+        button.SetText(ActiveView().Command(id).title);
         button.SetVariant("subtle");
         const std::string command = id;
         button.SetOnPress([this, command] { ActiveView().Invoke(command); });
     };
-    bind(btnNew_, "folder.new", L"新建文件夹");
-    bind(btnRefresh_, "folder.refresh", L"刷新");
-    bind(btnRename_, "file.rename", L"重命名");
-    bind(btnDelete_, "file.delete", L"删除");
+    bind(btnNew_, "folder.new");
+    bind(btnRefresh_, "folder.refresh");
+    bind(btnRename_, "file.rename");
+    bind(btnDelete_, "file.delete");
     paletteInput_.SetPlaceholder(L"输入命令名称…");
     paletteInput_.SetOnChange([this](const std::wstring& text) {
         paletteQuery_ = text;
@@ -267,6 +264,7 @@ Workbench::~Workbench() {
 void Workbench::SetDark(bool dark) {
     if (dark) ApplyFluent2Dark(theme_);
     else ApplyFluent2(theme_);
+    theme_.SetNumber("button.font.size", 13, Origin::Code);
     theme_.SetDark(dark);
     dark_ = dark;
     for (auto& tab : fileTabs_) tab->view->SetDark(dark);
@@ -281,12 +279,14 @@ std::unique_ptr<Workbench::FileTab> Workbench::MakeFileTab(const std::wstring& p
     tab->requested = path;
     const uint64_t id = tab->id;
     tab->view = std::make_unique<FileView>([this, id](std::wstring p) { OnTabOpen(id, std::move(p)); },
-                                          closeCallback_, operationCallback_, shellIcons_);
+                                          closeCallback_, operationCallback_, shellIcons_, iconCache_);
     tab->view->SetDark(dark_);
+    tab->view->SetWorkbenchActions([this](Menu& menu) { FillOpMenu(menu); },
+                                   [this](bool dark) { SetDark(dark); });
     tab->view->SetPanelHooks([this](std::string_view key) { return PanelVisible(key); },
                              [this](std::string_view key) { TogglePanel(key); });
     if (shellMenuSend_) tab->view->SetShellMenu(shellMenuSend_);
-    if (!viewFrame_.Empty()) tab->view->SetFrame(viewFrame_);
+    if (!viewFrame_.Empty()) tab->view->SetFrame(viewFrame_, topRect_);
     return tab;
 }
 
@@ -688,26 +688,23 @@ void Workbench::SaveLayout() const {
 void Workbench::FillOpMenu(Menu& menu) {
     static const char* const ids[] = {"file.open", "file.rename", "file.delete", "", "folder.new", "folder.refresh",
                                       "folder.up", "folder.address", "folder.filter", "", "file.selectAll"};
-    menu.SetCheckGlyph(0xE73E);
+    menu.SetCheckGlyph(iconFamily_.empty() ? 0 : 0xE73E);
     std::vector<std::string> picks;
-    const auto& all = ActiveView().AllActions();
     for (const char* id : ids) {
         if (!*id) {
             menu.AddSeparator();
             picks.emplace_back();
             continue;
         }
-        const Action* action = nullptr;
-        for (const auto& candidate : all) if (candidate.id == id) { action = &candidate; break; }
-        if (!action) continue;
-        const size_t index = menu.AddItem(action->title, ShortcutLabel(action->key), 0);
-        menu.SetEnabledItem(index, action->enabled && action->enabled());
+        const auto& action = ActiveView().Command(id);
+        const size_t index = menu.AddItem(action.title, ShortcutLabel(action.key), iconFamily_.empty() ? 0 : action.glyph);
+        menu.SetEnabledItem(index, action.enabled());
         if (std::string_view(id) == "file.delete") menu.SetDanger(index, true);
         picks.emplace_back(id);
     }
     menu.AddSeparator();
     picks.emplace_back();
-    menu.AddToggle(L"深色主题", theme_.ColorOf("surface.base", Color{}).r < .5f);
+    menu.AddToggle(ActiveView().Command("view.dark").title, dark_);
     picks.emplace_back("view.dark");
     menu.AddSeparator();
     picks.emplace_back();
@@ -736,12 +733,20 @@ void Workbench::Layout(Renderer& renderer) {
     const float maxSide = std::max(160.f, w * .42f);
     leftW_ = std::clamp(leftW_, 150.f, maxSide);
     rightW_ = std::clamp(rightW_, 170.f, maxSide);
-    bottomH_ = std::clamp(bottomH_, 90.f, std::max(90.f, h - topH - 160.f));
+    bottomH_ = std::clamp(bottomH_, 90.f, std::max(90.f, h - kCaptionH - topH - kFileTabH - kSideBand - 152.f));
 
     leftShown_ = PanelVisible("panel.toolbox") || PanelVisible("panel.remote") || (git_.repo && PanelVisible("panel.git"));
     rightShown_ = PanelVisible("panel.tabs") || PanelVisible("panel.quick") || PanelVisible("panel.favorites") ||
                   PanelVisible("panel.pc") || PanelVisible("panel.network");
     bottomShown_ = PanelVisible("panel.terminal");
+    if (leftShown_ && rightShown_) {
+        const float budget = std::max(320.f, w - 2 * kSideBand - 252.f);
+        if (leftW_ + rightW_ > budget) {
+            if (dragKind_ == 2) rightW_ = std::max(170.f, budget - leftW_);
+            leftW_ = std::max(150.f, budget - rightW_);
+            rightW_ = budget - leftW_;
+        }
+    }
 
     const float midBottom = client.y + h - (bottomShown_ ? bottomH_ + kSideBand : 0.f);
     captionRect_ = {client.x, client.y, w, kCaptionH};
@@ -773,18 +778,30 @@ void Workbench::Layout(Renderer& renderer) {
         control.Measure({box.w, box.h}, &renderer);
         control.Arrange(box);
     };
-    arrange(opMenu_, {client.x + 8, topRect_.y + 4, 74, 32});
-    arrange(paletteButton_, {client.x + 88, topRect_.y + 5, 112, 30});
-    arrange(btnNew_, {client.x + 208, topRect_.y + 5, 100, 30});
-    arrange(btnRefresh_, {client.x + 312, topRect_.y + 5, 66, 30});
-    arrange(btnRename_, {client.x + 382, topRect_.y + 5, 78, 30});
-    arrange(btnDelete_, {client.x + 464, topRect_.y + 5, 66, 30});
-    btnRefresh_.SetStateBit(ControlState::Disabled, !ActiveView().ActionEnabled("folder.refresh"));
-    btnNew_.SetStateBit(ControlState::Disabled, !ActiveView().ActionEnabled("folder.new"));
-    btnRename_.SetStateBit(ControlState::Disabled, !ActiveView().ActionEnabled("file.rename"));
-    btnDelete_.SetStateBit(ControlState::Disabled, !ActiveView().ActionEnabled("file.delete"));
-    const float addrX = client.x + 542;
-    addrRect_ = w > 680 ? Rect{addrX, topRect_.y + 5, std::max(0.f, client.x + w - 12 - addrX), 30} : Rect{};
+    if (iconFamily_.empty()) {
+        if (renderer.HasFontFamily(L"Segoe Fluent Icons")) iconFamily_ = L"Segoe Fluent Icons";
+        else if (renderer.HasFontFamily(L"Segoe MDL2 Assets")) iconFamily_ = L"Segoe MDL2 Assets";
+    }
+    float x = client.x + 276;
+    const bool showActions = w >= 1040;
+    const bool showIcons = w >= 1140 && !iconFamily_.empty();
+    auto quick = [&](Button& button, const char* id, float width) {
+        const auto& command = ActiveView().Command(id);
+        button.SetStateBit(ControlState::Disabled, !command.enabled());
+        button.SetGlyph(showIcons ? command.glyph : 0);
+        if (showIcons) width += 24;
+        arrange(button, showActions ? Rect{x, topRect_.y + 5, width, 30} : Rect{});
+        if (showActions) x += width + 2;
+    };
+    quick(btnNew_, "folder.new", 94);
+    quick(btnRefresh_, "folder.refresh", 56);
+    quick(btnRename_, "file.rename", 68);
+    quick(btnDelete_, "file.delete", 56);
+    const float available = client.R() - 324 - x;
+    const float paletteWidth = std::min(300.f, available - 8);
+    paletteButton_.SetGlyph(iconFamily_.empty() ? 0 : 0xE721);
+    paletteButton_.SetText(paletteWidth >= 218 ? L"命令面板      Ctrl+Shift+P" : L"命令面板");
+    arrange(paletteButton_, {x + (available - paletteWidth) / 2, topRect_.y + 5, paletteWidth, 30});
 
     if (paletteOpen_) {
         const float pw = std::min(520.f, std::max(240.f, w - 80.f));
@@ -802,7 +819,7 @@ void Workbench::Layout(Renderer& renderer) {
         arrange(remoteTarget_, remoteTargetRect_);
         arrange(remotePassword_, remotePasswordRect_);
     }
-    ActiveView().SetFrame(viewFrame_);
+    ActiveView().SetFrame(viewFrame_, topRect_);
     BuildPanels();
     layoutDirty_ = false;
 }
@@ -835,7 +852,6 @@ void Workbench::BuildPanels() {
         return true;
     };
     auto gap = [&](float& y) { y += 6.f; };
-    const auto& all = ActiveView().AllActions();
 
     if (leftShown_) {
         const float x = leftRect_.x + 6, w = leftRect_.w - 12, bottom = leftRect_.B();
@@ -844,15 +860,14 @@ void Workbench::BuildPanels() {
             static const char* const ids[] = {"folder.new", "folder.refresh", "file.rename", "file.delete",
                                               "file.selectAll", "folder.filter", "folder.address"};
             for (const char* id : ids) {
-                const Action* action = nullptr;
-                for (const auto& candidate : all) if (candidate.id == id) { action = &candidate; break; }
-                if (!action) continue;
+                const auto& action = ActiveView().Command(id);
                 PanelRow row;
                 row.type = PanelRow::Action;
                 row.id = id;
-                row.text = action->title;
-                row.trailing = ShortcutLabel(action->key);
-                row.enabled = action->enabled && action->enabled();
+                row.text = action.title;
+                row.glyph = action.glyph;
+                row.trailing = ShortcutLabel(action.key);
+                row.enabled = action.enabled();
                 if (!addRow(y, x, w, bottom, row)) break;
             }
             gap(y);
@@ -869,7 +884,7 @@ void Workbench::BuildPanels() {
                 row.index = static_cast<int>(conn.id);
                 row.path = L"sftp://" + std::to_wstring(conn.id) + L"/";
                 row.text = conn.target.empty() ? conn.user + L"@" + conn.host : conn.target;
-                row.trailing = L"✕";
+                row.trailing = L"×";
                 row.strong = lastPath_.starts_with(row.path);
                 addRow(y, x, w, bottom, row);
             };
@@ -899,7 +914,7 @@ void Workbench::BuildPanels() {
                 PanelRow branch;
                 branch.type = PanelRow::Info;
                 branch.accent = true;
-                branch.text = git_.branch.empty() ? L"(detached)" : L"\u2387 " + git_.branch;
+                branch.text = git_.branch.empty() ? L"(detached)" : git_.branch;
                 addRow(y, x, w, bottom, branch);
                 int count = 0;
                 for (const auto& change : git_.changes) {
@@ -965,7 +980,7 @@ void Workbench::BuildPanels() {
                 row.index = i;
                 row.path = favorites_[i];
                 row.text = LeafName(favorites_[i]);
-                row.trailing = L"✕";
+                row.trailing = L"×";
                 if (!addRow(y, x, w, bottom, row)) break;
             }
             gap(y);
@@ -992,7 +1007,7 @@ void Workbench::BuildPanels() {
                 row.index = static_cast<int>(conn.id);
                 row.path = L"sftp://" + std::to_wstring(conn.id) + L"/";
                 row.text = L"SFTP · " + (conn.target.empty() ? conn.user + L"@" + conn.host : conn.target);
-                row.trailing = L"✕";
+                row.trailing = L"×";
                 row.strong = lastPath_.starts_with(row.path);
                 if (!addRow(y, x, w, bottom, row)) break;
             }
@@ -1020,10 +1035,9 @@ xgui::Control* Workbench::HitControl(xgui::Point point) {
         return nullptr;
     }
     if (paletteOpen_) return paletteInputRect_.Contains(point) ? &paletteInput_ : nullptr;
-    if (opMenu_.Bounds().Contains(point) && opMenu_.AcceptsPointer()) return &opMenu_;
     for (auto* control : topButtons_)
         if (control->Bounds().Contains(point) && control->AcceptsPointer()) return control;
-    if (viewFrame_.Contains(point)) return ActiveView().HitTest(point);
+    if (viewFrame_.Contains(point) || topRect_.Contains(point)) return ActiveView().HitTest(point);
     return nullptr;
 }
 
@@ -1304,11 +1318,8 @@ void Workbench::Move(xgui::Point point) {
         layoutDirty_ = true;
     }
     Control* target = nullptr;
-    if (opMenu_.Bounds().Contains(point) && opMenu_.AcceptsPointer()) target = &opMenu_;
-    else {
-        for (auto* control : topButtons_)
-            if (control->Bounds().Contains(point) && control->AcceptsPointer()) { target = control; break; }
-    }
+    for (auto* control : topButtons_)
+        if (control->Bounds().Contains(point) && control->AcceptsPointer()) { target = control; break; }
     if (hoverCtl_ != target) {
         if (hoverCtl_) {
             hoverCtl_->SetStateBit(ControlState::Hovered, false);
@@ -1323,7 +1334,7 @@ void Workbench::Move(xgui::Point point) {
         ActiveView().Move({-1, -1});
         return;
     }
-    if (viewFrame_.Contains(point)) {
+    if (viewFrame_.Contains(point) || topRect_.Contains(point)) {
         ActiveView().Move(point);
     } else {
         ActiveView().Move({-1, -1});
@@ -1444,7 +1455,7 @@ void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
         layoutDirty_ = true;
         return;
     }
-    if (viewFrame_.Contains(point)) {
+    if (viewFrame_.Contains(point) || (topRect_.Contains(point) && ActiveView().HitTest(point))) {
         viewPressed_ = true;
         ActiveView().Press(point, doubleClick, modifiers);
         return;
@@ -1478,7 +1489,7 @@ void Workbench::Release(xgui::Point point) {
             layoutDirty_ = true;
             return;
         }
-        if (control == HitControl(point) && control != &opMenu_ && control != &paletteInput_)
+        if (control == HitControl(point) && control != &paletteInput_)
             control->OnActivate();
         layoutDirty_ = true;
         return;
@@ -1566,7 +1577,7 @@ int Workbench::Cursor() const {
     if (remoteOpen_) return remoteTargetRect_.Contains(mouse_) || remotePasswordRect_.Contains(mouse_) ? 2 : 0;
     if (paletteOpen_) return paletteInputRect_.Contains(mouse_) ? 2 : 0;
     if (hoverCtl_) return hoverCtl_->CursorKind();
-    if (viewFrame_.Contains(mouse_)) return ActiveView().Cursor();
+    if (viewFrame_.Contains(mouse_) || topRect_.Contains(mouse_)) return ActiveView().Cursor();
     if (bottomShown_ && terminalRect_.Contains(mouse_)) return 2;
     return hotKey_.empty() ? 0 : 1;
 }
@@ -1712,21 +1723,16 @@ void Workbench::Paint(Renderer& renderer) {
     const auto base = theme_.ColorOf("surface.base", Color{});
     const auto card = theme_.ColorOf("surface.card", Color{});
     const auto line = theme_.ColorOf("stroke.subtle", Color{});
-    const auto hover = theme_.ColorOf("item.hover", Color{});
     draw_.FillRect(bounds_, base);
     PaintCaption(renderer);
     PaintTopBar(renderer);
-    if (leftShown_) {
-        draw_.FillRound(leftRect_, 6, card);
-        draw_.StrokeRound(leftRect_, 6, 1, line);
-    }
-    if (rightShown_) {
-        draw_.FillRound(rightRect_, 6, card);
-        draw_.StrokeRound(rightRect_, 6, 1, line);
-    }
+    const auto rail = Color::Hex(dark_ ? 0xFF202124 : 0xFFF4F5F8);
+    if (leftShown_) draw_.FillRect(leftRect_, rail);
+    if (rightShown_) draw_.FillRect(rightRect_, rail);
     if (bottomShown_) {
-        draw_.FillRound(bottomRect_, 4, card);
-        draw_.StrokeRound(bottomRect_, 4, 1, line);
+        draw_.FillRect(bottomRect_, card);
+        draw_.FillRect({bottomRect_.x, bottomRect_.y, bottomRect_.w, kSectionH}, rail);
+        draw_.FillRect({bottomRect_.x, bottomRect_.y + kSectionH - 1, bottomRect_.w, 1}, line);
     }
     ActiveView().Paint(renderer, draw_, bounds_);
     if (!fileTabBarRect_.Empty()) PaintFileTabs(renderer);
@@ -1740,8 +1746,6 @@ void Workbench::Paint(Renderer& renderer) {
         const float y = bottomSplit_.y + kSideBand * .5f;
         draw_.FillRect({bottomSplit_.x, y, bottomSplit_.w, 1}, base);
     }
-    if (leftShown_ && hotSplit_ == 1) draw_.FillRect(leftSplit_, hover.WithAlpha(.16f));
-    if (rightShown_ && hotSplit_ == 2) draw_.FillRect(rightSplit_, hover.WithAlpha(.16f));
     PaintSplitter(renderer, 1, leftSplit_);
     PaintSplitter(renderer, 2, rightSplit_);
     PaintSplitter(renderer, 3, bottomSplit_);
@@ -1767,7 +1771,7 @@ void Workbench::SetWindowMaximized(bool maximized) {
 }
 
 void Workbench::PaintCaption(Renderer& renderer) {
-    const auto bg = theme_.ColorOf("surface.card", Color{});
+    const auto bg = Color::Hex(dark_ ? 0xFF18191C : 0xFFE7EBF2);
     const auto hoverBg = theme_.ColorOf("item.hover", Color{});
     const auto fg = theme_.ColorOf("text.secondary", Color{});
     draw_.FillRect(captionRect_, bg);
@@ -1815,26 +1819,11 @@ void Workbench::PaintCaption(Renderer& renderer) {
 
 void Workbench::PaintTopBar(Renderer& renderer) {
     const auto card = theme_.ColorOf("surface.card", Color{});
-    const auto base = theme_.ColorOf("surface.base", Color{});
     const auto line = theme_.ColorOf("stroke.subtle", Color{});
-    const auto text = theme_.ColorOf("text.secondary", Color{});
     draw_.FillRect(topRect_, card);
     draw_.FillRect({topRect_.x, topRect_.B() - 1, topRect_.w, 1}, line);
-    opMenu_.Paint(renderer, draw_, opMenu_.Style());
+    draw_.FillRect({topRect_.x + 265, topRect_.y + 10, 1, 20}, line);
     for (auto* control : topButtons_) control->Paint(renderer, draw_, control->Style());
-    if (!addrRect_.Empty()) {
-        draw_.FillRound(addrRect_, 4, base);
-        draw_.StrokeRound(addrRect_, 4, 1, line);
-        if (!lastPath_.empty()) {
-            TextSpec spec;
-            spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-            spec.size = 12;
-            spec.ellipsis = true;
-            const float maxWidth = std::max(1.f, addrRect_.w - 20);
-            const auto id = renderer.AddText(lastPath_, spec, maxWidth);
-            draw_.Text(id, {addrRect_.x + 10, addrRect_.y + 6, maxWidth, 18}, text);
-        }
-    }
 }
 
 Workbench::FileTabsGeom Workbench::ComputeFileTabs() const {
@@ -1880,20 +1869,26 @@ Workbench::TermTabsGeom Workbench::ComputeTermTabs() const {
 }
 
 void Workbench::PaintFileTabs(Renderer& renderer) {
-    const auto stripBg = theme_.ColorOf("surface.card", Color{});
-    const auto activeBg = theme_.ColorOf("surface.base", Color{});
+    const auto stripBg = Color::Hex(dark_ ? 0xFF18191C : 0xFFE7EBF2);
+    const auto activeBg = theme_.ColorOf("surface.card", Color{});
     const auto hoverBg = theme_.ColorOf("item.hover", Color{});
     const auto line = theme_.ColorOf("stroke.subtle", Color{});
     draw_.FillRect(fileTabBarRect_, stripBg);
     draw_.FillRect({fileTabBarRect_.x, fileTabBarRect_.B() - 1.f, fileTabBarRect_.w, 1.f}, line);
     const auto geom = ComputeFileTabs();
-    const auto accent = Color::Hex(0xFF0F6CBD);
+    const auto accent = Color::Hex(dark_ ? 0xFF63B5FF : 0xFF166AC6);
     for (size_t i = 0; i < geom.tabs.size(); ++i) {
         const auto& r = geom.tabs[i];
         const bool active = static_cast<int>(i) == static_cast<int>(activeFile_);
-        if (active) draw_.FillRound(r, 4, activeBg);
-        else if (hotFileTab_ == static_cast<int>(i)) draw_.FillRound(r, 4, hoverBg);
-        if (active) draw_.FillRect({r.x + 10.f, r.B() - 2.f, r.w - 20.f, 2.f}, accent);
+        const Rect tabFace{r.x, fileTabBarRect_.y, r.w, fileTabBarRect_.h};
+        if (active) {
+            draw_.FillRect(tabFace, activeBg);
+            draw_.FillRect({r.x, tabFace.y, r.w, 2}, accent);
+        } else if (hotFileTab_ == static_cast<int>(i)) draw_.FillRect(tabFace, hoverBg);
+        draw_.FillRect({r.R(), tabFace.y, 1, tabFace.h}, line);
+        const auto folder = Color::Hex(dark_ ? 0xFFFFCB68 : 0xFFD68B17);
+        draw_.FillRect({r.x + 10, r.CY() - 5, 6, 3}, folder);
+        draw_.FillRect({r.x + 10, r.CY() - 3, 14, 9}, folder);
         const auto& tab = *fileTabs_[i];
         const auto& cur = tab.view->Current();
         const std::wstring title = FolderTabTitle(cur ? cur->path : tab.requested);
@@ -1901,8 +1896,9 @@ void Workbench::PaintFileTabs(Renderer& renderer) {
         spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
         spec.size = 12;
         spec.ellipsis = true;
-        const float textW = std::max(12.f, r.w - 32.f);
-        draw_.Text(renderer.AddText(title, spec, textW), {r.x + 10.f, r.y + 4.f, textW, 18},
+        spec.weight = active ? 600 : 400;
+        const float textW = std::max(12.f, r.w - 54.f);
+        draw_.Text(renderer.AddText(title, spec, textW), {r.x + 30.f, r.y + 4.f, textW, 18},
                    theme_.ColorOf(active ? "text.primary" : "text.secondary", Color{}));
         TextSpec closeSpec;
         closeSpec.family = spec.family;
@@ -1929,7 +1925,7 @@ void Workbench::PaintTerminal(Renderer& renderer) {
         const bool active = static_cast<int>(i) == static_cast<int>(activeTerm_);
         if (active) draw_.FillRound(r, 4, activeBg);
         else if (hotTermTab_ == static_cast<int>(i)) draw_.FillRound(r, 4, hoverBg);
-        if (active) draw_.FillRect({r.x + 10.f, r.B() - 2.f, r.w - 20.f, 2.f}, Color::Hex(0xFF0F6CBD));
+        if (active) draw_.FillRect({r.x, r.B() + 1, r.w, 2}, Color::Hex(dark_ ? 0xFF63B5FF : 0xFF166AC6));
         TextSpec spec;
         spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
         spec.size = 11.5f;
@@ -1967,20 +1963,17 @@ void Workbench::PaintTerminal(Renderer& renderer) {
 }
 
 void Workbench::PaintSectionTitle(Renderer& renderer, const PanelSection& section) {
-    const auto card = theme_.ColorOf("surface.card", Color{});
-    const auto hover = theme_.ColorOf("item.hover", Color{});
-    const auto line = theme_.ColorOf("stroke.subtle", Color{});
     TextSpec spec;
     spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
     spec.size = 12;
     spec.weight = 600;
     spec.ellipsis = true;
-    const auto color = theme_.ColorOf("text.secondary", Color{});
-    const Rect header{section.header.x + 4, section.header.y + 2, std::max(1.f, section.header.w - 8), section.header.h - 4};
-    draw_.FillRound(header, 4, hover.WithAlpha(.32f));
-    draw_.FillRect({header.x + 10, header.B() - 1, std::max(1.f, header.w - 20), 1}, line.WithAlpha(.6f));
+    const auto color = theme_.ColorOf("text.primary", Color{});
+    const auto& header = section.header;
+    draw_.FillRect({header.x - 6, header.y, header.w + 12, header.h},
+                   Color::Hex(dark_ ? 0xFF2B2D31 : 0xFFE8EBF1));
     const auto id = renderer.AddText(section.title, spec, std::max(1.f, section.header.w - 38));
-    draw_.Text(id, {section.header.x + 12, section.header.y + 5, std::max(1.f, section.header.w - 38), 18}, color);
+    draw_.Text(id, {header.x + 8, header.y + 5, std::max(1.f, header.w - 38), 18}, color);
 }
 
 void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
@@ -2001,10 +1994,9 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
     spec.ellipsis = true;
     if (row.type == PanelRow::Close) {
         if (hot) draw_.FillRound(row.rect, 4, hover);
-        spec.align = 1;
-        spec.size = 11;
-        const auto id = renderer.AddText(L"✕", spec, row.rect.w);
-        draw_.Text(id, row.rect, hot ? primary : tertiary);
+        const float x = row.rect.CX(), y = row.rect.CY();
+        draw_.Line({x - 4, y - 4}, {x + 4, y + 4}, 1.2f, hot ? primary : secondary);
+        draw_.Line({x - 4, y + 4}, {x + 4, y - 4}, 1.2f, hot ? primary : secondary);
         return;
     }
     if (hot) draw_.FillRound({row.rect.x, row.rect.y + 1, row.rect.w, row.rect.h - 2}, 4, pressed ? line : hover);
@@ -2012,17 +2004,35 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
     Color fg = row.type == PanelRow::Info ? secondary : primary;
     if (row.accent) fg = accent;
     if (!row.enabled) fg = disabled;
-    const float trailW = row.trailing.empty() ? 0.f : 64.f;
-    const float textW = std::max(1.f, row.rect.w - 16 - trailW);
+    const bool action = row.type == PanelRow::Action;
+    const bool folder = row.type == PanelRow::Path || row.type == PanelRow::Favorite;
+    float indent = 8.f;
+    if (folder) {
+        const float x = row.rect.x + 9, y = row.rect.y + 7;
+        const auto ink = row.strong ? accent : secondary;
+        draw_.StrokeRound({x + .5f, y + 2.5f, 13, 9}, 1, 1, ink);
+        draw_.FillRect({x + 1, y, 6, 2}, ink);
+        indent = 30;
+    } else if (row.glyph && !iconFamily_.empty()) {
+        TextSpec icon;
+        icon.family = iconFamily_;
+        icon.size = 14;
+        draw_.Text(renderer.AddText(std::wstring(1, wchar_t(row.glyph)), icon, 18),
+                   {row.rect.x + 8, row.rect.y + 5, 18, 18}, row.enabled ? secondary : disabled);
+        indent = 30;
+    }
+    const bool showShortcut = row.rect.w >= 182;
+    const float trailW = row.trailing.empty() ? 0.f : action ? (showShortcut ? 68.f : 0.f) : 24.f;
+    const float textW = std::max(1.f, row.rect.w - indent - 8 - trailW);
     const auto id = renderer.AddText(row.text, spec, textW);
-    draw_.Text(id, {row.rect.x + 8, row.rect.y + 3, textW, 19}, fg);
-    if (!row.trailing.empty()) {
+    draw_.Text(id, {row.rect.x + indent, row.rect.y + 3, textW, 19}, fg);
+    if (trailW > 0) {
         const bool removeButton = row.type == PanelRow::Favorite || row.type == PanelRow::RemoteConn;
         Color trailColor = tertiary;
         if (removeButton && hot && mouse_.x >= row.rect.R() - 24) trailColor = accent;
         if (row.type == PanelRow::Action || row.type == PanelRow::Favorite) spec.size = 11;
         spec.align = 2;
-        const float tw = removeButton ? 28.f : 60.f;
+        const float tw = removeButton ? 22.f : 78.f;
         const auto tid = renderer.AddText(row.trailing, spec, tw);
         if (removeButton && hot && mouse_.x >= row.rect.R() - 24)
             draw_.FillRound({row.rect.R() - 24, row.rect.y + 2, 22, row.rect.h - 4}, 4, hover);

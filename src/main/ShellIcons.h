@@ -18,6 +18,7 @@ namespace filedeck {
 struct ShellIconImage {
     int width = 0;
     int height = 0;
+    size_t pixelHash = 0;
     std::vector<uint8_t> bgra;   // 预乘 BGRA，AddImagePixels 直接用
 };
 
