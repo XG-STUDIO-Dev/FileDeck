@@ -1712,11 +1712,18 @@ void Workbench::Paint(Renderer& renderer) {
     const auto base = theme_.ColorOf("surface.base", Color{});
     const auto card = theme_.ColorOf("surface.card", Color{});
     const auto line = theme_.ColorOf("stroke.subtle", Color{});
+    const auto hover = theme_.ColorOf("item.hover", Color{});
     draw_.FillRect(bounds_, base);
     PaintCaption(renderer);
     PaintTopBar(renderer);
-    if (leftShown_) draw_.FillRect(leftRect_, base);
-    if (rightShown_) draw_.FillRect(rightRect_, base);
+    if (leftShown_) {
+        draw_.FillRound(leftRect_, 6, card);
+        draw_.StrokeRound(leftRect_, 6, 1, line);
+    }
+    if (rightShown_) {
+        draw_.FillRound(rightRect_, 6, card);
+        draw_.StrokeRound(rightRect_, 6, 1, line);
+    }
     if (bottomShown_) {
         draw_.FillRound(bottomRect_, 4, card);
         draw_.StrokeRound(bottomRect_, 4, 1, line);
@@ -1733,6 +1740,8 @@ void Workbench::Paint(Renderer& renderer) {
         const float y = bottomSplit_.y + kSideBand * .5f;
         draw_.FillRect({bottomSplit_.x, y, bottomSplit_.w, 1}, base);
     }
+    if (leftShown_ && hotSplit_ == 1) draw_.FillRect(leftSplit_, hover.WithAlpha(.16f));
+    if (rightShown_ && hotSplit_ == 2) draw_.FillRect(rightSplit_, hover.WithAlpha(.16f));
     PaintSplitter(renderer, 1, leftSplit_);
     PaintSplitter(renderer, 2, rightSplit_);
     PaintSplitter(renderer, 3, bottomSplit_);
@@ -1958,14 +1967,20 @@ void Workbench::PaintTerminal(Renderer& renderer) {
 }
 
 void Workbench::PaintSectionTitle(Renderer& renderer, const PanelSection& section) {
+    const auto card = theme_.ColorOf("surface.card", Color{});
+    const auto hover = theme_.ColorOf("item.hover", Color{});
+    const auto line = theme_.ColorOf("stroke.subtle", Color{});
     TextSpec spec;
     spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
     spec.size = 12;
     spec.weight = 600;
     spec.ellipsis = true;
     const auto color = theme_.ColorOf("text.secondary", Color{});
-    const auto id = renderer.AddText(section.title, spec, std::max(1.f, section.header.w - 30));
-    draw_.Text(id, {section.header.x + 4, section.header.y + 5, std::max(1.f, section.header.w - 30), 18}, color);
+    const Rect header{section.header.x + 4, section.header.y + 2, std::max(1.f, section.header.w - 8), section.header.h - 4};
+    draw_.FillRound(header, 4, hover.WithAlpha(.32f));
+    draw_.FillRect({header.x + 10, header.B() - 1, std::max(1.f, header.w - 20), 1}, line.WithAlpha(.6f));
+    const auto id = renderer.AddText(section.title, spec, std::max(1.f, section.header.w - 38));
+    draw_.Text(id, {section.header.x + 12, section.header.y + 5, std::max(1.f, section.header.w - 38), 18}, color);
 }
 
 void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {

@@ -1018,7 +1018,7 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
         out.FillRound(address_.Bounds(), 4, card);
         out.StrokeRound(address_.Bounds(), 4, 1, line);
     }
-    out.FillRect({x0, y0 + 76, w, h - 106}, card);
+    out.FillRound({x0 + 4, y0 + 76, std::max(1.f, w - 8), std::max(1.f, h - 106)}, 6, card);
     for (const float y : {32.f, 76.f, 107.f, h - 30}) out.FillRect({x0, y0 + y, w, 1}, line);
     for (auto* control : controls_) {
         if (IsVisible(control)) control->Paint(renderer, out, control->Style());
