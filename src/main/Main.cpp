@@ -19,7 +19,6 @@ namespace {
 constexpr UINT listingReady = WM_APP + 1;
 constexpr UINT operationReady = WM_APP + 2;
 constexpr UINT menuReady = WM_APP + 3;
-constexpr UINT menuFinished = WM_APP + 4;
 
 int KeyModifiers() {
     int modifiers = 0;
@@ -42,14 +41,22 @@ public:
     explicit Window(HWND hwnd)
         : hwnd_(hwnd), directory_([hwnd] { PostMessageW(hwnd, listingReady, 0, 0); }),
           operations_([hwnd] { PostMessageW(hwnd, operationReady, 0, 0); }, hwnd),
-          shellMenu_(hwnd, menuReady, menuFinished),
+          shellMenu_(hwnd, menuReady),
           view_([this](std::wstring path) { directory_.Open(std::move(path)); },
                 [hwnd] { DestroyWindow(hwnd); },
                 [this](filedeck::FileOperationRequest request) {
                     operations_.Enqueue(std::move(request));
                 }) {
-        view_.SetShellMenu([this](filedeck::ShellTarget target) {
-            return shellMenu_.Begin(std::move(target), GetKeyState(VK_SHIFT) < 0);
+        view_.SetShellMenu([this](filedeck::ShellRequest request) {
+            request.shift = GetKeyState(VK_SHIFT) < 0;
+            request.ctrl = GetKeyState(VK_CONTROL) < 0;
+            if (request.kind == filedeck::ShellRequest::Choose) {
+                const auto anchor = view_.MenuAnchor();
+                const float scale = renderer_->Scale();
+                request.screen = {std::lround(anchor.x * scale), std::lround(anchor.y * scale)};
+                ClientToScreen(hwnd_, &request.screen);
+            }
+            shellMenu_.Post(std::move(request));
         });
     }
 
@@ -87,37 +94,11 @@ public:
     }
 
     LRESULT Message(UINT msg, WPARAM wp, LPARAM lp) {
-        if (tracking_ && msg == WM_CLOSE) {
-            EndMenu();
-            closeAfterMenu_ = true;
-            return 0;
-        }
-        if (tracking_) {
-            if (auto result = shellMenu_.Forward(msg, wp, lp)) return *result;
-        }
         const float scale = renderer_->Scale();
         const xgui::Point p(GET_X_LPARAM(lp) / scale, GET_Y_LPARAM(lp) / scale);
         switch (msg) {
-        case menuReady: {
-            const auto menu = shellMenu_.Ready();
-            if (!menu || tracking_) return 0;
-            const auto anchor = view_.ShellAnchor();
-            view_.ShellMenuReady();
-            UINT id = 0;
-            POINT pt{};
-            if (anchor && GetForegroundWindow() == hwnd_) {
-                pt = {std::lround(anchor->x * scale), std::lround(anchor->y * scale)};
-                ClientToScreen(hwnd_, &pt);
-                tracking_ = true;
-                id = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd_, nullptr);
-                tracking_ = false;
-            }
-            shellMenu_.Choose(view_.ShellAnchor() ? id : 0, pt, GetKeyState(VK_SHIFT) < 0, GetKeyState(VK_CONTROL) < 0);
-            if (closeAfterMenu_) PostMessageW(hwnd_, WM_CLOSE, 0, 0);
-            return 0;
-        }
-        case menuFinished:
-            view_.ShellMenuFinished(shellMenu_.Finish());
+        case menuReady:
+            for (auto& update : shellMenu_.Take()) view_.UpdateMenu(std::move(update));
             InvalidateRect(hwnd_, nullptr, FALSE);
             Animate();
             return 0;
@@ -203,11 +184,11 @@ public:
             return TRUE;
         }
         case WM_MOUSELEAVE:
+            xgui::PopupHost::Instance().PointerMove({-1, -1});
             view_.Move({-1, -1});
             Animate();
             return 0;
         case WM_CONTEXTMENU: {
-            if (tracking_) return 0;
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             if (pt.x == -1 && pt.y == -1) {
                 if (!view_.ContextMenu()) break;
@@ -226,7 +207,7 @@ public:
                 return 0;
             }
             SetCapture(hwnd_);
-            view_.Press(p, msg == WM_LBUTTONDBLCLK);
+            view_.Press(p, msg == WM_LBUTTONDBLCLK, KeyModifiers());
             Animate();
             return 0;
         case WM_LBUTTONUP:
@@ -329,8 +310,6 @@ private:
     filedeck::LocalDirectory directory_;
     filedeck::FileOperationQueue operations_;
     filedeck::ShellMenu shellMenu_;
-    bool tracking_ = false;
-    bool closeAfterMenu_ = false;
     filedeck::FileView view_;
     std::unique_ptr<xgui::Renderer> renderer_ = std::make_unique<xgui::Renderer>();
     UINT timerMs_ = 0;

@@ -95,8 +95,8 @@ void TestOperations() {
         worker = std::this_thread::get_id();
         ready.notify_one();
     });
-    auto run = [&](FileOperationKind kind, std::wstring name = {}, std::wstring target = {}) {
-        queue.Enqueue({kind, dir, std::move(name), std::move(target)});
+    auto run = [&](FileOperationKind kind, std::vector<std::wstring> names = {}, std::wstring target = {}) {
+        queue.Enqueue({kind, dir, std::move(names), std::move(target)});
         std::unique_lock lock(mutex);
         Check(ready.wait_for(lock, 5s, [&] { return worker != std::thread::id{}; }), "operation timeout");
         Check(worker != std::this_thread::get_id(), "operation must run in background");
@@ -112,24 +112,28 @@ void TestOperations() {
           xgfs::IsDir(xgfs::Join(dir, folder.request.newName)), "avoid existing file");
     auto second = run(NewFolder);
     Check(second.error.empty() && second.request.newName == L"新建文件夹 (3)", "avoid existing folder");
-    Check(run(Rename, folder.request.newName, L"项目").error.empty() &&
+    Check(run(Rename, {folder.request.newName}, L"项目").error.empty() &&
           xgfs::IsDir(xgfs::Join(dir, L"项目")), "shell rename directory");
     const auto source = xgfs::Join(dir, L"source.txt");
     Check(xgfs::WriteFile(source, "content"), "create rename source");
-    Check(!run(Rename, L"source.txt", L"..\\escape.txt").error.empty(), "reject path as name");
-    Check(!run(Rename, L"source.txt", L"新建文件夹").error.empty(), "reject collision");
+    Check(!run(Rename, {L"source.txt"}, L"..\\escape.txt").error.empty(), "reject path as name");
+    Check(!run(Rename, {L"source.txt"}, L"新建文件夹").error.empty(), "reject collision");
+    Check(!run(Rename, {L"source.txt", L"项目"}, L"merged").error.empty(), "reject multi rename");
+    Check(!run(Recycle, {L"source.txt", L".."}).error.empty() && xgfs::Exists(source), "validate whole batch first");
+    Check(!run(Recycle, {L"source.txt", L"missing.txt"}).error.empty() && xgfs::Exists(source),
+          "do not perform partially prepared recycle");
     std::string data;
     Check(xgfs::ReadFile(xgfs::Join(dir, L"新建文件夹"), data) && data == "existing", "preserve collision");
-    Check(run(Rename, L"source.txt", L"笔记.txt").error.empty() && !xgfs::Exists(source) &&
+    Check(run(Rename, {L"source.txt"}, L"笔记.txt").error.empty() && !xgfs::Exists(source) &&
           xgfs::ReadFile(xgfs::Join(dir, L"笔记.txt"), data) && data == "content", "shell rename file");
-    Check(run(Rename, L"笔记.txt", L"笔记.TXT").error.empty(), "case-only rename");
+    Check(run(Rename, {L"笔记.txt"}, L"笔记.TXT").error.empty(), "case-only rename");
     WIN32_FIND_DATAW file{};
     const auto find = FindFirstFileW(xgfs::Join(dir, L"笔记.TXT").c_str(), &file);
     Check(find != INVALID_HANDLE_VALUE, "renamed file exists");
     FindClose(find);
     Check(std::wstring_view(file.cFileName) == L"笔记.TXT", "case changed on disk");
-    Check(!run(Recycle, L"..").error.empty() && !run(Recycle, L"missing.txt").error.empty(), "reject invalid recycle");
-    Check(!run(Rename, L"missing.txt", L"new.txt").error.empty(), "missing source");
+    Check(!run(Recycle, {L".."}).error.empty() && !run(Recycle, {L"missing.txt"}).error.empty(), "reject invalid recycle");
+    Check(!run(Rename, {L"missing.txt"}, L"new.txt").error.empty(), "missing source");
 }
 
 void TestShellMenu() {
@@ -145,61 +149,68 @@ void TestShellMenu() {
     } cleanup{hwnd, dir};
     Check(xgfs::WriteFile(xgfs::Join(dir, L"示例 文件.txt"), "filedeck"), "create menu file");
     Check(xgfs::EnsureDir(xgfs::Join(dir, L"项目")), "create menu folder");
-    constexpr UINT ready = WM_APP + 42, finished = WM_APP + 43;
-    ShellMenu menus(hwnd, ready, finished);
-    auto wait = [&] {
+    constexpr UINT ready = WM_APP + 42;
+    ShellMenu menus(hwnd, ready);
+    uint64_t session = 0;
+    auto wait = [&](UINT parent = 0) -> ShellUpdate {
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-            if (msg.hwnd == hwnd && (msg.message == ready || msg.message == finished)) return msg.message;
+            if (msg.hwnd == hwnd && msg.message == ready) {
+                for (auto& update : menus.Take()) {
+                    if (update.session == session && update.parent == parent) return std::move(update);
+                }
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        return UINT{0};
+        throw std::runtime_error("missing shell reply");
     };
-    auto inspect = [&](std::wstring name, bool folder, bool extended) {
+    auto inspect = [&](std::vector<Row> rows, bool extended = false) {
         const auto start = std::chrono::steady_clock::now();
-        Check(menus.Begin({dir, name, folder}, extended), "request shell menu");
-        Check(wait() == ready, "shell menu unavailable");
+        menus.Post({ShellRequest::Load, ++session, 0, {dir, rows}, {}, extended});
+        const auto response = wait();
+        Check(response.kind == ShellUpdate::Items && !response.items.empty(), "shell menu unavailable");
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start);
-        const auto menu = menus.Ready();
-        Check(menu && GetMenuItemCount(menu) > 0, "populated native menu");
-        Check(!menus.Begin({dir, {}, false}, false), "one active menu");
-        Check(menus.Forward(WM_INITMENUPOPUP, reinterpret_cast<WPARAM>(menu), 0).has_value(), "shell messages");
-        std::printf("%s (%lld ms):", name.empty() ? "background" : folder ? "folder" : "file", elapsed.count());
-        int newFolders = 0;
-        UINT create = 0;
-        for (int i = 0; i < GetMenuItemCount(menu); ++i) {
-            wchar_t label[512]{};
-            if (!GetMenuStringW(menu, i, label, 512, MF_BYPOSITION)) continue;
-            if (std::wstring_view(label).starts_with(L"新建文件夹")) ++newFolders;
-            if (std::wstring_view(label) == L"新建文件夹") create = GetMenuItemID(menu, i);
-            char utf8[2048]{};
-            WideCharToMultiByte(CP_UTF8, 0, label, -1, utf8, sizeof(utf8), nullptr, nullptr);
-            const auto sub = GetSubMenu(menu, i);
-            if (sub && std::wstring_view(label) == L"7-Zip") {
-                menus.Forward(WM_INITMENUPOPUP, reinterpret_cast<WPARAM>(sub), MAKELPARAM(i, 0));
-                Check(GetMenuItemCount(sub) > 0, "7-Zip submenu");
-                menus.Forward(WM_UNINITMENUPOPUP, reinterpret_cast<WPARAM>(sub), 0);
+        std::printf("%s (%lld ms):", rows.empty() ? "background" : rows.size() > 1 ? "multi" :
+                    rows.front()->directory ? "folder" : "file", elapsed.count());
+        for (const auto& entry : response.items) {
+            if (entry.title.empty()) continue;
+            Check((entry.command != 0) != (entry.submenu != 0), "ambiguous shell entry");
+            Check(entry.title.find(L'\t') == std::wstring::npos, "separate shortcuts");
+            if (rows.empty()) Check(entry.title != L"新建文件夹", "duplicate new folder");
+            else Check(entry.title != L"删除" && entry.title != L"重命名", "duplicate local action");
+            char utf8[4096]{};
+            WideCharToMultiByte(CP_UTF8, 0, entry.title.c_str(), -1, utf8, sizeof(utf8), nullptr, nullptr);
+            if (entry.enabled && entry.submenu && (entry.title == L"7-Zip" || entry.title == L"打开方式" ||
+                                                   entry.title == L"发送到" || entry.title == L"新建")) {
+                menus.Post({ShellRequest::Expand, session, entry.submenu});
+                const auto child = wait(entry.submenu);
+                std::printf(" [%zu]", child.items.size());
+                Check(!child.items.empty(), "dynamic shell submenu");
             }
-            std::printf(" %s%s |", utf8, sub ? " >" : "");
+            std::printf(" %s%s |", utf8, entry.submenu ? " >" : "");
         }
         std::printf("\n");
-        if (name.empty()) {
-            Check(newFolders == 1 && create > 0x6fff && create < 0x8000, "one new folder entry");
-            menus.Choose(create, {}, false, false);
-            Check(wait() == finished && menus.Finish() == MenuResult::NewFolder, "return to FileDeck command");
-        } else {
-            menus.Choose(0, {}, false, false);
-            Check(wait() == finished && menus.Finish() == MenuResult::Cancel, "cancel native menu");
-        }
+        menus.Post({ShellRequest::Cancel, session});
     };
-    inspect(L"示例 文件.txt", false, false);
-    inspect(L"项目", true, false);
-    inspect({}, false, false);
-    inspect(L"项目", true, true);
-    Check(menus.Begin({dir, L"missing.txt", false}, false) && wait() == finished &&
-          menus.Finish() == MenuResult::Fallback, "missing item falls back");
+    const auto file = std::make_shared<Entry>(L"示例 文件.txt", 8, false);
+    const auto folder = std::make_shared<Entry>(L"项目", 0, true);
+    inspect({file});
+    inspect({folder});
+    inspect({});
+    inspect({folder}, true);
+    inspect({folder, file});
+    menus.Post({ShellRequest::Load, ++session, 0, {dir, {folder}}});
+    menus.Post({ShellRequest::Cancel, session});
+    menus.Post({ShellRequest::Load, ++session, 0, {dir, {file}}});
+    Check(!wait().items.empty(), "open again after cancellation");
+    menus.Post({ShellRequest::Choose, session, 0});
+    const auto failure = wait();
+    Check(failure.kind == ShellUpdate::Failed && failure.directory == dir, "reject empty shell command");
+    menus.Post({ShellRequest::Load, ++session, 0, {dir, {std::make_shared<Entry>(L"missing.txt", 0, false)}}});
+    Check(wait().items.empty(), "missing item falls back");
     Check(!IsWindowVisible(hwnd) && xgfs::Exists(xgfs::Join(dir, L"示例 文件.txt")), "non-interactive menu test");
 }
 
@@ -356,7 +367,7 @@ void TestEditing() {
     view.Press({80, 125}, true);
     view.Release({80, 125});
     Check(requests.size() == 1 && requests[0].kind == Open && requests[0].directory == path &&
-          requests[0].name == L"notes.txt" && opened.empty(), "double click file");
+          requests[0].names == std::vector<std::wstring>{L"notes.txt"} && opened.empty(), "double click file");
     finish();
     Check(view.KeyDown(VK_RETURN) && requests.size() == 1 && requests[0].kind == Open, "enter opens file");
     finish({}, L"打开失败");
@@ -407,7 +418,7 @@ void TestEditing() {
     show(L"notes.txt", L"assets");
     Check(view.HitTest({80, 165}) == view.FocusedInput(), "editor follows reordered row");
     view.KeyDown(VK_RETURN);
-    Check(requests.size() == 1 && requests[0].kind == Rename && requests[0].name == L"notes.txt" &&
+    Check(requests.size() == 1 && requests[0].kind == Rename && requests[0].names == std::vector<std::wstring>{L"notes.txt"} &&
           requests[0].newName == L"更名.txt" && !view.KeyDown(VK_DELETE), "submit once");
     show(L"更名.txt", L"assets");
     finish();
@@ -437,7 +448,7 @@ void TestEditing() {
     view.KeyDown(VK_DOWN);
     view.KeyDown(VK_DELETE);
     Check(popups.Key(VK_RETURN) && requests.size() == 1 && requests[0].kind == Recycle &&
-          requests[0].name == L"other.txt", "confirm exact item");
+          requests[0].names == std::vector<std::wstring>{L"other.txt"}, "confirm exact item");
     finish();
     Check(opened.empty() && !view.KeyDown(VK_DELETE), "clear recycled selection before watch");
     popups.Tick(.25f);
@@ -453,29 +464,175 @@ void TestEditing() {
     Check(opened.size() == 2 && opened.back() == L"C:\\Projects" && !view.FocusedInput(),
           "completion must not cancel pending navigation");
     show(L"notes.txt", L"assets");
-    ShellTarget target;
-    view.SetShellMenu([&](ShellTarget t) { target = std::move(t); return true; });
-    Check(view.ContextMenu(xgui::Point{80, 160}) && view.ShellAnchor() && target.directory == path &&
-          target.name == L"notes.txt" && !target.folder, "request system file menu");
-    Check(view.KeyDown(VK_ESCAPE) && !view.ShellAnchor(), "cancel while loading");
-    view.ShellMenuFinished(MenuResult::Fallback);
-    Check(popups.Empty() && view.ContextMenu(), "no stale fallback");
-    view.ShellMenuReady();
-    view.ShellMenuFinished(MenuResult::Rename);
-    Check(view.FocusedInput() && view.FocusedInput()->Text() == L"notes.txt", "native rename uses inline editor");
-    view.KeyDown(VK_ESCAPE);
-    Check(view.ContextMenu() && target.name == L"notes.txt", "native keyboard menu");
-    view.ShellMenuFinished(MenuResult::Recycle);
-    Check(popups.ModalBlocking() && requests.empty(), "native delete retains confirmation");
+    std::vector<ShellRequest> sent;
+    view.SetShellMenu([&](ShellRequest request) { sent.push_back(std::move(request)); });
+    Check(view.ContextMenu(xgui::Point{80, 160}) && sent.size() == 1 && sent.back().target.directory == path &&
+          sent.back().target.rows.front()->name == L"notes.txt", "request system file menu");
+    Check(popups.Key(VK_ESCAPE) && popups.Empty(), "cancel while loading");
+    popups.Tick(.25f);
+    Check(sent.back().kind == ShellRequest::Cancel && sent.back().session == sent.front().session, "cancel session");
+    Check(view.ContextMenu(), "keyboard reopen");
+    view.UpdateMenu({ShellUpdate::Items, sent.front().session, 0, {{L"过期命令", 99}}});
+    Check(popups.Key(VK_END) && popups.Key(VK_RETURN) && popups.ModalBlocking(), "ignore stale menu and allow local delete");
     popups.Key(VK_ESCAPE);
     popups.Tick(.25f);
-    Check(view.ContextMenu(xgui::Point{80, 125}) && target.name == L"assets" && target.folder, "native folder");
-    view.KeyDown(VK_DOWN);
-    view.ShellMenuFinished(MenuResult::Recycle);
-    Check(!popups.ModalBlocking() && requests.empty(), "stale command ignored");
-    Check(view.ContextMenu(xgui::Point{80, 280}) && target.name.empty() && target.directory == path, "native background");
-    view.ShellMenuFinished(MenuResult::Fallback);
-    Check(popups.Count() && popups.Key(VK_ESCAPE), "local menu on shell failure");
+    Check(view.ContextMenu() && sent.back().target.rows.front()->name == L"notes.txt", "shell keyboard selection");
+    view.UpdateMenu({ShellUpdate::Items, sent.back().session});
+    Check(popups.Key(VK_DOWN) && popups.Key(VK_DOWN) && popups.Key(VK_RETURN) &&
+          view.FocusedInput() && view.FocusedInput()->Text() == L"notes.txt", "shell failure retains inline rename");
+    view.KeyDown(VK_ESCAPE);
+    popups.Tick(.25f);
+    Check(view.ContextMenu(xgui::Point{80, 125}) && sent.back().target.rows.front()->directory, "shell folder");
+    show(L"notes.txt");
+    Check(popups.Empty() && sent.back().kind == ShellRequest::Cancel, "disappearing shell target");
+    Check(view.ContextMenu(xgui::Point{80, 280}) && sent.back().target.rows.empty() &&
+          sent.back().target.directory == path, "shell background");
+    view.Blur();
+    Check(popups.Empty() && sent.back().kind == ShellRequest::Cancel, "dismiss on focus loss");
+    popups.Tick(.25f);
+    show(L"notes.txt", L"assets", false);
+    opened.clear();
+    Check(view.KeyDown('A', shortcut::Ctrl) && view.KeyDown(VK_DELETE), "batch without watcher");
+    popups.Key(VK_RETURN);
+    finish({}, L"操作已取消");
+    Check(opened == std::vector<std::wstring>{path}, "reconcile possible partial success without watcher");
+    popups.CloseAll();
+    popups.Attach(nullptr, {});
+}
+
+void TestContext() {
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(840, 520), "context renderer");
+    auto& popups = xgui::PopupHost::Instance();
+    popups.Attach(&renderer, renderer.ClientRect());
+    const std::wstring path = L"C:\\Projects\\Anvil";
+    std::vector<ShellRequest> sent;
+    std::vector<FileOperationRequest> operations;
+    FileView view([](std::wstring) {}, {}, [&](FileOperationRequest r) { operations.push_back(std::move(r)); });
+    view.SetShellMenu([&](ShellRequest r) { sent.push_back(std::move(r)); });
+    auto show = [&](std::initializer_list<const wchar_t*> files) {
+        auto list = std::make_shared<Listing>();
+        list->path = path;
+        list->complete = list->watching = true;
+        for (const auto* file : files) list->rows.push_back(std::make_shared<Entry>(file, 42, false));
+        view.Show(list);
+        view.Draw(renderer, renderer.ClientRect());
+    };
+    auto click = [&](int index, int mods = 0) {
+        const xgui::Point point{80, 128.f + index * 36};
+        view.Press(point, false, mods);
+        view.Release(point);
+    };
+    auto close = [&] {
+        popups.Key(VK_ESCAPE);
+        popups.Tick(.25f);
+        Check(popups.Empty(), "close menu");
+    };
+    show({L"a.txt", L"b.txt", L"c.txt", L"d.txt"});
+    click(0);
+    click(2, shortcut::Ctrl);
+    Check(!view.KeyDown(VK_F2) && !view.KeyDown(VK_RETURN), "single item actions blocked for multi selection");
+    Check(view.ContextMenu(xgui::Point{80, 128}) && sent.back().target.rows.size() == 2 &&
+          sent.back().target.rows.back()->name == L"c.txt", "right click keeps non-contiguous selection");
+    close();
+    click(2, shortcut::Ctrl);
+    Check(view.ContextMenu() && sent.back().target.rows.size() == 1 &&
+          sent.back().target.rows.front()->name == L"a.txt", "ctrl toggles one row");
+    close();
+    click(2, shortcut::Shift);
+    Check(view.KeyDown(VK_UP, shortcut::Shift) && view.ContextMenu() && sent.back().target.rows.size() == 2 &&
+          sent.back().target.rows.back()->name == L"b.txt", "shift arrow shrinks range");
+    close();
+    Check(view.KeyDown('A', shortcut::Ctrl) && view.ContextMenu() &&
+          sent.back().target.rows.size() == 4, "select all visible rows");
+    close();
+    view.SetFilter(L"b.");
+    Check(view.ContextMenu() && sent.back().target.rows.size() == 1 &&
+          sent.back().target.rows.front()->name == L"b.txt", "filter removes hidden selections");
+    close();
+    view.SetFilter({});
+    show({L"a.txt", L"b.txt", L"c.txt", L"d.txt"});
+    click(1);
+    click(3, shortcut::Shift);
+    show({L"0.txt", L"a.txt", L"b.txt", L"c.txt", L"d.txt"});
+    Check(view.ContextMenu(xgui::Point{80, 200}) && sent.back().target.rows.size() == 3 &&
+          sent.back().target.rows.front()->name == L"b.txt", "watch reorders selected range");
+    Check(popups.Key(VK_DOWN) && popups.Key(VK_RETURN) && popups.ModalBlocking(), "multi confirmation");
+    show({L"0.txt", L"a.txt", L"b.txt", L"d.txt"});
+    Check(popups.Empty() && operations.empty(), "missing member invalidates confirmation");
+    popups.Tick(.25f);
+    Check(view.ContextMenu() && sent.back().target.rows.size() == 2 && popups.Key(VK_DOWN) &&
+          popups.Key(VK_RETURN) && popups.ModalBlocking(), "reconfirm surviving selection");
+    view.SetSort(FileView::SortColumn::Name);
+    Check(popups.Key(VK_RETURN) && operations.size() == 1 && operations.front().kind == FileOperationKind::Recycle &&
+          operations.front().names == std::vector<std::wstring>{L"d.txt", L"b.txt"}, "retain exact batch after reordering");
+    view.OperationFinished({operations.front(), {}});
+    view.SetSort(FileView::SortColumn::Name);
+    popups.Tick(.25f);
+    Check(!view.KeyDown(VK_DELETE), "clear batch after success");
+    view.KeyDown('A', shortcut::Ctrl);
+    click(1, shortcut::Ctrl);
+    Check(view.ContextMenu(xgui::Point{80, 164}) && sent.back().target.rows.size() == 1 &&
+          sent.back().target.rows.front()->name == L"a.txt", "unselected right click replaces selection");
+    const auto session = sent.back().session;
+    view.UpdateMenu({ShellUpdate::Items, session, 0,
+        {{}, {L"用 Visual Studio Code 打开", 101, 0, true, false, {}, std::vector<uint32_t>(256, 0xFF007ACCu)},
+         {}, {}, {L"7-Zip", 0, 7}, {L"不可用", 103, 0, false}, {}}});
+    const auto root = popups.Top()->Bounds();
+    const xgui::Point submenu{root.x + 25, root.B() - 52};
+    popups.PointerMove(submenu);
+    view.Tick(.1f);
+    Check(sent.back().kind == ShellRequest::Load, "hover delay");
+    view.Tick(.15f);
+    Check(sent.back().kind == ShellRequest::Expand && sent.back().session == session &&
+          sent.back().id == 7, "lazy expand");
+    view.UpdateMenu({ShellUpdate::Items, session, 7, {{L"添加到压缩包…", 102}, {L"更多操作", 0, 8}}});
+    popups.Tick(.25f);
+    view.Draw(renderer, renderer.ClientRect());
+    std::vector<uint8_t> pixels;
+    int width = 0, height = 0;
+    Check(renderer.ReadPixels(&pixels, &width, &height), "read icon");
+    const size_t icon = (static_cast<int>(root.y + 125) * width + static_cast<int>(root.x + 22)) * 4;
+    Check(pixels.at(icon) > 175 && pixels.at(icon + 2) < 30, "shell bitmap drawn in icon column");
+    Check(renderer.SavePng(L"submenu.png"), "light cascade preview");
+    Check(popups.Key(VK_LEFT) && popups.Top()->Bounds().w == root.w, "left closes one level");
+    const auto count = sent.size();
+    Check(popups.Key(VK_RIGHT) && sent.size() == count && popups.Top()->Bounds().w > root.w, "cached expansion");
+    Check(popups.Key(VK_DOWN) && popups.Key(VK_RIGHT) && sent.back().id == 8, "second submenu");
+    view.UpdateMenu({ShellUpdate::Items, session, 8, {{L"选项", 105, 0, false}, {L"选中项", 106, 0, true}}});
+    view.SetDark(true);
+    view.Draw(renderer, renderer.ClientRect());
+    Check(renderer.SavePng(L"submenu-dark.png"), "dark cascade preview");
+    Check(popups.Key(VK_ESCAPE) && !popups.Empty() && popups.Key(VK_RIGHT) &&
+          popups.Key(VK_RETURN) && popups.Empty() && sent.back().kind == ShellRequest::Choose &&
+          sent.back().id == 106 && sent.back().session == session, "choose enabled grandchild");
+    popups.Tick(.25f);
+    Check(sent.back().kind == ShellRequest::Choose, "close does not cancel chosen command");
+    view.UpdateMenu({ShellUpdate::Failed, session, 0, {}, path});
+    Check(!view.OperationStatus().empty(), "shell failure reported");
+
+    Check(view.ContextMenu(xgui::Point{80, 164}), "load while clicking");
+    const auto loading = popups.Top()->Bounds();
+    const xgui::Point rename{loading.x + 50, loading.y + 52};
+    popups.PointerMove(rename);
+    popups.PointerDown(rename, nullptr);
+    view.UpdateMenu({ShellUpdate::Items, sent.back().session, 0, std::vector<ShellEntry>(40, {L"其他命令", 107})});
+    Check(popups.Top()->Bounds().y == loading.y && popups.PointerUp(rename) && view.FocusedInput() &&
+          view.FocusedInput()->Text() == L"a.txt", "loading must not move or swallow the pressed local action");
+    view.KeyDown(VK_ESCAPE);
+    popups.Tick(.25f);
+
+    Check(view.ContextMenu(xgui::Point{820, 420}) && sent.back().target.rows.empty(), "blank clears multi selection");
+    const auto bg = sent.back().session;
+    std::vector<ShellEntry> items;
+    for (UINT i = 1; i <= 40; ++i) items.push_back({L"命令 " + std::to_wstring(i), i});
+    view.UpdateMenu({ShellUpdate::Items, bg, 0, std::move(items)});
+    const auto box = popups.Top()->Bounds();
+    Check(box.x >= 0 && box.R() <= 840 && box.y >= 0 && box.B() <= 520, "long menu clamped");
+    const xgui::Point last{box.x + 20, box.B() - 20};
+    Check(popups.Wheel(last, -100) && popups.PointerDown(last, nullptr) && popups.PointerUp(last) &&
+          sent.back().kind == ShellRequest::Choose && sent.back().id == 40, "mouse hits scrolled command");
+    popups.Tick(.25f);
     popups.CloseAll();
     popups.Attach(nullptr, {});
 }
@@ -532,6 +689,9 @@ void TestOffscreen() {
     Check(view.Wheel({100, 150}, -10) && !view.Tick(.05f).Empty(), "scroll");
     view.Draw(renderer, renderer.ClientRect());
     Check(view.LiveRows() < 24, "slot reuse");
+    Check(view.KeyDown('A', shortcut::Ctrl), "select large directory");
+    view.Draw(renderer, renderer.ClientRect());
+    Check(view.LiveRows() < 24, "multi selection stays virtualized");
     std::printf("100000 items, %d live rows, Fluent=%d, MDL2=%d\n", view.LiveRows(),
                 renderer.HasFontFamily(L"Segoe Fluent Icons"), renderer.HasFontFamily(L"Segoe MDL2 Assets"));
 
@@ -574,6 +734,7 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "shellmenu") TestShellMenu();
         else if (std::string_view(argv[1]) == "navigation") TestNavigation();
         else if (std::string_view(argv[1]) == "editing") TestEditing();
+        else if (std::string_view(argv[1]) == "context") TestContext();
         else if (std::string_view(argv[1]) == "offscreen") TestOffscreen();
         else if (std::string_view(argv[1]) == "composition") TestComposition();
         else result = 1;

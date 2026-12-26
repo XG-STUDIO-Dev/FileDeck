@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace filedeck {
 
@@ -24,7 +25,7 @@ enum class FileOperationKind {
 struct FileOperationRequest {
     FileOperationKind kind;
     std::wstring directory;
-    std::wstring name;
+    std::vector<std::wstring> names;
     std::wstring newName;
 };
 

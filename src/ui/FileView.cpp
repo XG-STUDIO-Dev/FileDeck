@@ -8,7 +8,10 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <numeric>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace filedeck {
@@ -35,24 +38,6 @@ void Bind(Button& button, const Action& action) {
     button.SetOnPress([&action] { ActionRegistry::Invoke(action); });
 }
 
-std::wstring ShortcutLabel(int key) {
-    if (key <= 0) return {};
-    std::wstring label;
-    if (key & shortcut::Ctrl) label += L"Ctrl+";
-    if (key & shortcut::Alt) label += L"Alt+";
-    if (key & shortcut::Shift) label += L"Shift+";
-    const int vk = key & 0xffff;
-    if (vk >= VK_F1 && vk <= VK_F24) return label + L"F" + std::to_wstring(vk - VK_F1 + 1);
-    switch (vk) {
-    case VK_DELETE: return label + L"Delete";
-    case VK_RETURN: return label + L"Enter";
-    case VK_BACK: return label + L"Backspace";
-    case VK_LEFT: return label + L"←";
-    case VK_RIGHT: return label + L"→";
-    default: return label + static_cast<wchar_t>(vk);
-    }
-}
-
 bool ContainsInsensitive(std::wstring_view text, std::wstring_view query) {
     if (query.empty()) return true;
     if (query.size() > text.size()) return false;
@@ -72,6 +57,13 @@ int CompareNames(std::wstring_view a, std::wstring_view b) {
     return a < b ? CSTR_LESS_THAN : CSTR_GREATER_THAN;
 }
 
+std::unordered_map<std::wstring_view, bool> RowTypes(const std::vector<Row>& rows) {
+    std::unordered_map<std::wstring_view, bool> names;
+    names.reserve(rows.size());
+    for (const auto& row : rows) names.emplace(row->name, row->directory);
+    return names;
+}
+
 }
 
 FileView::FileView(std::function<void(std::wstring)> open, std::function<void()> close,
@@ -88,16 +80,18 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
         {"folder.refresh", L"刷新", 0xE72C, VK_F5,
             [this] { return current_ != nullptr; }, [this] { Navigate(current_->path); }},
         {"file.open", L"打开", 0xE8E5, VK_RETURN,
-            [this] { const auto row = Selected(); return row && (row->directory || CanOperate()); },
+            [this] { return selection_.size() == 1 && (Selected()->directory || CanOperate()); },
             [this] {
                 const auto row = Selected();
                 if (row->directory) Navigate((std::filesystem::path(current_->path) / row->name).native());
-                else StartOperation({FileOperationKind::Open, current_->path, row->name, {}}, L"正在打开…");
+                else StartOperation({FileOperationKind::Open, current_->path, {row->name}, {}}, L"正在打开…");
             }},
         {"file.rename", L"重命名", 0xE70F, VK_F2,
-            [this] { return Selected() && CanOperate(); }, [this] { BeginRename(); }},
+            [this] { return selection_.size() == 1 && CanOperate(); }, [this] { BeginRename(); }},
         {"file.delete", L"删除", 0xE74D, VK_DELETE,
-            [this] { return Selected() && CanOperate(); }, [this] { ConfirmDelete(); }},
+            [this] { return !selection_.empty() && CanOperate(); }, [this] { ConfirmDelete(); }},
+        {"file.selectAll", L"全选", 0xE8B3, shortcut::Ctrl | 'A',
+            [this] { return !focused_ && !visible_.empty(); }, [this] { SelectAll(); }},
         {"folder.new", L"新建文件夹", 0xE710, shortcut::Ctrl | shortcut::Shift | 'N',
             [this] { return CanOperate() && focused_ != &rename_; },
             [this] {
@@ -125,8 +119,9 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
             [this] { return current_ != nullptr; }, [this] { SetSort(SortColumn::Name); }},
         {"sort.size", L"大小", 0, -1,
             [this] { return current_ != nullptr; }, [this] { SetSort(SortColumn::Size); }}
-    }) {
+    }), contextMenu_([this](ShellRequest::Kind kind, UINT id) { MenuCommand(kind, id); }) {
     for (auto* control : controls_) control->AttachTheme(&theme_);
+    contextMenu_.AttachTheme(&theme_);
     rename_.AttachTheme(&theme_);
     Bind(back_, actions_.Get("folder.back"));
     Bind(forward_, actions_.Get("folder.forward"));
@@ -137,7 +132,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
     AddMenu("menu.file", {"folder.address", "folder.refresh", "folder.up", "", "file.open",
                           "folder.new", "file.rename", "file.delete", "", "app.close"});
     AddMenu("menu.view", {"folder.filter", "sort.name", "sort.size", "", "view.dark"});
-    AddMenu("menu.tools", {"folder.refresh", "folder.address", "folder.filter", "", "file.rename", "file.delete"});
+    AddMenu("menu.tools", {"folder.refresh", "folder.address", "folder.filter", "", "file.selectAll", "file.rename", "file.delete"});
     AddMenu("menu.window", {"app.close"});
     crumbs_.SetOnItemClick([this](int i) { Navigate(paths_.at(i)); });
     address_.SetPlaceholder(L"输入文件夹路径");
@@ -149,6 +144,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
     deleteDialog_.SetTitle(L"移到回收站");
     deleteDialog_.SetPrimaryText(L"移到回收站");
     deleteDialog_.SetCloseText(L"取消");
+    deleteDialog_.SetOnClosed([this] { deleteDialog_.SetOnPrimary({}); });
     filter_.SetOnChange([this](const std::wstring&) {
         scroll_.ScrollTo(0);
         RebuildRows();
@@ -198,9 +194,13 @@ void FileView::FillMenu(Menu& menu, const std::vector<std::string_view>& command
 bool FileView::ContextMenu(std::optional<Point> point) {
     auto& host = PopupHost::Instance();
     if (host.ModalBlocking()) return true;
+    if (contextMenu_.IsOpen() && point && contextMenu_.Contains(*point)) return true;
     if (!current_ || navigating_ || pressed_ || (focused_ && !point)) return false;
     const auto viewport = scroll_.Bounds();
-    if (point && (Hit(*point) != &scroll_ || point->x >= viewport.R() - 12)) return false;
+    if (point && (Hit(*point) != &scroll_ || (scroll_.MaxOffset() > 0 && point->x >= viewport.R() - 12))) {
+        CancelShellMenu();
+        return false;
+    }
     host.CloseAllAnimated();
     Blur();
     Point anchor{viewport.x + 40, viewport.y + 8};
@@ -208,62 +208,51 @@ bool FileView::ContextMenu(std::optional<Point> point) {
         anchor = *point;
         scroll_.ScrollTo(scroll_.Offset());
         list_->OnPointerDown({anchor.x, anchor.y + scroll_.Offset()});
+        const int index = list_->Selected();
+        if (!std::binary_search(selection_.begin(), selection_.end(), index)) SelectRow(index);
     } else if (Selected()) {
         RevealSelection();
         anchor.y = viewport.y + (list_->Selected() + 1) * list_->RowHeight() - scroll_.Offset();
     }
 
-    if (loadMenu_ && CanOperate()) {
-        const auto row = Selected();
-        if (loadMenu_({current_->path, row ? row->name : L"", row && row->directory})) {
-            shellAnchor_ = anchor;
-            menuLoading_ = true;
-            layoutDirty_ = true;
-            scroll_.Invalidate();
-            return true;
-        }
+    std::vector<const Action*> commands;
+    if (selection_.empty()) {
+        commands = {&actions_.Get("folder.new"), &actions_.Get("folder.refresh")};
+    } else {
+        if (selection_.size() == 1) commands = {&actions_.Get("file.open"), &actions_.Get("file.rename")};
+        commands.push_back(&actions_.Get("file.delete"));
     }
-    return LocalMenu(anchor);
+    const bool load = sendMenu_ && CanOperate();
+    if (!contextMenu_.Show(anchor, std::move(commands), load)) return false;
+    if (load) {
+        activeMenu_ = ++nextMenu_;
+        sendMenu_({ShellRequest::Load, activeMenu_, 0, {current_->path, SelectedRows()}});
+    }
+    return true;
 }
 
-bool FileView::LocalMenu(Point anchor) {
-    contextMenu_ = std::make_unique<Menu>();
-    contextMenu_->AttachTheme(&theme_);
-    contextMenu_->SetAnchor({anchor.x, anchor.y, 1, 1});
-    contextMenu_->SetGap(0);
-    if (Selected()) FillMenu(*contextMenu_, {"file.open", "", "file.rename", "file.delete"});
-    else FillMenu(*contextMenu_, {"folder.new", "folder.refresh"});
-    return contextMenu_->Open();
-}
-
-void FileView::ShellMenuReady() {
-    if (!std::exchange(menuLoading_, false)) return;
-    layoutDirty_ = true;
-    scroll_.Invalidate();
+void FileView::MenuCommand(ShellRequest::Kind kind, UINT id) {
+    if (!activeMenu_) return;
+    const auto session = activeMenu_;
+    if (kind != ShellRequest::Expand) activeMenu_ = 0;
+    sendMenu_({kind, session, id});
 }
 
 void FileView::CancelShellMenu() {
-    shellAnchor_.reset();
-    ShellMenuReady();
+    contextMenu_.Close();
+    MenuCommand(ShellRequest::Cancel, 0);
 }
 
-void FileView::ShellMenuFinished(MenuResult result) {
-    const auto anchor = shellAnchor_;
-    CancelShellMenu();
-    if (!anchor) return;
-    switch (result) {
-    case MenuResult::Cancel: break;
-    case MenuResult::Fallback: LocalMenu(*anchor); break;
-    case MenuResult::Open: ActionRegistry::Invoke(actions_.Get("file.open")); break;
-    case MenuResult::Rename: ActionRegistry::Invoke(actions_.Get("file.rename")); break;
-    case MenuResult::Recycle: ActionRegistry::Invoke(actions_.Get("file.delete")); break;
-    case MenuResult::NewFolder: ActionRegistry::Invoke(actions_.Get("folder.new")); break;
-    case MenuResult::Refresh: ActionRegistry::Invoke(actions_.Get("folder.refresh")); break;
-    case MenuResult::Failed: operationStatus_ = L"系统菜单命令执行失败"; break;
-    case MenuResult::Invoked:
-        if (!current_->watching) ActionRegistry::Invoke(actions_.Get("folder.refresh"));
-        break;
+void FileView::UpdateMenu(ShellUpdate update) {
+    if (update.kind == ShellUpdate::Items) {
+        if (activeMenu_ && update.session == activeMenu_)
+            contextMenu_.Populate(update.parent, std::move(update.items));
+        return;
     }
+    if (update.session != nextMenu_ || !current_ || current_->path != update.directory ||
+        navigating_ || operationPending_) return;
+    if (update.kind == ShellUpdate::Failed) operationStatus_ = L"系统菜单命令执行失败";
+    else if (!current_->watching && !activeMenu_) ActionRegistry::Invoke(actions_.Get("folder.refresh"));
 }
 
 void FileView::Navigate(std::wstring path, int historyTarget) {
@@ -301,11 +290,11 @@ void FileView::Visit(const std::wstring& path) {
         paths_.push_back(at.native());
     }
     crumbs_.SetItems(std::move(labels));
-    list_->SetSelected(-1);
+    SelectRow(-1);
     scroll_.ScrollTo(0);
     if (focused_ != &filter_) Blur();
     deleteDialog_.Close();
-    if (contextMenu_) contextMenu_->Close();
+    CancelShellMenu();
     followUp_ = FollowUp::None;
     operationStatus_.clear();
 }
@@ -389,20 +378,29 @@ void FileView::SubmitRename() {
         rename_.Invalidate();
         return;
     }
-    FileOperationRequest request{FileOperationKind::Rename, current_->path, row->name, rename_.Text()};
+    FileOperationRequest request{FileOperationKind::Rename, current_->path, {row->name}, rename_.Text()};
     Blur();
     StartOperation(std::move(request), L"正在重命名…");
 }
 
 void FileView::ConfirmDelete() {
-    const auto row = Selected();
+    auto rows = SelectedRows();
     Blur();
-    deleteDialog_.SetText(L"确定要将“" + row->name + L"”移到回收站吗？");
-    deleteDialog_.SetOnPrimary([this, path = current_->path, row] {
-        const auto selected = Selected();
-        if (!CanOperate() || !selected || path != current_->path ||
-            row->name != selected->name || row->directory != selected->directory) return;
-        StartOperation({FileOperationKind::Recycle, path, row->name, {}}, L"正在移到回收站…");
+    const auto target = rows.size() == 1 ? L"“" + rows.front()->name + L"”" :
+                                          L"选中的 " + std::to_wstring(rows.size()) + L" 个项目";
+    deleteDialog_.SetText(L"确定要将" + target + L"移到回收站吗？");
+    deleteDialog_.SetOnPrimary([this, path = current_->path, rows = std::move(rows)] {
+        if (!CanOperate() || path != current_->path || rows.size() != selection_.size()) return;
+        FileOperationRequest request{FileOperationKind::Recycle, path};
+        request.names.reserve(rows.size());
+        const auto types = RowTypes(rows);
+        for (int index : selection_) {
+            const auto& selected = visible_[index];
+            const auto it = types.find(selected->name);
+            if (it == types.end() || it->second != selected->directory) return;
+            request.names.push_back(selected->name);
+        }
+        StartOperation(std::move(request), L"正在移到回收站…");
     });
     deleteDialog_.Open();
 }
@@ -430,16 +428,30 @@ void FileView::OperationFinished(const FileOperationResult& result) {
     if (!result.error.empty()) {
         operationStatus_ = result.error;
         followUp_ = FollowUp::None;
+        // Shell 批量操作可能在部分成功后中断；没有监听时需要重新核对目录。
+        if (request.names.size() > 1 && !navigating_ && !current_->watching) {
+            navigating_ = true;
+            open_(current_->path);
+        }
         return;
     }
     switch (request.kind) {
     case FileOperationKind::Open: operationStatus_.clear(); return;
     case FileOperationKind::Rename: operationStatus_ = L"已重命名"; break;
-    case FileOperationKind::Recycle: operationStatus_ = L"已移到回收站"; break;
+    case FileOperationKind::Recycle:
+        operationStatus_ = request.names.size() > 1 ?
+            L"已将 " + std::to_wstring(request.names.size()) + L" 个项目移到回收站" : L"已移到回收站";
+        break;
     case FileOperationKind::NewFolder: operationStatus_ = L"已创建文件夹"; break;
     }
     if (navigating_) return;
-    if (auto row = Selected(); row && row->name == request.name) list_->SetSelected(-1);
+    if (!request.names.empty() && !selection_.empty()) {
+        std::unordered_set<std::wstring_view> affected(request.names.begin(), request.names.end());
+        std::erase_if(selection_, [&](int i) { return affected.contains(visible_[i]->name); });
+        if (!std::binary_search(selection_.begin(), selection_.end(), list_->Selected()))
+            list_->SetSelected(selection_.empty() ? -1 : selection_.front());
+        rangeAnchor_ = list_->Selected();
+    }
     selectName_ = request.newName;
     SelectResult();
     if (!current_->watching) {
@@ -454,11 +466,54 @@ void FileView::SelectResult() {
     const auto found = std::find_if(visible_.begin(), visible_.end(),
         [this](const Row& row) { return row->name == selectName_; });
     if (found == visible_.end()) return;
-    list_->SetSelected(static_cast<int>(found - visible_.begin()));
+    SelectRow(static_cast<int>(found - visible_.begin()));
     revealSelection_ = true;
     layoutDirty_ = true;
     if (followUp_ == FollowUp::Edit) BeginRename();
     followUp_ = FollowUp::None;
+}
+
+void FileView::SelectRow(int index, int modifiers) {
+    const bool toggle = modifiers & shortcut::Ctrl;
+    if (index >= 0 && (modifiers & shortcut::Shift) && rangeAnchor_ >= 0) {
+        const auto [first, last] = std::minmax(rangeAnchor_, index);
+        if (!toggle) selection_.clear();
+        auto start = std::lower_bound(selection_.begin(), selection_.end(), first);
+        start = selection_.erase(start, std::upper_bound(start, selection_.end(), last));
+        const int length = last - first + 1;
+        start = selection_.insert(start, length, 0);
+        std::iota(start, start + length, first);
+    } else {
+        if (!toggle || index < 0) selection_.clear();
+        if (index >= 0) {
+            auto it = std::lower_bound(selection_.begin(), selection_.end(), index);
+            if (it != selection_.end() && *it == index) {
+                it = selection_.erase(it);
+                index = it != selection_.end() ? *it : selection_.empty() ? -1 : selection_.back();
+            } else selection_.insert(it, index);
+        }
+        rangeAnchor_ = index;
+    }
+    list_->SetSelected(index);
+    layoutDirty_ = true;
+    scroll_.Invalidate();
+}
+
+void FileView::SelectAll() {
+    followUp_ = FollowUp::None;
+    selection_.resize(visible_.size());
+    std::iota(selection_.begin(), selection_.end(), 0);
+    rangeAnchor_ = std::max(0, list_->Selected());
+    list_->SetSelected(rangeAnchor_);
+    layoutDirty_ = true;
+    scroll_.Invalidate();
+}
+
+std::vector<Row> FileView::SelectedRows() const {
+    std::vector<Row> rows;
+    rows.reserve(selection_.size());
+    for (int index : selection_) rows.push_back(visible_[index]);
+    return rows;
 }
 
 void FileView::RevealSelection() {
@@ -502,6 +557,8 @@ void FileView::SetSort(SortColumn column) {
 void FileView::RebuildRows() {
     layoutDirty_ = true;
     const auto selected = Selected();
+    const auto anchor = VisibleRow(rangeAnchor_);
+    const auto previous = SelectedRows();
     visible_.clear();
     if (current_) {
         const std::wstring_view query = filter_.Text();
@@ -518,21 +575,29 @@ void FileView::RebuildRows() {
     }
 
     list_->SetItemCount(static_cast<int>(visible_.size()));
-    int selection = -1;
-    if (selected) {
+    selection_.clear();
+    int focus = -1;
+    rangeAnchor_ = -1;
+    if (!previous.empty()) {
+        // 监听可能更新大小并改变排序；用名称和类型恢复选区，避免把操作套到原行号的新项目上。
+        const auto names = RowTypes(previous);
         for (int i = 0; i < static_cast<int>(visible_.size()); ++i) {
-            if (visible_[i]->name == selected->name && visible_[i]->directory == selected->directory) {
-                selection = i;
-                break;
-            }
+            const auto& row = visible_[i];
+            const auto it = names.find(row->name);
+            if (it == names.end() || it->second != row->directory) continue;
+            selection_.push_back(i);
+            if (selected && row->name == selected->name) focus = i;
+            if (anchor && row->name == anchor->name) rangeAnchor_ = i;
+            if (selection_.size() == previous.size()) break;
         }
     }
-    list_->SetSelected(selection);
-    if (selection < 0) {
+    if (focus < 0 && !selection_.empty()) focus = selection_.front();
+    list_->SetSelected(focus);
+    if (rangeAnchor_ < 0) rangeAnchor_ = focus;
+    if (selection_.size() != previous.size()) {
         if (focused_ == &rename_) Blur();
         deleteDialog_.Close();
-        if (selected) CancelShellMenu();
-        if (selected && contextMenu_) contextMenu_->Close();
+        CancelShellMenu();
     }
 }
 
@@ -611,6 +676,10 @@ void FileView::DrawIcons() {
     for (int i = list_->LastFirst(); i < list_->LastLast(); ++i) {
         const float x = viewport.x + 18;
         const float y = std::round(viewport.y + i * list_->RowHeight() - scroll_.Offset() + 10);
+        if (i != list_->Selected() && std::binary_search(selection_.begin(), selection_.end(), i)) {
+            draw_.FillRound({viewport.x + 4, y - 10, viewport.w - 8, list_->RowHeight()}, 4, accent.WithAlpha(.10f));
+            draw_.FillRound({viewport.x + 5, y - 2, 3, list_->RowHeight() - 16}, 1.5f, accent);
+        }
         if (visible_[i]->directory) {
             draw_.FillRect({x, y + 2, 7, 3}, accent);
             draw_.FillRect({x, y + 4, 16, 10}, accent);
@@ -661,8 +730,8 @@ void FileView::Draw(Renderer& renderer, Rect dirty) {
         if (!list_->ItemCount())
             write(filter_.Text().empty() ? L"此文件夹为空" : L"没有匹配项", 24, 122);
     }
-    if (menuLoading_) status += L"    正在加载系统菜单…  Esc 取消";
-    else if (!operationStatus_.empty()) status += L"    " + operationStatus_;
+    if (!selection_.empty()) status += L"    已选择 " + std::to_wstring(selection_.size()) + L" 项";
+    if (!operationStatus_.empty()) status += L"    " + operationStatus_;
     draw_.PushClip({0, h - 30, w - (current_ && current_->watching ? 96.f : 8.f), 30});
     write(status, 18, h - 23);
     draw_.PopClip();
@@ -682,16 +751,15 @@ Rect FileView::Tick(float seconds) {
     }
     const bool renameAnimated = rename_.TickAnimation(seconds);
     if (rename_.Tick(seconds) || renameAnimated) dirty = dirty.Union(rename_.Bounds().Inflate(3));
+    if (contextMenu_.HoverTick(seconds)) dirty = dirty.Union(contextMenu_.Bounds().Inflate(36));
     return dirty;
 }
 
 bool FileView::KeyDown(int key, int modifiers) {
-    if (shellAnchor_ && key != VK_SHIFT && key != VK_CONTROL && key != VK_MENU) {
-        CancelShellMenu();
-        if (key == VK_ESCAPE) return true;
-    }
+    if (contextMenu_.IsOpen()) return contextMenu_.PopupKey(key);
     if (focused_ && focused_->Composing()) return true;
-    if (modifiers || key == VK_F5) {
+    const bool extend = !focused_ && (key == VK_UP || key == VK_DOWN) && modifiers == shortcut::Shift;
+    if ((modifiers && !extend) || key == VK_F5) {
         if (actions_.HandleKey(key | modifiers)) return true;
         if (!focused_ || (modifiers & shortcut::Alt) || key == VK_F5) return false;
     }
@@ -710,7 +778,7 @@ bool FileView::KeyDown(int key, int modifiers) {
     followUp_ = FollowUp::None;
     int index = list_->Selected();
     index = std::clamp(index + (key == VK_UP ? -1 : 1), 0, list_->ItemCount() - 1);
-    list_->SetSelected(index);
+    SelectRow(index, modifiers);
     RevealSelection();
     return true;
 }
@@ -747,7 +815,7 @@ void FileView::Move(Point p) {
     if (auto* receiver = pressed_ ? pressed_ : hover_) receiver->OnPointerMove(p);
 }
 
-void FileView::Press(Point p, bool doubleClick) {
+void FileView::Press(Point p, bool doubleClick, int modifiers) {
     CancelShellMenu();
     followUp_ = FollowUp::None;
     pressed_ = Hit(p);
@@ -760,9 +828,16 @@ void FileView::Press(Point p, bool doubleClick) {
     else if (pressed_ != focused_) Blur();
     if (!pressed_) return;
     pressed_->SetStateBit(ControlState::Pressed, true);
+    const int previous = list_->Selected();
     pressed_->OnPointerDown(p);
-    if (doubleClick && pressed_ == &scroll_ && p.x < scroll_.Bounds().R() - 12)
-        ActionRegistry::Invoke(actions_.Get("file.open"));
+    if (pressed_ == &scroll_) {
+        if (scroll_.MaxOffset() > 0 && p.x >= scroll_.Bounds().R() - 12) {
+            list_->SetSelected(previous);
+            return;
+        }
+        SelectRow(list_->Selected(), modifiers);
+        if (doubleClick && !modifiers) ActionRegistry::Invoke(actions_.Get("file.open"));
+    }
 }
 
 void FileView::Release(Point p) {
@@ -788,8 +863,7 @@ void FileView::Blur() {
 }
 
 bool FileView::Wheel(Point p, float steps) {
-    CancelShellMenu();
-    if (focused_ == &rename_ || (contextMenu_ && contextMenu_->IsOpen())) return false;
+    if (focused_ == &rename_ || contextMenu_.IsOpen()) return false;
     followUp_ = FollowUp::None;
     return scroll_.Bounds().Contains(p) && scroll_.OnWheel(p, steps);
 }

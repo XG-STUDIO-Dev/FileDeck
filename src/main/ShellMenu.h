@@ -1,50 +1,66 @@
 #pragma once
 
+#include "main/LocalDirectory.h"
+
 #include <windows.h>
 
 #include <atomic>
-#include <optional>
-#include <string>
+#include <deque>
+#include <mutex>
 #include <thread>
 
 namespace filedeck {
 
 struct ShellTarget {
     std::wstring directory;
-    std::wstring name; // 空名称表示当前目录的背景菜单。
-    bool folder = false;
+    std::vector<Row> rows; // 空集合表示当前目录的背景菜单。
 };
 
-enum class MenuResult { Cancel, Fallback, Open, Rename, Recycle, NewFolder, Refresh, Invoked, Failed };
+struct ShellEntry {
+    std::wstring title; // 空标题表示分隔线。
+    UINT command = 0;
+    UINT submenu = 0;
+    bool enabled = true;
+    bool checked = false;
+    std::wstring shortcut;
+    std::vector<uint32_t> icon;
+};
+
+struct ShellRequest {
+    enum Kind { Load, Expand, Choose, Cancel } kind;
+    uint64_t session;
+    UINT id = 0;
+    ShellTarget target;
+    POINT screen{};
+    bool shift = false, ctrl = false;
+};
+
+struct ShellUpdate {
+    enum Kind { Items, Invoked, Failed } kind;
+    uint64_t session;
+    UINT parent = 0;
+    std::vector<ShellEntry> items;
+    std::wstring directory;
+};
 
 class ShellMenu {
 public:
-    ShellMenu(HWND owner, UINT ready, UINT finished);
+    ShellMenu(HWND owner, UINT notify);
     ~ShellMenu();
 
-    bool Begin(ShellTarget target, bool extended);
-    HMENU Ready() const;
-    std::optional<LRESULT> Forward(UINT message, WPARAM wp, LPARAM lp) const;
-    void Choose(UINT id, POINT screen, bool shift, bool ctrl);
-    MenuResult Finish();
+    void Post(ShellRequest request);
+    std::deque<ShellUpdate> Take();
 
 private:
     void Run(std::stop_token stop);
 
     HWND owner_;
-    UINT ready_, finished_;
+    UINT notify_;
     HANDLE wake_ = nullptr;
-    // 每个阶段只有一方持有数据；UI 在 Ready 期间借用菜单，Choose 后归还给 STA。
-    enum class Stage { Idle, Loading, Ready, Chosen, Finished };
-    std::atomic<Stage> stage_ = Stage::Idle;
-    ShellTarget target_;
-    bool extended_ = false;
-    HMENU menu_ = nullptr;
-    HWND relay_ = nullptr;
-    UINT command_ = 0;
-    POINT screen_{};
-    bool shift_ = false, ctrl_ = false;
-    MenuResult result_ = MenuResult::Cancel;
+    std::atomic<uint64_t> loading_ = 0;
+    std::mutex mutex_;
+    std::deque<ShellRequest> requests_;
+    std::deque<ShellUpdate> updates_;
     std::jthread worker_;
 };
 

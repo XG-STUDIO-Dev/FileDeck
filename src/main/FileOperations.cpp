@@ -31,7 +31,7 @@ public:
         return result = COPYENGINE_E_RECYCLE_FORCE_NUKE;
     }
     IFACEMETHODIMP PostDeleteItem(DWORD, IShellItem*, HRESULT hr, IShellItem*) override {
-        if (result == E_PENDING) result = hr;
+        if (result == E_PENDING || result == S_OK || result == COPYENGINE_S_DONT_PROCESS_CHILDREN) result = hr;
         return S_OK;
     }
     IFACEMETHODIMP PostRenameItem(DWORD, IShellItem*, LPCWSTR, HRESULT hr, IShellItem*) override {
@@ -53,12 +53,9 @@ public:
     IFACEMETHODIMP ResumeTimer() override { return S_OK; }
 };
 
-HRESULT ShellOperation(HWND owner, const std::wstring& path, const FileOperationRequest& request) {
-    ComPtr<IShellItem> item;
-    HRESULT hr = SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item));
-    if (FAILED(hr)) return hr;
+HRESULT ShellOperation(HWND owner, const FileOperationRequest& request) {
     ComPtr<IFileOperation> op;
-    hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&op));
+    HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&op));
     if (FAILED(hr)) return hr;
     if (owner && FAILED(hr = op->SetOwnerWindow(owner))) return hr;
 
@@ -70,9 +67,15 @@ HRESULT ShellOperation(HWND owner, const std::wstring& path, const FileOperation
     if (FAILED(hr)) return hr;
     auto sink = Make<OperationSink>();
     if (!sink) return E_OUTOFMEMORY;
-    hr = recycle ? op->DeleteItem(item.Get(), sink.Get())
-                 : op->RenameItem(item.Get(), request.newName.c_str(), sink.Get());
-    if (FAILED(hr)) return hr;
+    for (const auto& name : request.names) {
+        ComPtr<IShellItem> item;
+        const auto path = xgfs::Join(request.directory, name);
+        hr = SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item));
+        if (FAILED(hr)) return hr;
+        hr = recycle ? op->DeleteItem(item.Get(), sink.Get())
+                     : op->RenameItem(item.Get(), request.newName.c_str(), sink.Get());
+        if (FAILED(hr)) return hr;
+    }
     hr = op->PerformOperations();
     if (sink->result != E_PENDING && FAILED(sink->result)) return sink->result;
     if (FAILED(hr)) return hr;
@@ -99,18 +102,20 @@ HRESULT Execute(HWND owner, FileOperationRequest& request) {
         }
         return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
     }
-    if (!IsValidFileName(request.name)) return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
-    const auto path = xgfs::Join(request.directory, request.name);
+    if (request.names.empty() || (request.kind != FileOperationKind::Recycle && request.names.size() != 1) ||
+        !std::all_of(request.names.begin(), request.names.end(), IsValidFileName))
+        return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
+    const auto& name = request.names.front();
     if (request.kind == FileOperationKind::Open)
-        return xgshell::OpenFile(path) ? S_OK : E_FAIL;
+        return xgshell::OpenFile(xgfs::Join(request.directory, name)) ? S_OK : E_FAIL;
     if (request.kind == FileOperationKind::Rename) {
         if (!IsValidFileName(request.newName)) return HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
-        if (request.name == request.newName) return S_OK;
-        if (!EqualInsensitive(request.name, request.newName) &&
+        if (name == request.newName) return S_OK;
+        if (!EqualInsensitive(name, request.newName) &&
             xgfs::Exists(xgfs::Join(request.directory, request.newName)))
             return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
     }
-    return ShellOperation(owner, path, request);
+    return ShellOperation(owner, request);
 }
 
 std::wstring ErrorText(HRESULT hr) {

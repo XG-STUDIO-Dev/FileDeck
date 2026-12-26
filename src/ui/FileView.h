@@ -2,8 +2,7 @@
 
 #include "main/LocalDirectory.h"
 #include "main/FileOperations.h"
-#include "main/ShellMenu.h"
-#include "ui/ActionRegistry.h"
+#include "ui/FileMenu.h"
 
 #include <xgui/components/BreadcrumbBar.h>
 #include <xgui/components/Button.h>
@@ -39,13 +38,12 @@ public:
     void Char(wchar_t ch);
     xgui::Input* FocusedInput() { return focused_; }
     void Move(xgui::Point point);
-    void Press(xgui::Point point, bool doubleClick);
+    void Press(xgui::Point point, bool doubleClick, int modifiers = 0);
     void Release(xgui::Point point);
     bool ContextMenu(std::optional<xgui::Point> point = {});
-    void SetShellMenu(std::function<bool(ShellTarget)> load) { loadMenu_ = std::move(load); }
-    std::optional<xgui::Point> ShellAnchor() const { return shellAnchor_; }
-    void ShellMenuReady();
-    void ShellMenuFinished(MenuResult result);
+    void SetShellMenu(std::function<void(ShellRequest)> send) { sendMenu_ = std::move(send); }
+    xgui::Rect MenuAnchor() const { return contextMenu_.Anchor(); }
+    void UpdateMenu(ShellUpdate update);
     void Blur();
     void OperationFinished(const FileOperationResult& result);
     bool Wheel(xgui::Point point, float steps);
@@ -71,7 +69,7 @@ private:
 
     void AddMenu(std::string_view id, std::vector<std::string_view> commands);
     void FillMenu(xgui::Menu& menu, const std::vector<std::string_view>& commands);
-    bool LocalMenu(xgui::Point anchor);
+    void MenuCommand(ShellRequest::Kind kind, UINT id);
     void CancelShellMenu();
     void Navigate(std::wstring path, int historyTarget = -1);
     void Visit(const std::wstring& path);
@@ -83,6 +81,9 @@ private:
     bool CanOperate() const;
     void StartOperation(FileOperationRequest request, std::wstring status);
     void SelectResult();
+    void SelectRow(int index, int modifiers = 0);
+    void SelectAll();
+    std::vector<Row> SelectedRows() const;
     void RevealSelection();
     void FocusInput(xgui::Input& input, bool selectAll);
     bool IsVisible(const xgui::Control* control) const;
@@ -97,6 +98,8 @@ private:
     std::function<void(FileOperationRequest)> operation_;
     Snapshot current_;
     std::vector<Row> visible_;
+    std::vector<int> selection_;
+    int rangeAnchor_ = -1;
     std::vector<std::wstring> paths_;
     std::vector<std::wstring> history_;
     int historyIndex_ = -1;
@@ -106,10 +109,9 @@ private:
     xgui::DrawList draw_;
     xgui::Button back_, forward_, up_, refresh_, sortName_, sortSize_;
     xgui::MenuBar menuBar_;
-    std::unique_ptr<xgui::Menu> contextMenu_;
-    std::function<bool(ShellTarget)> loadMenu_;
-    std::optional<xgui::Point> shellAnchor_;
-    bool menuLoading_ = false;
+    FileMenu contextMenu_;
+    std::function<void(ShellRequest)> sendMenu_;
+    uint64_t nextMenu_ = 0, activeMenu_ = 0;
     xgui::BreadcrumbBar crumbs_;
     ToolbarInput address_, filter_, rename_;
     xgui::ScrollView scroll_;
