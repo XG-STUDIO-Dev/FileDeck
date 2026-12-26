@@ -1,4 +1,5 @@
 #include "ui/Workbench.h"
+#include "ui/LogoBitmap.h"
 
 #include <xgui/packs/Fluent2.h>
 #include <xgui/Popup.h>
@@ -1762,12 +1763,12 @@ void Workbench::PaintCaption(Renderer& renderer) {
     const auto fg = theme_.ColorOf("text.secondary", Color{});
     draw_.FillRect(captionRect_, bg);
 
-    // 扁平文件夹小图标（与窗口左上的应用标识一致）
-    const float ix = captionRect_.x + 12.f, iy = captionRect_.y + 7.f;
-    const auto accent = Color::Hex(0xFF0F6CBD);
-    draw_.FillRound({ix, iy, 7.f, 3.5f}, 1.f, accent);
-    draw_.FillRound({ix, iy + 2.5f, 16.f, 12.5f}, 2.f, accent);
-    draw_.FillRect({ix + 2.f, iy + 5.5f, 12.f, 1.f}, Color::Hex(0xFFBFE0FF));
+    if (logoBmpRenderer_ != &renderer) {
+        logoBmp_ = renderer.AddImagePixels(filedeck::kLogoBgra, 64, 64);
+        logoBmpRenderer_ = &renderer;
+    }
+    if (logoBmp_ != 0xFFFFFFFFu)
+        draw_.Bitmap(logoBmp_, {captionRect_.x + 11.f, captionRect_.y + 6.f, 18.f, 18.f});
 
     TextSpec titleSpec;
     titleSpec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");

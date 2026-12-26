@@ -220,6 +220,8 @@ private:
     xgui::Rect bounds_;
     xgui::Rect captionRect_, topRect_, leftRect_, rightRect_, bottomRect_, viewFrame_, addrRect_;
     int captionHot_ = 0;
+    uint32_t logoBmp_ = 0xFFFFFFFFu;
+    const xgui::Renderer* logoBmpRenderer_ = nullptr;
     bool windowMaximized_ = false;
     xgui::Rect leftSplit_, rightSplit_, bottomSplit_;
     xgui::Rect terminalRect_;

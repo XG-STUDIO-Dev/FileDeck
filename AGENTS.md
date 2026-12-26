@@ -47,7 +47,7 @@ C++ 统一使用 MSVC `/MD`（不用 `/MT`），VC 运行库随应用 app-local 
 └──────────┴────────────────────────────┴──────────────┘
 ```
 
-- 窗口标题栏自绘（顶部 30px，含应用标识、标题和最小化/最大化/关闭矢量按钮），原生窗口样式保留 `WS_OVERLAPPEDWINDOW` 并用 `WM_NCCALCSIZE=0` 扩展客户区；命中测试把标题区映射为 `HTCAPTION`、三个按钮映射为 `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE`（最大化时与四边外 5px 物理像素缩放热区一并处理，按钮按下/弹起自行接管并在弹起时执行最小化、最大化-还原或 `WM_CLOSE`），从而保留系统拖动、双击最大化、Aero Snap、Win11 Snap 布局与 DWM 圆角阴影，最大化矩形由 `WM_GETMINMAXINFO` 钳制到工作区。
+- 窗口标题栏自绘（顶部 30px，左侧绘制项目 Logo（由 `assets/logo/anvil-files-deck.svg` 栅格化的像素，不另画替代图标）、标题和最小化/最大化/关闭矢量按钮），原生窗口样式保留 `WS_OVERLAPPEDWINDOW` 并用 `WM_NCCALCSIZE=0` 扩展客户区；命中测试把标题区映射为 `HTCAPTION`、三个按钮映射为 `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE`（最大化时与四边外 5px 物理像素缩放热区一并处理，按钮按下/弹起自行接管并在弹起时执行最小化、最大化-还原或 `WM_CLOSE`），从而保留系统拖动、双击最大化、Aero Snap、Win11 Snap 布局与 DWM 圆角阴影，最大化矩形由 `WM_GETMINMAXINFO` 钳制到工作区。
 - 顶栏的操作菜单、命令面板、快捷操作和快捷键必须共用 `ActionRegistry`：命令 ID、标题、图标、快捷键、启用条件、执行函数只注册一次。
 - 中央文件区与底部终端都支持多标签页：每个文件夹标签持有独立的 `FileView`（各自的历史、滚动和选区互不覆盖，后台标签的异步目录快照按路径投递回所属标签），底部终端每个标签持有独立的 ConPTY + libvterm 会话（后台会话继续 `Poll` 读取管道避免阻塞）。支持标签点击切换、`×` 关闭、`+` 新建及快捷键 `Ctrl+T`（新建文件夹标签）/`Ctrl+Shift+T`（新建终端标签）；文件夹标签至少保留一个；文件夹标签路径写入 `layout.json` 的 `fileTabs` 并在重新激活时懒加载。
 - 所有面板都接入统一的 View 系统：可关闭、可从“视图”菜单恢复，显示状态/尺寸写 JSON 持久化。分隔条必须有始终可见的拖动带和把手，不能只做透明热区。
