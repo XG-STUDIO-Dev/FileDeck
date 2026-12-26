@@ -474,7 +474,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
-    if (msg == WM_NCCALCSIZE && wp) return 0;
+    if (msg == WM_NCCALCSIZE && wp) {
+        if (IsZoomed(hwnd)) {
+            MONITORINFO mi{sizeof(mi)};
+            if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi))
+                reinterpret_cast<NCCALCSIZE_PARAMS*>(lp)->rgrc[0] = mi.rcWork;
+        }
+        return 0;
+    }
     auto* window = reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_NCLBUTTONDOWN || msg == WM_NCLBUTTONUP) {
         const bool captionBtn = wp == HTMINBUTTON || wp == HTMAXBUTTON || wp == HTCLOSE;
