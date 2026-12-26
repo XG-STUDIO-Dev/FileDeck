@@ -4,6 +4,7 @@
 
 #include <xgcore/xgcore.h>
 #include <xgui/Materials/Mica/Mica.h>
+#include <xgui/Popup.h>
 
 #include <algorithm>
 #include <chrono>
@@ -94,8 +95,8 @@ void TestNavigation() {
         opened.clear();
     };
     auto click = [&](float x) {
-        view.Press({x, 24}, false);
-        view.Release({x, 24});
+        view.Press({x, 50}, false);
+        view.Release({x, 50});
     };
     auto type = [&](std::wstring_view text) {
         for (wchar_t ch : text) view.Char(ch);
@@ -109,6 +110,15 @@ void TestNavigation() {
     const std::wstring other = L"C:\\Projects\\文件 夹";
     Check(!view.KeyDown('L', shortcut::Ctrl), "address unavailable while starting");
     show(home);
+    xgui::PopupHost::Instance().Attach(&renderer, renderer.ClientRect());
+    view.Press({20, 16}, false);
+    view.Release({20, 16});
+    Check(view.OpenMenuIndex() == 0 && xgui::PopupHost::Instance().Count() == 1, "open file menu");
+    view.Draw(renderer, renderer.ClientRect());
+    Check(xgui::PopupHost::Instance().Key(VK_DOWN), "menu keyboard navigation");
+    Check(xgui::PopupHost::Instance().Key(VK_RETURN) && view.FocusedInput(), "menu opens address");
+    xgui::PopupHost::Instance().CloseAll();
+    view.Blur();
     Check(!view.KeyDown(VK_LEFT, shortcut::Alt) && !view.KeyDown('L'), "initial history");
     click(550);
     Check(view.FocusedInput() && view.FocusedInput()->Text() == home, "click breadcrumb space");
@@ -197,8 +207,8 @@ void TestOffscreen() {
     view.SetFilter(L"文件 9999.txt");
     Check(view.VisibleRows() == 1 && view.VisibleRow(0)->name == L"文件 9999.txt", "file filter");
     view.SetFilter({});
-    view.Press({700, 20}, false);
-    view.Release({700, 20});
+    view.Press({700, 50}, false);
+    view.Release({700, 50});
     view.Char(L'9');
     Check(view.VisibleRows() > 0 && view.VisibleRows() < 100000, "input filter");
     Check(view.KeyDown(VK_ESCAPE) && view.VisibleRows() == 100000, "clear input filter");

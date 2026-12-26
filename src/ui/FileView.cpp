@@ -1,6 +1,8 @@
 #include "ui/FileView.h"
 
 #include <xgui/packs/Fluent2.h>
+#include <xgui/components/Menu.h>
+#include <xgui/Popup.h>
 
 #include <windows.h>
 
@@ -54,8 +56,8 @@ int CompareNames(std::wstring_view a, std::wstring_view b) {
 
 }
 
-FileView::FileView(std::function<void(std::wstring)> open)
-    : open_(std::move(open)), actions_({
+FileView::FileView(std::function<void(std::wstring)> open, std::function<void()> close)
+    : open_(std::move(open)), close_(std::move(close)), actions_({
         {"folder.back", L"后退", 0xE72B, shortcut::Alt | VK_LEFT,
             [this] { return historyIndex_ > 0; },
             [this] { Navigate(history_[historyIndex_ - 1], historyIndex_ - 1); }},
@@ -73,6 +75,16 @@ FileView::FileView(std::function<void(std::wstring)> open)
             [this] { return current_ != nullptr; }, [this] { EditAddress(); }},
         {"folder.filter", L"筛选当前文件夹", 0xE71C, shortcut::Ctrl | 'F',
             [] { return true; }, [this] { FocusInput(filter_, true); }},
+        {"app.close", L"退出", 0, shortcut::Alt | VK_F4,
+            [this] { return static_cast<bool>(close_); }, [this] { close_(); }},
+        {"menu.file", L"文件", 0, shortcut::Alt | 'F',
+            [] { return true; }, [this] { menuBar_.OpenItem(0); }},
+        {"menu.view", L"视图", 0, shortcut::Alt | 'V',
+            [] { return true; }, [this] { menuBar_.OpenItem(1); }},
+        {"menu.tools", L"工具", 0, shortcut::Alt | 'T',
+            [] { return true; }, [this] { menuBar_.OpenItem(2); }},
+        {"menu.window", L"窗口", 0, shortcut::Alt | 'W',
+            [] { return true; }, [this] { menuBar_.OpenItem(3); }},
         {"sort.name", L"名称", 0, -1,
             [this] { return current_ != nullptr; }, [this] { SetSort(SortColumn::Name); }},
         {"sort.size", L"大小", 0, -1,
@@ -85,6 +97,59 @@ FileView::FileView(std::function<void(std::wstring)> open)
     Bind(refresh_, actions_.Get("folder.refresh"));
     Bind(sortName_, actions_.Get("sort.name"));
     Bind(sortSize_, actions_.Get("sort.size"));
+    menuBar_.AddItem(L"文件", [this](Menu& menu) {
+        const auto address = menu.AddItem(L"打开位置…", L"Ctrl+L");
+        const auto refresh = menu.AddItem(L"刷新", L"F5");
+        const auto parent = menu.AddItem(L"上一级", L"Backspace");
+        menu.AddSeparator();
+        const auto quit = menu.AddItem(L"退出", L"Alt+F4");
+        menu.SetEnabledItem(address, actions_.Get("folder.address").enabled());
+        menu.SetEnabledItem(refresh, actions_.Get("folder.refresh").enabled());
+        menu.SetEnabledItem(parent, actions_.Get("folder.up").enabled());
+        menu.SetEnabledItem(quit, actions_.Get("app.close").enabled());
+        menu.SetOnPick([this, address, refresh, parent, quit](size_t index) {
+            if (index == address) ActionRegistry::Invoke(actions_.Get("folder.address"));
+            else if (index == refresh) ActionRegistry::Invoke(actions_.Get("folder.refresh"));
+            else if (index == parent) ActionRegistry::Invoke(actions_.Get("folder.up"));
+            else if (index == quit) ActionRegistry::Invoke(actions_.Get("app.close"));
+        });
+    });
+    menuBar_.AddItem(L"视图", [this](Menu& menu) {
+        const auto filter = menu.AddItem(L"筛选当前文件夹", L"Ctrl+F");
+        const auto name = menu.AddItem(L"按名称排序");
+        const auto size = menu.AddItem(L"按大小排序");
+        menu.AddSeparator();
+        const auto dark = menu.AddToggle(L"深色主题", dark_);
+        menu.SetCheckGlyph(0xE73E);
+        menu.SetOnPick([this, filter, name, size, dark](size_t index) {
+            if (index == filter) ActionRegistry::Invoke(actions_.Get("folder.filter"));
+            else if (index == name) {
+                SetSort(SortColumn::Name);
+            } else if (index == size) {
+                SetSort(SortColumn::Size);
+            } else if (index == dark) {
+                SetDark(!dark_);
+            }
+        });
+    });
+    menuBar_.AddItem(L"工具", [this](Menu& menu) {
+        const auto refresh = menu.AddItem(L"重新读取目录", L"F5");
+        const auto address = menu.AddItem(L"编辑地址", L"Ctrl+L");
+        const auto filter = menu.AddItem(L"打开筛选", L"Ctrl+F");
+        menu.SetEnabledItem(refresh, actions_.Get("folder.refresh").enabled());
+        menu.SetOnPick([this, refresh, address, filter](size_t index) {
+            if (index == refresh) ActionRegistry::Invoke(actions_.Get("folder.refresh"));
+            else if (index == address) ActionRegistry::Invoke(actions_.Get("folder.address"));
+            else if (index == filter) ActionRegistry::Invoke(actions_.Get("folder.filter"));
+        });
+    });
+    menuBar_.AddItem(L"窗口", [this](Menu& menu) {
+        const auto close = menu.AddItem(L"关闭窗口", L"Alt+F4");
+        menu.SetEnabledItem(close, actions_.Get("app.close").enabled());
+        menu.SetOnPick([this, close](size_t index) {
+            if (index == close) ActionRegistry::Invoke(actions_.Get("app.close"));
+        });
+    });
     crumbs_.SetOnItemClick([this](int i) { Navigate(paths_.at(i)); });
     address_.SetPlaceholder(L"输入文件夹路径");
     address_.SetOnSubmit([this](const std::wstring&) { SubmitAddress(); });
@@ -201,6 +266,7 @@ void FileView::SetDark(bool dark) {
     if (dark) ApplyFluent2Dark(theme_);
     else ApplyFluent2(theme_);
     theme_.SetDark(dark);
+    dark_ = dark;
     layoutDirty_ = true;
 }
 
@@ -284,27 +350,28 @@ void FileView::Layout(Renderer& renderer) {
         control.SetText(icons ? L"" : fallback);
         control.SetGlyph(icons ? action.glyph : 0);
         control.SetStateBit(ControlState::Disabled, !action.enabled());
-        arrange(control, {x, 10, 36, 32});
+        arrange(control, {x, 34, 36, 32});
     };
+    arrange(menuBar_, {8, 0, std::max(1.f, client.w - 16), 32});
     button(back_, actions_.Get("folder.back"), 8, L"←");
     button(forward_, actions_.Get("folder.forward"), 46, L"→");
     button(up_, actions_.Get("folder.up"), 84, L"↑");
     button(refresh_, actions_.Get("folder.refresh"), 122, L"↻");
     const float filterWidth = std::clamp(client.w * .24f, 132.f, 230.f);
     const float filterX = client.w - filterWidth - 12;
-    arrange(crumbs_, {172, 10, std::max(1.f, filterX - 186), 32});
+    arrange(crumbs_, {172, 34, std::max(1.f, filterX - 186), 32});
     arrange(address_, crumbs_.Bounds().Inflate(Insets(6, 0, 6, 0)));
-    arrange(filter_, {filterX, 10, filterWidth, 32});
+    arrange(filter_, {filterX, 34, filterWidth, 32});
     auto header = [&](Button& control, const Action& action, SortColumn column, float x) {
         std::wstring label = action.title;
         if (sortColumn_ == column) label += descending_ ? L" ↓" : L" ↑";
         control.SetText(std::move(label));
         control.SetStateBit(ControlState::Disabled, !action.enabled());
-        arrange(control, {x, 53, 82, 30});
+        arrange(control, {x, 77, 82, 30});
     };
     header(sortName_, actions_.Get("sort.name"), SortColumn::Name, 8);
     header(sortSize_, actions_.Get("sort.size"), SortColumn::Size, client.w - 94);
-    arrange(scroll_, {6, 86, std::max(1.f, client.w - 18), std::max(1.f, client.h - 118)});
+    arrange(scroll_, {6, 110, std::max(1.f, client.w - 18), std::max(1.f, client.h - 142)});
 }
 
 bool FileView::IsVisible(const Control* control) const {
@@ -347,12 +414,13 @@ void FileView::Draw(Renderer& renderer, Rect dirty) {
         draw_.FillRound(address_.Bounds(), 4, card);
         draw_.StrokeRound(address_.Bounds(), 4, 1, line);
     }
-    draw_.FillRect({0, 52, w, h - 82}, card);
-    for (const float y : {52.f, 83.f, h - 30}) draw_.FillRect({0, y, w, 1}, line);
+    draw_.FillRect({0, 76, w, h - 106}, card);
+    for (const float y : {32.f, 76.f, 107.f, h - 30}) draw_.FillRect({0, y, w, 1}, line);
     for (auto* control : controls_) {
         if (IsVisible(control)) control->Paint(renderer, draw_, control->Style());
     }
     DrawIcons();
+    xgui::PopupHost::Instance().Paint(renderer, draw_);
 
     TextSpec label;
     label.size = 12;
@@ -467,7 +535,7 @@ void FileView::Release(Point p) {
     if (!pressed_) return;
     pressed_->SetStateBit(ControlState::Pressed, false);
     pressed_->OnPointerUp(p);
-    if (pressed_ == Hit(p)) pressed_->OnActivate();
+    if (pressed_ == Hit(p) && pressed_ != &menuBar_) pressed_->OnActivate();
     pressed_ = nullptr;
 }
 

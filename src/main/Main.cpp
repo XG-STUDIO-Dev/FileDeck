@@ -8,6 +8,7 @@
 #include <xgcrash/xgcrash.h>
 #include <xgsystem/xgsystem.h>
 #include <xgwindow/xgwindow.h>
+#include <xgui/Popup.h>
 
 #include <cmath>
 
@@ -35,13 +36,19 @@ class Window {
 public:
     explicit Window(HWND hwnd)
         : hwnd_(hwnd), directory_([hwnd] { PostMessageW(hwnd, listingReady, 0, 0); }),
-          view_([this](std::wstring path) { directory_.Open(std::move(path)); }) {}
+          view_([this](std::wstring path) { directory_.Open(std::move(path)); },
+                [hwnd] { DestroyWindow(hwnd); }) {}
 
     bool Init() {
         if (!renderer_->InitWindow(hwnd_, true)) {
             renderer_ = std::make_unique<xgui::Renderer>();
             if (!renderer_->InitWindow(hwnd_, false)) return false;
         }
+        xgui::PopupHost::Instance().Attach(renderer_.get(), renderer_->ClientRect());
+        xgui::PopupHost::Instance().SetInvalidateHook([this](xgui::Rect dirty) {
+            Invalidate(dirty);
+            Animate();
+        });
         Theme();
         xgui::Control::SetDirtyHook([this](xgui::Control* control) {
             if (view_.NeedsLayout()) {
@@ -58,7 +65,12 @@ public:
         return true;
     }
 
-    ~Window() { xgui::Control::SetDirtyHook({}); }
+    ~Window() {
+        xgui::PopupHost::Instance().CloseAll();
+        xgui::PopupHost::Instance().SetInvalidateHook({});
+        xgui::PopupHost::Instance().Attach(nullptr, {});
+        xgui::Control::SetDirtyHook({});
+    }
 
     LRESULT Message(UINT msg, WPARAM wp, LPARAM lp) {
         const float scale = renderer_->Scale();
@@ -100,12 +112,17 @@ public:
         }
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
+            if (xgui::PopupHost::Instance().Key(static_cast<int>(wp))) {
+                Animate();
+                return 0;
+            }
             if (view_.KeyDown(static_cast<int>(wp), KeyModifiers())) {
                 Animate();
                 return 0;
             }
             break;
         case WM_CHAR:
+            if (xgui::PopupHost::Instance().Char(static_cast<wchar_t>(wp))) return 0;
             view_.Char(static_cast<wchar_t>(wp));
             Animate();
             return 0;
@@ -120,6 +137,10 @@ public:
         case WM_MOUSEMOVE: {
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd_, 0};
             TrackMouseEvent(&track);
+            if (xgui::PopupHost::Instance().PointerMove(p)) {
+                Animate();
+                return 0;
+            }
             view_.Move(p);
             Animate();
             return 0;
@@ -137,11 +158,19 @@ public:
         case WM_LBUTTONDBLCLK:
         case WM_LBUTTONDOWN:
             SetFocus(hwnd_);
+            if (xgui::PopupHost::Instance().PointerDown(p, view_.HitTest(p))) {
+                Animate();
+                return 0;
+            }
             SetCapture(hwnd_);
             view_.Press(p, msg == WM_LBUTTONDBLCLK);
             Animate();
             return 0;
         case WM_LBUTTONUP:
+            if (xgui::PopupHost::Instance().PointerUp(p)) {
+                Animate();
+                return 0;
+            }
             view_.Release(p);
             if (GetCapture() == hwnd_) ReleaseCapture();
             Animate();
@@ -156,13 +185,26 @@ public:
         case WM_MOUSEWHEEL: {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ScreenToClient(hwnd_, &pt);
-            if (view_.Wheel({pt.x / scale, pt.y / scale}, GET_WHEEL_DELTA_WPARAM(wp) / 120.f)) Animate();
+            const xgui::Point point{pt.x / scale, pt.y / scale};
+            if (xgui::PopupHost::Instance().Wheel(point, GET_WHEEL_DELTA_WPARAM(wp) / 120.f) ||
+                view_.Wheel(point, GET_WHEEL_DELTA_WPARAM(wp) / 120.f))
+                Animate();
             return 0;
         }
         case WM_TIMER:
             if (wp != 1) break;
-            if (auto dirty = view_.Tick(timerMs_ * .001f); !dirty.Empty()) Invalidate(dirty);
-            else Animate(view_.FocusedInput() ? 500 : 0);
+            {
+                bool moving = false;
+                if (auto dirty = view_.Tick(timerMs_ * .001f); !dirty.Empty()) {
+                    Invalidate(dirty);
+                    moving = true;
+                }
+                if (xgui::PopupHost::Instance().Tick(timerMs_ * .001f)) {
+                    Invalidate(xgui::PopupHost::Instance().Damage());
+                    moving = true;
+                }
+                if (!moving) Animate(view_.FocusedInput() ? 500 : 0);
+            }
             return 0;
         case WM_DESTROY:
             PostQuitMessage(0);
@@ -215,6 +257,7 @@ private:
         RECT rc{};
         GetClientRect(hwnd_, &rc);
         renderer_->Resize(rc.right, rc.bottom, static_cast<float>(GetDpiForWindow(hwnd_)));
+        xgui::PopupHost::Instance().Attach(renderer_.get(), renderer_->ClientRect());
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
