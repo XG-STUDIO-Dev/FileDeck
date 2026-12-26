@@ -1194,6 +1194,211 @@ void TestRemote() {
     Check(!workbench.FocusedInput(), "rename disabled on remote");
 }
 
+void TestDirty() {
+    auto& popups = xgui::PopupHost::Instance();
+    int failures = 0;
+    auto compareScene = [&](xgui::Renderer& renderer, const std::function<void(xgui::Rect)>& drawFn,
+                            const char* label) {
+        std::vector<uint8_t> before, after;
+        int w = 0, h = 0;
+        Check(renderer.ReadPixels(&before, &w, &h), "read partial scene");
+        drawFn(renderer.ClientRect());
+        Check(renderer.ReadPixels(&after, &w, &h), "read full scene");
+        size_t diff = 0;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t i = (static_cast<size_t>(y) * w + x) * 4;
+                const int d = (std::max)({std::abs(int(before[i]) - int(after[i])),
+                                          std::abs(int(before[i + 1]) - int(after[i + 1])),
+                                          std::abs(int(before[i + 2]) - int(after[i + 2]))});
+                if (d > 16) ++diff;
+            }
+        }
+        if (diff) {
+            std::wstring png = L"dirty-";
+            for (const char* p = label; *p; ++p) png.push_back(static_cast<wchar_t>(*p));
+            renderer.SavePng((png + L".png").c_str());
+            std::fprintf(stderr, "dirty residue [%s]: %zu px\n", label, diff);
+            ++failures;
+        }
+    };
+
+    // 下拉菜单切换与关闭：旧浮层像素和菜单栏 hot_ 都不能残留
+    {
+        xgui::Renderer renderer;
+        Check(renderer.InitOffscreen(960, 600), "dirty menu renderer");
+        popups.CloseAll();
+        popups.Tick(.5f);
+        popups.Attach(&renderer, renderer.ClientRect());
+        std::vector<xgui::Rect> queue;
+        xgui::Control::SetDirtyHook([&](xgui::Control* c) {
+            while (c->Parent()) c = c->Parent();
+            queue.push_back(c->DamageBounds(renderer).Inflate(3));
+        });
+        popups.SetInvalidateHook([&](xgui::Rect r) { queue.push_back(r); });
+
+        xgui::MenuBar bar;
+        bar.AddItem(L"文件", [](xgui::Menu& m) {
+            m.AddItem(L"打开最近使用的文件与项目", L"Ctrl+Shift+O");
+            m.AddItem(L"导出全部选中项到指定目录", L"Ctrl+Alt+E");
+            m.AddSeparator();
+            m.AddItem(L"退出");
+        });
+        bar.AddItem(L"视图", [](xgui::Menu& m) { m.AddItem(L"列表"); });
+        bar.AddItem(L"窗口", [](xgui::Menu& m) { m.AddItem(L"拆分窗口到右侧并并排查看"); });
+        bar.Measure({900, 32}, &renderer);
+        bar.Arrange({8, 0, 900, 32});
+        const xgui::Rect r0 = bar.ItemRect(0), r1 = bar.ItemRect(1), r2 = bar.ItemRect(2);
+        auto drawBar = [&](xgui::Rect clip) {
+            xgui::DrawList out;
+            out.FillRect(renderer.ClientRect(), xgui::Color{0.95f, 0.95f, 0.95f, 1.f});
+            bar.Paint(renderer, out, bar.Style());
+            popups.Paint(renderer, out);
+            renderer.Draw(out, clip);
+        };
+        auto pump = [&]() {
+            xgui::Rect u;
+            for (const auto& r : queue) u = u.Union(r);
+            queue.clear();
+            if (!u.Empty()) drawBar(u);
+        };
+        drawBar(renderer.ClientRect());
+
+        bar.OnPointerMove({r0.x + 5, 16});
+        bar.OnPointerDown({r0.x + 5, 16});
+        bar.OnPointerUp({r0.x + 5, 16});
+        Check(bar.OpenIndex() == 0, "bar menu 0 opened");
+        for (int i = 0; i < 40; ++i) {
+            pump();
+            if (popups.Tick(.016f)) queue.push_back(popups.Damage());
+        }
+        pump();
+        drawBar(renderer.ClientRect());
+        queue.clear();
+
+        bar.OnPointerMove({r1.x + 5, 16});
+        pump();
+        for (int i = 0; i < 40; ++i) {
+            if (popups.Tick(.016f)) queue.push_back(popups.Damage());
+            pump();
+        }
+        compareScene(renderer, drawBar, "menu-switch");
+
+        bar.OnPointerMove({r2.x + 5, 16});
+        pump();
+        for (int i = 0; i < 40; ++i) {
+            if (popups.Tick(.016f)) queue.push_back(popups.Damage());
+            pump();
+        }
+        compareScene(renderer, drawBar, "menu-switch-2");
+
+        popups.Key(VK_ESCAPE);
+        for (int i = 0; i < 40; ++i) {
+            pump();
+            if (popups.Tick(.016f)) queue.push_back(popups.Damage());
+        }
+        pump();
+        bar.OnPointerMove({r1.x + 5, 16});
+        bar.OnPointerDown({r1.x + 5, 16});
+        bar.OnPointerUp({r1.x + 5, 16});
+        for (int i = 0; i < 20; ++i) {
+            pump();
+            if (popups.Tick(.016f)) queue.push_back(popups.Damage());
+        }
+        if (popups.Top()) {
+            const xgui::Rect b = popups.Top()->Bounds();
+            const xgui::Point mp{b.x + 30, b.y + 24};
+            popups.PointerMove(mp);
+            popups.PointerDown(mp, nullptr);
+            popups.PointerUp(mp);
+        }
+        for (int i = 0; i < 40; ++i) {
+            pump();
+            if (popups.Tick(.016f)) queue.push_back(popups.Damage());
+        }
+        pump();
+        compareScene(renderer, drawBar, "menu-close-dirty");
+        std::vector<uint8_t> closePx, leavePx;
+        int pw = 0, ph = 0;
+        renderer.ReadPixels(&closePx, &pw, &ph);
+        bar.OnPointerLeave();
+        drawBar(renderer.ClientRect());
+        renderer.ReadPixels(&leavePx, &pw, &ph);
+        size_t hotDiff = 0;
+        for (int y = 0; y < 32; ++y) {
+            for (int x = 0; x < 900; ++x) {
+                const size_t i = (static_cast<size_t>(y) * pw + x) * 4;
+                if (std::abs(int(closePx[i]) - int(leavePx[i])) > 8) ++hotDiff;
+            }
+        }
+        if (hotDiff) {
+            std::fprintf(stderr, "stale hot_ pixels: %zu\n", hotDiff);
+            ++failures;
+        }
+        bar.CloseMenu();
+        popups.CloseAll();
+        popups.Tick(.5f);
+        xgui::Control::SetDirtyHook({});
+        popups.SetInvalidateHook({});
+    }
+
+    // 关闭底部终端：WM_PAINT 先于 WM_TIMER 到达时，layoutDirty_ 也不能被局部 rcPaint 吞掉
+    {
+        popups.CloseAll();
+        popups.Tick(.5f);
+        xgui::Renderer renderer;
+        Check(renderer.InitOffscreen(1320, 800), "dirty panel renderer");
+        popups.Attach(&renderer, renderer.ClientRect());
+        std::vector<xgui::Rect> queue;
+        xgui::Control::SetDirtyHook([&](xgui::Control* c) {
+            while (c->Parent()) c = c->Parent();
+            queue.push_back(c->DamageBounds(renderer).Inflate(3));
+        });
+        popups.SetInvalidateHook([&](xgui::Rect r) { queue.push_back(r); });
+
+        const auto layout = std::filesystem::temp_directory_path() / L"filedeck-dirty-test" / L"layout.json";
+        std::error_code ignored;
+        std::filesystem::remove(layout, ignored);
+        Workbench workbench([](std::wstring) {}, {}, {}, layout.wstring());
+        auto listing = std::make_shared<Listing>();
+        listing->path = L"C:\\Projects\\Anvil";
+        listing->complete = true;
+        listing->rows.push_back(std::make_shared<Entry>(L"alpha.txt", 10, false));
+        workbench.Show(listing);
+        auto drawDirty = [&](xgui::Rect clip) { workbench.Draw(renderer, clip); };
+        drawDirty(renderer.ClientRect());
+        for (int i = 0; i < 60 && workbench.Terminal().ScreenText().find(L"PS") == std::wstring::npos; ++i) {
+            workbench.Tick(.016f);
+            Sleep(16);
+            drawDirty(renderer.ClientRect());
+        }
+        drawDirty(renderer.ClientRect());
+        queue.clear();
+        const xgui::Rect oldTerminal = workbench.TerminalRect();
+
+        workbench.TogglePanel("panel.terminal");
+        queue.push_back(xgui::Rect(oldTerminal.x + 4, oldTerminal.y - 20, 24, 20));
+        for (int i = 0; i < 30; ++i) {
+            xgui::Rect u;
+            for (const auto& r : queue) u = u.Union(r);
+            queue.clear();
+            if (!u.Empty()) drawDirty(u);
+            if (const xgui::Rect d = workbench.Tick(.016f); !d.Empty()) queue.push_back(d);
+            if (popups.Tick(.016f)) queue.push_back(popups.Damage());
+        }
+        xgui::Rect tail;
+        for (const auto& r : queue) tail = tail.Union(r);
+        queue.clear();
+        if (!tail.Empty()) drawDirty(tail);
+        compareScene(renderer, drawDirty, "panel-close");
+        workbench.TogglePanel("panel.terminal");
+        drawDirty(renderer.ClientRect());
+        xgui::Control::SetDirtyHook({});
+        popups.SetInvalidateHook({});
+        std::filesystem::remove_all(layout.parent_path(), ignored);
+    }
+    Check(failures == 0, "dirty repaint checks failed");
+}
 void TestComposition() {
     HWND hwnd = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 640, 480,
                                 nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -1229,6 +1434,7 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "terminal") TestTerminal();
         else if (std::string_view(argv[1]) == "remote") TestRemote();
         else if (std::string_view(argv[1]) == "composition") TestComposition();
+        else if (std::string_view(argv[1]) == "dirty") TestDirty();
         else result = 1;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "%s\n", ex.what());
@@ -1237,3 +1443,8 @@ int main(int argc, char** argv) {
     CoUninitialize();
     return result;
 }
+
+
+
+
+

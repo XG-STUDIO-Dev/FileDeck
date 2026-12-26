@@ -1328,6 +1328,8 @@ xgui::Rect Workbench::Tick(float seconds) {
 }
 
 void Workbench::Draw(Renderer& renderer, xgui::Rect dirty) {
+    // 局部 WM_PAINT 若先消费 layoutDirty_，只按 rcPaint 重绘会把已消失的面板留在场景纹理上
+    if (NeedsLayout()) dirty = dirty.Union(bounds_);
     Layout(renderer);
     draw_.Reset();
     Paint(renderer);

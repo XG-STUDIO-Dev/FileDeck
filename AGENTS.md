@@ -101,7 +101,7 @@ cmake --install .build --config Release --prefix .build/package
 
 - 依赖目录默认名为 `XGStudio-cpp-Core` 和 `XGStudio-cpp-UI-Pro`。也可在首次配置时传 `-DXGSTUDIO_ROOT=<共同父目录>`，或分别用 CMake 变量 `XG_CORE_DIR`、`XG_UI_PRO_DIR` 指定源码根目录。
 - 程序为 `.build/Release/FileDeck.exe`，可传入一个目录参数，默认浏览当前工作目录。安装目录包含程序、`filedeck-sidecar.exe` 和 app-local VC 运行库；sidecar 由 CMake 调用 Go 工具链构建（找不到 `go` 时警告并跳过；也可用环境变量 `FILEDECK_SIDECAR` 覆盖 sidecar 路径）。
-- `core.local` 使用临时目录验证枚举和监听；`ui.navigation` 离屏验证地址栏、面包屑、导航历史和筛选焦点；`ui.offscreen` 在构建目录生成 `light.png`、`dark.png`；`ui.composition` 用隐藏窗口验证 DirectComposition；`core.remote` 启动真实 sidecar 验证握手和连接失败事件；`remote.sidecar` 在 `src/sidecar/` 运行 Go 端到端测试（内置 ssh+sftp 测试服务器）。
+- `core.local` 使用临时目录验证枚举和监听；`ui.navigation` 离屏验证地址栏、面包屑、导航历史和筛选焦点；`ui.offscreen` 在构建目录生成 `light.png`、`dark.png`；`ui.composition` 用隐藏窗口验证 DirectComposition；`ui.dirty` 离屏模拟局部 `rcPaint` 与 `WM_TIMER` 先后顺序，差分比对场景纹理像素，验证切换/关闭下拉菜单与关闭终端面板无残影且菜单关闭后不残留悬停项；`core.remote` 启动真实 sidecar 验证握手和连接失败事件；`remote.sidecar` 在 `src/sidecar/` 运行 Go 端到端测试（内置 ssh+sftp 测试服务器）。
 
 - 代码落地后按改动范围完成编译和相关验证；涉及 UI/窗口时优先离屏渲染验证，不在用户主桌面随意弹出可见 GUI 窗口。
 - 用无头 Edge/Chrome 做界面测试时，只清理本次启动的进程树，禁止按进程名批量关闭浏览器。
