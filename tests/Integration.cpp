@@ -955,15 +955,15 @@ void TestWorkbench() {
     Check(renderer.SavePng(L"workbench-light.png"), "save workbench light");
 
     // 修改时间列排序：左栏 208 + 分隔条 6 → 视图 frame.x = 214，表头 y = 40 + 77
-    workbench.Press({820, 162}, false);
-    workbench.Release({820, 162});
+    workbench.Press({820, 192}, false);
+    workbench.Release({820, 192});
     workbench.Draw(renderer, renderer.ClientRect());
     Check(workbench.VisibleRow(1)->name == L"main.cpp" && workbench.VisibleRow(3)->name == L"README.md",
           "workbench sort by modified time");
 
     // 关闭工具箱
-    workbench.Press({190, 58}, false);
-    workbench.Release({190, 58});
+    workbench.Press({190, 88}, false);
+    workbench.Release({190, 88});
     Check(!workbench.PanelVisible("panel.toolbox"), "close panel");
     Check(std::filesystem::exists(layout), "layout saved");
     workbench.TogglePanel("panel.toolbox");
@@ -1167,11 +1167,11 @@ void TestRemote() {
 
     // 左栏远程文件：新建行在 y≈285-305，连接行在 y≈310-330。
     opened.clear();
-    workbench.Press({60, 318}, false);
-    workbench.Release({60, 318});
+    workbench.Press({60, 348}, false);
+    workbench.Release({60, 348});
     Check(opened == L"sftp://3/", "remote connection row opens sftp path");
-    workbench.Press({60, 293}, false);
-    workbench.Release({60, 293});
+    workbench.Press({60, 323}, false);
+    workbench.Release({60, 323});
     Check(workbench.RemoteDialogOpen(), "remote new row opens dialog");
     workbench.KeyDown(VK_ESCAPE);
 
@@ -1184,11 +1184,11 @@ void TestRemote() {
     workbench.Draw(renderer, renderer.ClientRect());
     Check(renderer.SavePng(L"remote-browse.png"), "save remote browse");
     opened.clear();
-    workbench.Press({420, 200}, true);
-    workbench.Release({420, 200});
+    workbench.Press({420, 230}, true);
+    workbench.Release({420, 230});
     Check(opened == L"sftp://3/docs/assets", "remote folder navigates");
-    workbench.Press({420, 236}, true);
-    workbench.Release({420, 236});
+    workbench.Press({420, 266}, true);
+    workbench.Release({420, 266});
     Check(workbench.OperationStatus() == L"远程文件首版仅支持浏览", "remote file is read-only");
     workbench.KeyDown(VK_F2);
     Check(!workbench.FocusedInput(), "rename disabled on remote");
@@ -1657,6 +1657,73 @@ void TestTabs() {
 
 }
 
+
+void TestTitleBar() {
+    auto& popups = xgui::PopupHost::Instance();
+    popups.CloseAll();
+    popups.Tick(.5f);
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(1320, 800), "titlebar offscreen renderer");
+    popups.Attach(&renderer, renderer.ClientRect());
+    const auto layout = std::filesystem::temp_directory_path() / L"filedeck-titlebar-test" / L"layout.json";
+    std::error_code ignored;
+    std::filesystem::remove(layout, ignored);
+    Workbench workbench([](std::wstring) {}, {}, {}, layout.wstring());
+    auto listing = std::make_shared<Listing>();
+    listing->path = L"C:\\Projects\\Anvil";
+    listing->complete = listing->watching = true;
+    listing->rows.push_back(std::make_shared<Entry>(L"alpha.txt", 10, false));
+    workbench.Show(listing);
+    auto drawFull = [&]() { workbench.Draw(renderer, renderer.ClientRect()); };
+    drawFull();
+
+    const xgui::Rect cap = workbench.CaptionRect();
+    Check(cap.y == 0.f && std::abs(cap.h - 30.f) < .1f, "custom caption sits at top of window");
+    const xgui::Rect minB = workbench.CaptionButtonRect(1);
+    const xgui::Rect maxB = workbench.CaptionButtonRect(2);
+    const xgui::Rect closeB = workbench.CaptionButtonRect(3);
+    Check(minB.x > 0.f && std::abs(maxB.x - (minB.R())) < .5f && std::abs(closeB.x - maxB.R()) < .5f &&
+          std::abs(closeB.R() - cap.R()) < .5f, "three caption buttons aligned on right");
+    Check(workbench.FileTabBarRect().y >= 69.f, "file content shifts below caption and top bar");
+
+    auto pixel = [&](int x, int y, uint8_t& r, uint8_t& g, uint8_t& b) {
+        std::vector<uint8_t> px;
+        int w = 0, h = 0;
+        renderer.ReadPixels(&px, &w, &h);
+        const size_t i = (static_cast<size_t>(y) * w + x) * 4;
+        b = px[i]; g = px[i + 1]; r = px[i + 2];
+    };
+    workbench.SetCaptionHot(3);
+    drawFull();
+    Check(renderer.SavePng(L"titlebar-hover.png"), "save hover titlebar preview");
+    uint8_t r = 0, g = 0, b = 0;
+    pixel(static_cast<int>(closeB.x + 6), static_cast<int>(closeB.y + 5), r, g, b);
+    Check(r > 170 && g < 90 && b < 90, "close caption button hover paints Fluent red");
+
+    workbench.SetCaptionHot(2);
+    drawFull();
+    workbench.SetWindowMaximized(false);
+    drawFull();
+    std::vector<uint8_t> before, after;
+    int w = 0, h = 0;
+    renderer.ReadPixels(&before, &w, &h);
+    workbench.SetWindowMaximized(true);
+    drawFull();
+    renderer.ReadPixels(&after, &w, &h);
+    size_t diff = 0;
+    for (int y = static_cast<int>(maxB.y); y < static_cast<int>(maxB.B()); ++y)
+        for (int x = static_cast<int>(maxB.x); x < static_cast<int>(maxB.R()); ++x) {
+            const size_t i = (static_cast<size_t>(y) * w + x) * 4;
+            if (std::abs(int(before[i]) - int(after[i])) > 16) ++diff;
+        }
+    Check(diff > 10, "maximize and restore glyphs render differently");
+    Check(renderer.SavePng(L"titlebar-caption.png"), "save titlebar preview");
+    workbench.SetWindowMaximized(false);
+    workbench.SetCaptionHot(0);
+    std::filesystem::remove_all(layout.parent_path(), ignored);
+    popups.CloseAll();
+}
+
 int main(int argc, char** argv) {
     if (argc != 2 || FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
     int result = 0;
@@ -1677,6 +1744,7 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "dirty") TestDirty();
         else if (std::string_view(argv[1]) == "terminal-ui") TestTerminalUi();
         else if (std::string_view(argv[1]) == "tabs") TestTabs();
+        else if (std::string_view(argv[1]) == "titlebar") TestTitleBar();
         else result = 1;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "%s\n", ex.what());

@@ -6,6 +6,9 @@
 #include "ui/Workbench.h"
 
 #include <windowsx.h>
+#include <dwmapi.h>
+
+#pragma comment(lib, "dwmapi.lib")
 #include <imm.h>
 #include <shellapi.h>
 #include <xgcrash/xgcrash.h>
@@ -113,6 +116,11 @@ public:
             Animate();
         });
         Theme();
+        xgwindow::SetRoundedCorners(hwnd_, xgwindow::CornerPreference::Round);
+        MARGINS margins{0, 0, 1, 0};
+        DwmExtendFrameIntoClientArea(hwnd_, &margins);
+        SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         xgui::Control::SetDirtyHook([this](xgui::Control* control) {
             if (view_.NeedsLayout()) {
                 InvalidateRect(hwnd_, nullptr, FALSE);
@@ -196,7 +204,11 @@ public:
             return 0;
         }
         case WM_SIZE:
-            if (wp != SIZE_MINIMIZED) Resize();
+            if (wp != SIZE_MINIMIZED) {
+                view_.SetWindowMaximized(wp == SIZE_MAXIMIZED);
+                Resize();
+                Animate();
+            }
             return 0;
         case WM_ERASEBKGND:
             return 1;
@@ -237,7 +249,27 @@ public:
                 return 0;
             }
             break;
+        case WM_NCMOUSEMOVE: {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE | TME_NONCLIENT, hwnd_, 0};
+            TrackMouseEvent(&track);
+            const int btn = wp == HTMINBUTTON ? 1 : wp == HTMAXBUTTON ? 2 : wp == HTCLOSE ? 3 : 0;
+            view_.SetCaptionHot(btn);
+            Animate();
+            if (btn) return 0;
+            break;
+        }
+        case WM_NCMOUSELEAVE:
+            view_.SetCaptionHot(0);
+            Animate();
+            return 0;
+        case WM_NCRBUTTONUP:
+            if (wp == HTCAPTION || wp == HTSYSMENU) {
+                SystemMenu(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+                return 0;
+            }
+            break;
         case WM_MOUSEMOVE: {
+            view_.SetCaptionHot(0);
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd_, 0};
             TrackMouseEvent(&track);
             if (xgui::PopupHost::Instance().PointerMove(p) || xgui::PopupHost::Instance().ModalBlocking()) {
@@ -255,6 +287,7 @@ public:
             return TRUE;
         }
         case WM_MOUSELEAVE:
+            view_.SetCaptionHot(0);
             if (GetCapture() == hwnd_) return 0;
             xgui::PopupHost::Instance().PointerMove({-1, -1});
             view_.Move({-1, -1});
@@ -334,7 +367,42 @@ public:
         return DefWindowProcW(hwnd_, msg, wp, lp);
     }
 
+    int HitTestFrame(LPARAM lp) const {
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        ScreenToClient(hwnd_, &pt);
+        RECT rc{};
+        GetClientRect(hwnd_, &rc);
+        if (!IsZoomed(hwnd_)) {
+            const int edge = 5;
+            const bool left = pt.x >= 0 && pt.x < edge;
+            const bool right = pt.x < rc.right && pt.x >= rc.right - edge;
+            const bool top = pt.y >= 0 && pt.y < edge;
+            const bool bottom = pt.y < rc.bottom && pt.y >= rc.bottom - edge;
+            if (top && left) return HTTOPLEFT;
+            if (top && right) return HTTOPRIGHT;
+            if (bottom && left) return HTBOTTOMLEFT;
+            if (bottom && right) return HTBOTTOMRIGHT;
+            if (left) return HTLEFT;
+            if (right) return HTRIGHT;
+            if (top) return HTTOP;
+            if (bottom) return HTBOTTOM;
+        }
+        const float scale = renderer_->Scale();
+        const xgui::Point p(pt.x / scale, pt.y / scale);
+        for (int id = 1; id <= 3; ++id)
+            if (view_.CaptionButtonRect(id).Contains(p))
+                return id == 1 ? HTMINBUTTON : id == 2 ? HTMAXBUTTON : HTCLOSE;
+        if (view_.CaptionRect().Contains(p)) return HTCAPTION;
+        return HTCLIENT;
+    }
+
 private:
+    void SystemMenu(int screenX, int screenY) {
+        HMENU menu = GetSystemMenu(hwnd_, FALSE);
+        if (!menu) return;
+        const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTBUTTON, screenX, screenY, 0, hwnd_, nullptr);
+        if (cmd) PostMessageW(hwnd_, WM_SYSCOMMAND, cmd, 0);
+    }
     void Ime(xgui::Input& input, UINT msg, LPARAM flags) {
         if (msg == WM_IME_ENDCOMPOSITION) input.SetComposition({});
         else if (auto context = ImmGetContext(hwnd_)) {
@@ -397,10 +465,23 @@ private:
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_GETMINMAXINFO) {
         const int dpi = GetDpiForWindow(hwnd);
-        reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize = {MulDiv(720, dpi, 96), MulDiv(460, dpi, 96)};
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+        mmi->ptMinTrackSize = {MulDiv(720, dpi, 96), MulDiv(460, dpi, 96)};
+        MONITORINFO mi{sizeof(mi)};
+        if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
+            mmi->ptMaxPosition = {mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top};
+            mmi->ptMaxSize = {mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top};
+        }
         return 0;
     }
+    if (msg == WM_NCCALCSIZE && wp) return 0;
     auto* window = reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCHITTEST) {
+        if (!window) return DefWindowProcW(hwnd, msg, wp, lp);
+        const int hit = window->HitTestFrame(lp);
+        if (hit != HTCLIENT) return hit;
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     return window ? window->Message(msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
 }
 
@@ -412,7 +493,7 @@ int Run(HINSTANCE instance, int show) {
     wc.lpszClassName = L"XGStudio.Anvil.FileDeck";
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     if (!RegisterClassW(&wc)) return 1;
-    auto hwnd = CreateWindowExW(0, wc.lpszClassName, L"XG STUDIO Anvil FileDeck",
+    auto hwnd = CreateWindowExW(0, wc.lpszClassName, L"Anvil FileDeck",
                                 WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1320, 800,
                                 nullptr, nullptr, instance, nullptr);
     if (!hwnd) return 1;

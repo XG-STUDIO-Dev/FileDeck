@@ -25,6 +25,7 @@ using namespace xgui;
 constexpr float kSideBand = 6.f;
 constexpr float kRowH = 25.f;
 constexpr float kSectionH = 28.f;
+constexpr float kCaptionH = 30.f;
 constexpr float kFileTabH = 32.f;
 constexpr size_t kMaxTermTabs = 16;
 constexpr float kPaletteRowH = 32.f;
@@ -741,18 +742,20 @@ void Workbench::Layout(Renderer& renderer) {
                   PanelVisible("panel.pc") || PanelVisible("panel.network");
     bottomShown_ = PanelVisible("panel.terminal");
 
-    const float bodyH = std::max(1.f, h - topH);
     const float midBottom = client.y + h - (bottomShown_ ? bottomH_ + kSideBand : 0.f);
-    topRect_ = {client.x, client.y, w, topH};
+    captionRect_ = {client.x, client.y, w, kCaptionH};
+    topRect_ = {client.x, client.y + kCaptionH, w, topH};
+    const float bodyTop = topRect_.B();
+    const float bodyH = std::max(1.f, client.B() - bodyTop);
     const float frameX = client.x + (leftShown_ ? leftW_ + kSideBand : 0.f);
     const float rightEdge = client.x + w - (rightShown_ ? rightW_ + kSideBand : 0.f);
     const float centerW = std::max(1.f, rightEdge - frameX);
-    leftRect_ = leftShown_ ? Rect{client.x, client.y + topH, leftW_, bodyH} : Rect{};
-    rightRect_ = rightShown_ ? Rect{client.x + w - rightW_, client.y + topH, rightW_, bodyH} : Rect{};
-    fileTabBarRect_ = {frameX, client.y + topH, centerW, kFileTabH};
-    viewFrame_ = {frameX, client.y + topH + kFileTabH, centerW, std::max(1.f, midBottom - (client.y + topH + kFileTabH))};
-    leftSplit_ = leftShown_ ? Rect{client.x + leftW_, client.y + topH, kSideBand, bodyH} : Rect{};
-    rightSplit_ = rightShown_ ? Rect{rightEdge, client.y + topH, kSideBand, bodyH} : Rect{};
+    leftRect_ = leftShown_ ? Rect{client.x, bodyTop, leftW_, bodyH} : Rect{};
+    rightRect_ = rightShown_ ? Rect{client.x + w - rightW_, bodyTop, rightW_, bodyH} : Rect{};
+    fileTabBarRect_ = {frameX, bodyTop, centerW, kFileTabH};
+    viewFrame_ = {frameX, bodyTop + kFileTabH, centerW, std::max(1.f, midBottom - (bodyTop + kFileTabH))};
+    leftSplit_ = leftShown_ ? Rect{client.x + leftW_, bodyTop, kSideBand, bodyH} : Rect{};
+    rightSplit_ = rightShown_ ? Rect{rightEdge, bodyTop, kSideBand, bodyH} : Rect{};
     bottomSplit_ = bottomShown_ ? Rect{frameX, viewFrame_.B(), centerW, kSideBand} : Rect{};
     bottomRect_ = bottomShown_ ? Rect{frameX, viewFrame_.B() + kSideBand, centerW, bottomH_} : Rect{};
     if (bottomShown_) {
@@ -769,18 +772,18 @@ void Workbench::Layout(Renderer& renderer) {
         control.Measure({box.w, box.h}, &renderer);
         control.Arrange(box);
     };
-    arrange(opMenu_, {client.x + 8, client.y + 4, 74, 32});
-    arrange(paletteButton_, {client.x + 88, client.y + 5, 112, 30});
-    arrange(btnNew_, {client.x + 208, client.y + 5, 100, 30});
-    arrange(btnRefresh_, {client.x + 312, client.y + 5, 66, 30});
-    arrange(btnRename_, {client.x + 382, client.y + 5, 78, 30});
-    arrange(btnDelete_, {client.x + 464, client.y + 5, 66, 30});
+    arrange(opMenu_, {client.x + 8, topRect_.y + 4, 74, 32});
+    arrange(paletteButton_, {client.x + 88, topRect_.y + 5, 112, 30});
+    arrange(btnNew_, {client.x + 208, topRect_.y + 5, 100, 30});
+    arrange(btnRefresh_, {client.x + 312, topRect_.y + 5, 66, 30});
+    arrange(btnRename_, {client.x + 382, topRect_.y + 5, 78, 30});
+    arrange(btnDelete_, {client.x + 464, topRect_.y + 5, 66, 30});
     btnRefresh_.SetStateBit(ControlState::Disabled, !ActiveView().ActionEnabled("folder.refresh"));
     btnNew_.SetStateBit(ControlState::Disabled, !ActiveView().ActionEnabled("folder.new"));
     btnRename_.SetStateBit(ControlState::Disabled, !ActiveView().ActionEnabled("file.rename"));
     btnDelete_.SetStateBit(ControlState::Disabled, !ActiveView().ActionEnabled("file.delete"));
     const float addrX = client.x + 542;
-    addrRect_ = w > 680 ? Rect{addrX, client.y + 5, std::max(0.f, client.x + w - 12 - addrX), 30} : Rect{};
+    addrRect_ = w > 680 ? Rect{addrX, topRect_.y + 5, std::max(0.f, client.x + w - 12 - addrX), 30} : Rect{};
 
     if (paletteOpen_) {
         const float pw = std::min(520.f, std::max(240.f, w - 80.f));
@@ -1709,6 +1712,7 @@ void Workbench::Paint(Renderer& renderer) {
     const auto card = theme_.ColorOf("surface.card", Color{});
     const auto line = theme_.ColorOf("stroke.subtle", Color{});
     draw_.FillRect(bounds_, base);
+    PaintCaption(renderer);
     PaintTopBar(renderer);
     if (leftShown_) draw_.FillRect(leftRect_, base);
     if (rightShown_) draw_.FillRect(rightRect_, base);
@@ -1733,6 +1737,73 @@ void Workbench::Paint(Renderer& renderer) {
     PaintSplitter(renderer, 3, bottomSplit_);
     if (paletteOpen_) PaintPalette(renderer);
     if (remoteOpen_) PaintRemoteDialog(renderer);
+}
+
+xgui::Rect Workbench::CaptionButtonRect(int id) const {
+    if (captionRect_.Empty() || id < 1 || id > 3) return {};
+    return {captionRect_.R() - 46.f * (4 - id), captionRect_.y, 46.f, kCaptionH};
+}
+
+void Workbench::SetCaptionHot(int id) {
+    if (captionHot_ == id) return;
+    captionHot_ = id;
+    layoutDirty_ = true;
+}
+
+void Workbench::SetWindowMaximized(bool maximized) {
+    if (windowMaximized_ == maximized) return;
+    windowMaximized_ = maximized;
+    layoutDirty_ = true;
+}
+
+void Workbench::PaintCaption(Renderer& renderer) {
+    const auto bg = theme_.ColorOf("surface.card", Color{});
+    const auto hoverBg = theme_.ColorOf("item.hover", Color{});
+    const auto fg = theme_.ColorOf("text.secondary", Color{});
+    draw_.FillRect(captionRect_, bg);
+
+    // 扁平文件夹小图标（与窗口左上的应用标识一致）
+    const float ix = captionRect_.x + 12.f, iy = captionRect_.y + 7.f;
+    const auto accent = Color::Hex(0xFF0F6CBD);
+    draw_.FillRound({ix, iy, 7.f, 3.5f}, 1.f, accent);
+    draw_.FillRound({ix, iy + 2.5f, 16.f, 12.5f}, 2.f, accent);
+    draw_.FillRect({ix + 2.f, iy + 5.5f, 12.f, 1.f}, Color::Hex(0xFFBFE0FF));
+
+    TextSpec titleSpec;
+    titleSpec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+    titleSpec.size = 12;
+    titleSpec.weight = 600;
+    titleSpec.ellipsis = true;
+    const float titleW = std::max(40.f, captionRect_.w - 230.f);
+    draw_.Text(renderer.AddText(L"Anvil FileDeck", titleSpec, titleW),
+               {captionRect_.x + 36.f, captionRect_.y + 6.f, titleW, 18},
+               theme_.ColorOf("text.primary", Color{}));
+
+    for (int id = 1; id <= 3; ++id) {
+        const xgui::Rect r = CaptionButtonRect(id);
+        const bool hot = captionHot_ == id;
+        const Color fill = hot ? (id == 3 ? Color::Hex(0xFFC42B1C) : hoverBg) : bg;
+        if (hot) draw_.FillRect(r, fill);
+        const Color glyph = id == 3 && hot ? Color::Hex(0xFFFFFFFF) : fg;
+        const float cx = r.CX(), cy = r.CY();
+        if (id == 1) {
+            draw_.FillRect({cx - 5.f, cy - .5f, 10.f, 1.f}, glyph);
+        } else if (id == 2) {
+            if (windowMaximized_) {
+                draw_.StrokeRound({cx - 3.f, cy - 5.f, 8.f, 8.f}, 0.f, 1.f, glyph);
+                draw_.FillRect({cx - 5.f, cy - 3.f, 8.f, 8.f}, fill);
+                draw_.StrokeRound({cx - 5.f, cy - 3.f, 8.f, 8.f}, 0.f, 1.f, glyph);
+            } else {
+                draw_.StrokeRound({cx - 4.5f, cy - 4.5f, 9.f, 9.f}, 0.f, 1.f, glyph);
+            }
+        } else {
+            TextSpec closeSpec;
+            closeSpec.family = L"Segoe UI";
+            closeSpec.size = 13;
+            closeSpec.align = 1;
+            draw_.Text(renderer.AddText(L"\u00d7", closeSpec, 46), r, glyph);
+        }
+    }
 }
 
 void Workbench::PaintTopBar(Renderer& renderer) {

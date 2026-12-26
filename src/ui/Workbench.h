@@ -76,6 +76,10 @@ public:
     void SelectTerminalTab(int index);
     void CloseTerminalTab(int index);
     const xgui::Rect& FileTabBarRect() const { return fileTabBarRect_; }
+    const xgui::Rect& CaptionRect() const { return captionRect_; }
+    xgui::Rect CaptionButtonRect(int id) const;
+    void SetCaptionHot(int id);
+    void SetWindowMaximized(bool maximized);
     std::wstring CurrentPath() const {
         const auto& cur = ActiveView().Current();
         return cur ? cur->path : std::wstring();
@@ -162,6 +166,7 @@ private:
     void Paint(xgui::Renderer& renderer);
     void PaintSectionTitle(xgui::Renderer& renderer, const PanelSection& section);
     void PaintRow(xgui::Renderer& renderer, const PanelRow& row);
+    void PaintCaption(xgui::Renderer& renderer);
     void PaintTopBar(xgui::Renderer& renderer);
     void PaintSplitter(xgui::Renderer& renderer, int kind, const xgui::Rect& rect);
     void PaintPalette(xgui::Renderer& renderer);
@@ -213,7 +218,9 @@ private:
     std::vector<xgui::Control*> topButtons_;
 
     xgui::Rect bounds_;
-    xgui::Rect topRect_, leftRect_, rightRect_, bottomRect_, viewFrame_, addrRect_;
+    xgui::Rect captionRect_, topRect_, leftRect_, rightRect_, bottomRect_, viewFrame_, addrRect_;
+    int captionHot_ = 0;
+    bool windowMaximized_ = false;
     xgui::Rect leftSplit_, rightSplit_, bottomSplit_;
     xgui::Rect terminalRect_;
     xgui::Rect fileTabBarRect_;

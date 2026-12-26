@@ -115,10 +115,11 @@ if(BUILD_TESTING)
     add_test(NAME ui.dirty COMMAND FileDeckTests dirty)
     add_test(NAME ui.terminal-ui COMMAND FileDeckTests terminal-ui)
     add_test(NAME ui.tabs COMMAND FileDeckTests tabs)
+    add_test(NAME ui.titlebar COMMAND FileDeckTests titlebar)
     add_test(NAME ui.terminal COMMAND FileDeckTests terminal)
     add_test(NAME core.remote COMMAND FileDeckTests remote)
     set_tests_properties(core.local core.operations core.shellmenu ui.navigation ui.operations ui.context
-                         ui.marquee ui.offscreen ui.workbench ui.icons ui.composition ui.dirty ui.terminal-ui ui.tabs PROPERTIES TIMEOUT 60)
+                         ui.marquee ui.offscreen ui.workbench ui.icons ui.composition ui.dirty ui.terminal-ui ui.tabs ui.titlebar PROPERTIES TIMEOUT 60)
     set_tests_properties(ui.terminal core.remote PROPERTIES TIMEOUT 90)
     if(GO_EXECUTABLE)
         add_test(NAME remote.sidecar COMMAND "${GO_EXECUTABLE}" test -count=1 -timeout 90s ./...
