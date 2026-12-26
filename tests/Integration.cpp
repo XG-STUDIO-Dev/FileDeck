@@ -753,6 +753,35 @@ void TestMarquee() {
     show(L"C:\\Next", 5);
     view.Release(row(5));
     Check(!view.SelectedCount(), "navigation cancels drag");
+
+    auto mixed = std::make_shared<Listing>();
+    mixed->path = L"C:\\Mixed";
+    mixed->complete = mixed->watching = true;
+    mixed->rows.push_back(std::make_shared<Entry>(L"assets", 0, true));
+    mixed->rows.push_back(std::make_shared<Entry>(L"notes.txt", 11, false));
+    view.Show(mixed);
+    auto rowFill = [&](int index) {
+        view.Draw(renderer, renderer.ClientRect());
+        std::vector<uint8_t> pixels;
+        int width = 0, height = 0;
+        Check(renderer.ReadPixels(&pixels, &width, &height), "read selection background");
+        const size_t pos = (static_cast<int>(row(index).y) * width + 400) * 4;
+        Check(pixels.at(pos) > pixels.at(pos + 2) + 6, "selected row must have blue tint");
+        return std::array{pixels[pos], pixels[pos + 1], pixels[pos + 2]};
+    };
+    for (bool dark : {false, true}) {
+        view.SetDark(dark);
+        view.Press(row(0), false);
+        view.Release(row(0));
+        const auto single = rowFill(0);
+        for (int last : {1, 0}) {
+            view.Press(row(1 - last), false);
+            view.Move(row(last));
+            view.Release(row(last));
+            Check(view.SelectedCount() == 2 && rowFill(last) == single && rowFill(1 - last) == single,
+                  "last dragged row matches other selected rows and single selection");
+        }
+    }
     popups.CloseAll();
     popups.Attach(nullptr, {});
 }

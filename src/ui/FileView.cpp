@@ -604,6 +604,8 @@ void FileView::RevealSelection() {
 void FileView::SetDark(bool dark) {
     if (dark) ApplyFluent2Dark(theme_);
     else ApplyFluent2(theme_);
+    // 选中高亮统一由 DrawIcons 画成蓝色半透明，列表自带的灰底不再叠加。
+    theme_.SetColor("item.selected", Color::Transparent(), Origin::Code);
     theme_.SetDark(dark);
     dark_ = dark;
     layoutDirty_ = true;
@@ -764,7 +766,7 @@ void FileView::DrawIcons() {
     for (int i = list_->LastFirst(); i < list_->LastLast(); ++i) {
         const float x = viewport.x + 18;
         const float y = std::round(viewport.y + i * list_->RowHeight() - scroll_.Offset() + 10);
-        if (i != list_->Selected() && RowHighlighted(i)) {
+        if (RowHighlighted(i)) {
             draw_.FillRound({viewport.x + 4, y - 10, viewport.w - 8, list_->RowHeight()}, 4, accent.WithAlpha(.10f));
             draw_.FillRound({viewport.x + 5, y - 2, 3, list_->RowHeight() - 16}, 1.5f, accent);
         }
