@@ -1,0 +1,227 @@
+#include "main/Diagnostics.h"
+#include "main/LocalDirectory.h"
+#include "ui/FileView.h"
+
+#include <windowsx.h>
+#include <shellapi.h>
+#include <xgcrash/xgcrash.h>
+#include <xgsystem/xgsystem.h>
+#include <xgwindow/xgwindow.h>
+
+#include <cmath>
+
+namespace {
+
+constexpr UINT listingReady = WM_APP + 1;
+
+class Window {
+public:
+    explicit Window(HWND hwnd)
+        : hwnd_(hwnd), directory_([hwnd] { PostMessageW(hwnd, listingReady, 0, 0); }),
+          view_([this](std::wstring path) { directory_.Open(std::move(path)); }) {}
+
+    bool Init() {
+        if (!renderer_->InitWindow(hwnd_, true)) {
+            renderer_ = std::make_unique<xgui::Renderer>();
+            if (!renderer_->InitWindow(hwnd_, false)) return false;
+        }
+        Theme();
+        xgui::Control::SetDirtyHook([this](xgui::Control* control) {
+            while (control->Parent()) control = control->Parent();
+            Invalidate(control->DamageBounds(*renderer_).Inflate(3));
+        });
+        int argc = 0;
+        auto args = CommandLineToArgvW(GetCommandLineW(), &argc);
+        directory_.Open(args && argc > 1 ? args[1] : L".");
+        LocalFree(args);
+        return true;
+    }
+
+    ~Window() { xgui::Control::SetDirtyHook({}); }
+
+    LRESULT Message(UINT msg, WPARAM wp, LPARAM lp) {
+        const float scale = renderer_->Scale();
+        const xgui::Point p(GET_X_LPARAM(lp) / scale, GET_Y_LPARAM(lp) / scale);
+        switch (msg) {
+        case listingReady:
+            if (auto snapshot = directory_.Take()) {
+                view_.Show(std::move(snapshot));
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        case WM_THEMECHANGED:
+        case WM_SETTINGCHANGE:
+            Theme();
+            return 0;
+        case WM_DPICHANGED: {
+            const auto& r = *reinterpret_cast<RECT*>(lp);
+            SetWindowPos(hwnd_, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                         SWP_NOACTIVATE | SWP_NOZORDER);
+            Resize();
+            return 0;
+        }
+        case WM_SIZE:
+            if (wp != SIZE_MINIMIZED) Resize();
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT paint{};
+            BeginPaint(hwnd_, &paint);
+            const auto& r = paint.rcPaint;
+            if (!IsRectEmpty(&r)) {
+                view_.Draw(*renderer_, xgui::Rect::LTRB(r.left / scale, r.top / scale,
+                                                       r.right / scale, r.bottom / scale));
+                renderer_->Present();
+            }
+            EndPaint(hwnd_, &paint);
+            return 0;
+        }
+        case WM_KEYDOWN:
+            if (view_.KeyDown(static_cast<int>(wp))) return 0;
+            break;
+        case WM_CHAR:
+            view_.Char(static_cast<wchar_t>(wp));
+            Animate();
+            return 0;
+        case WM_MOUSEMOVE: {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd_, 0};
+            TrackMouseEvent(&track);
+            view_.Move(p);
+            Animate();
+            return 0;
+        }
+        case WM_SETCURSOR:
+            if (LOWORD(lp) != HTCLIENT) break;
+            SetCursor(LoadCursorW(nullptr, view_.Cursor() == 1 ? IDC_HAND : IDC_ARROW));
+            return TRUE;
+        case WM_MOUSELEAVE:
+            view_.Move({-1, -1});
+            Animate();
+            return 0;
+        case WM_LBUTTONDBLCLK:
+        case WM_LBUTTONDOWN:
+            SetFocus(hwnd_);
+            SetCapture(hwnd_);
+            view_.Press(p, msg == WM_LBUTTONDBLCLK);
+            Animate();
+            return 0;
+        case WM_LBUTTONUP:
+            view_.Release(p);
+            if (GetCapture() == hwnd_) ReleaseCapture();
+            Animate();
+            return 0;
+        case WM_CAPTURECHANGED:
+            view_.Release({-1, -1});
+            return 0;
+        case WM_KILLFOCUS:
+            view_.Blur();
+            return 0;
+        case WM_MOUSEWHEEL: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd_, &pt);
+            if (view_.Wheel({pt.x / scale, pt.y / scale}, GET_WHEEL_DELTA_WPARAM(wp) / 120.f)) Animate();
+            return 0;
+        }
+        case WM_TIMER:
+            if (wp != 1) break;
+            if (auto dirty = view_.Tick(0.016f); !dirty.Empty()) Invalidate(dirty);
+            else {
+                KillTimer(hwnd_, 1);
+                animating_ = false;
+            }
+            return 0;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+        }
+        return DefWindowProcW(hwnd_, msg, wp, lp);
+    }
+
+private:
+    void Animate() {
+        if (!animating_) animating_ = SetTimer(hwnd_, 1, 16, nullptr) != 0;
+    }
+
+    void Invalidate(xgui::Rect rect) {
+        const float s = renderer_->Scale();
+        RECT dirty{static_cast<LONG>(std::floor(rect.x * s)), static_cast<LONG>(std::floor(rect.y * s)),
+                   static_cast<LONG>(std::ceil(rect.R() * s)), static_cast<LONG>(std::ceil(rect.B() * s))};
+        InvalidateRect(hwnd_, &dirty, FALSE);
+    }
+
+    void Theme() {
+        const bool dark = xgsystem::AppsMode() == xgsystem::Mode::Dark;
+        view_.SetDark(dark);
+        xgwindow::SetDarkTitleBar(hwnd_, dark);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void Resize() {
+        RECT rc{};
+        GetClientRect(hwnd_, &rc);
+        renderer_->Resize(rc.right, rc.bottom, static_cast<float>(GetDpiForWindow(hwnd_)));
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    HWND hwnd_;
+    filedeck::LocalDirectory directory_;
+    filedeck::FileView view_;
+    std::unique_ptr<xgui::Renderer> renderer_ = std::make_unique<xgui::Renderer>();
+    bool animating_ = false;
+};
+
+LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_GETMINMAXINFO) {
+        const int dpi = GetDpiForWindow(hwnd);
+        reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize = {MulDiv(480, dpi, 96), MulDiv(300, dpi, 96)};
+        return 0;
+    }
+    auto* window = reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    return window ? window->Message(msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int Run(HINSTANCE instance, int show) {
+    WNDCLASSW wc{};
+    wc.style = CS_DBLCLKS;
+    wc.lpfnWndProc = WindowProc;
+    wc.hInstance = instance;
+    wc.lpszClassName = L"XGStudio.Anvil.FileDeck";
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    if (!RegisterClassW(&wc)) return 1;
+    auto hwnd = CreateWindowExW(0, wc.lpszClassName, L"XG STUDIO Anvil FileDeck",
+                                WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1040, 700,
+                                nullptr, nullptr, instance, nullptr);
+    if (!hwnd) return 1;
+    Window window(hwnd);
+    if (!window.Init()) {
+        DestroyWindow(hwnd);
+        return 1;
+    }
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&window));
+    ShowWindow(hwnd, show);
+    UpdateWindow(hwnd);
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return static_cast<int>(msg.wParam);
+}
+
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+    xgsystem::EnablePerMonitorDpi();
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+    std::jthread diagnostics([] {
+        const auto hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (!filedeck::InstallDiagnostics()) OutputDebugStringW(L"FileDeck: diagnostics unavailable\n");
+        if (SUCCEEDED(hr)) CoUninitialize();
+    });
+    const int result = Run(instance, show);
+    diagnostics.join();
+    xgcrash::Shutdown();
+    CoUninitialize();
+    return result;
+}

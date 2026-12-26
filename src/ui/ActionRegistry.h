@@ -1,0 +1,45 @@
+#pragma once
+
+#include <functional>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
+
+namespace filedeck {
+
+struct Action {
+    std::string_view id;
+    const wchar_t* title;
+    unsigned glyph;
+    int key;
+    std::function<bool()> enabled;
+    std::function<void()> run;
+};
+
+class ActionRegistry {
+public:
+    explicit ActionRegistry(std::initializer_list<Action> actions) : actions_(actions) {}
+
+    const Action& Get(std::string_view id) const {
+        for (const auto& action : actions_) if (action.id == id) return action;
+        throw std::out_of_range("Unknown FileDeck action");
+    }
+
+    bool HandleKey(int key) const {
+        for (const auto& action : actions_) {
+            if (key == action.key) return Invoke(action);
+        }
+        return false;
+    }
+
+    static bool Invoke(const Action& action) {
+        if (!action.enabled()) return false;
+        action.run();
+        return true;
+    }
+
+private:
+    std::vector<Action> actions_;
+};
+
+}

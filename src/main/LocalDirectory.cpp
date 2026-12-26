@@ -1,0 +1,173 @@
+#include "main/LocalDirectory.h"
+
+#include <windows.h>
+#include <xgfs/xgfs.h>
+#include <xgwatch/xgwatch.h>
+
+#include <algorithm>
+#include <chrono>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
+
+namespace filedeck {
+namespace {
+
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+
+bool Before(const Row& a, const Row& b) {
+    if (a->directory != b->directory) return a->directory;
+    const int order = CompareStringOrdinal(a->name.c_str(), -1, b->name.c_str(), -1, TRUE);
+    return order == CSTR_EQUAL ? a->name < b->name : order == CSTR_LESS_THAN;
+}
+
+Row MakeRow(const WIN32_FIND_DATAW& data) {
+    return std::make_shared<Entry>(data.cFileName,
+        (uint64_t{data.nFileSizeHigh} << 32) | data.nFileSizeLow,
+        (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+}
+
+void ApplyChanges(Listing& list, std::unordered_set<std::wstring>& names) {
+    // 合并保存、改名产生的一串通知，只查询受影响路径的最终状态。
+    std::vector<Row> updates;
+    std::unordered_set<std::wstring> found;
+    for (const auto& name : names) {
+        WIN32_FIND_DATAW data{};
+        const auto path = xgfs::LongPath(xgfs::Join(list.path, name));
+        const HANDLE h = FindFirstFileExW(path.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, 0);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        FindClose(h);
+        // 只改变大小写时，旧名和新名可能指向同一个文件。
+        if (found.insert(data.cFileName).second) updates.push_back(MakeRow(data));
+    }
+    names.merge(found);
+    std::erase_if(list.rows, [&](const Row& row) { return names.contains(row->name); });
+    const auto kept = list.rows.size();
+    std::sort(updates.begin(), updates.end(), Before);
+    list.rows.insert(list.rows.end(), updates.begin(), updates.end());
+    std::inplace_merge(list.rows.begin(), list.rows.begin() + kept, list.rows.end(), Before);
+}
+
+}
+
+LocalDirectory::LocalDirectory(std::function<void()> notify)
+    : notify_(std::move(notify)), worker_(&LocalDirectory::Run, this) {}
+
+LocalDirectory::~LocalDirectory() {
+    {
+        std::lock_guard lock(mutex_);
+        closing_ = true;
+        ++generation_;
+    }
+    wake_.notify_one();
+    worker_.join();
+}
+
+void LocalDirectory::Open(std::wstring path) {
+    {
+        std::lock_guard lock(mutex_);
+        request_ = std::move(path);
+        ++generation_;
+        pending_.reset();
+    }
+    wake_.notify_one();
+}
+
+Snapshot LocalDirectory::Take() {
+    std::lock_guard lock(mutex_);
+    return std::exchange(pending_, nullptr);
+}
+
+void LocalDirectory::Publish(const Listing& list, uint64_t generation) {
+    if (generation != generation_) return;
+    auto snapshot = std::make_shared<const Listing>(list);
+    bool notify;
+    {
+        std::lock_guard lock(mutex_);
+        if (generation != generation_) return;
+        notify = !pending_;
+        pending_.swap(snapshot);
+    }
+    if (notify) notify_();
+}
+
+void LocalDirectory::Run() {
+    uint64_t current = 0;
+    for (;;) {
+        std::unique_lock lock(mutex_);
+        wake_.wait(lock, [&] { return closing_ || current != generation_; });
+        if (closing_) return;
+        current = generation_;
+        auto path = request_;
+        lock.unlock();
+        Browse(xgfs::Normalize(path), current);
+    }
+}
+
+void LocalDirectory::Browse(const std::wstring& path, uint64_t generation) {
+    while (generation == generation_) {
+        Listing list;
+        list.path = path;
+        xgwatch::Watcher watcher;
+        // 先挂监听再枚举，避免漏掉扫描期间的变更。当前 Watch 用 2 * MAX_PATH 的缓冲。
+        xgwatch::Options options;
+        options.recursive = false;
+        list.watching = path.size() < 2 * MAX_PATH && watcher.Start(path, options);
+        if (generation != generation_) return;
+
+        WIN32_FIND_DATAW data{};
+        const auto pattern = xgfs::LongPath(xgfs::Join(path, L"*"));
+        const HANDLE find = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data,
+                                             FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (find == INVALID_HANDLE_VALUE) {
+            const DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND || !xgfs::IsDir(path)) list.error = error;
+        } else {
+            // Core 的 ListDir 只支持整批返回；这里需要逐项取消和分批展示。
+            auto next = Clock::now() + 16ms;
+            do {
+                if (generation != generation_) break;
+                const std::wstring_view name = data.cFileName;
+                if (name == L"." || name == L"..") continue;
+                list.rows.push_back(MakeRow(data));
+                if (Clock::now() >= next) {
+                    Publish(list, generation);
+                    next = Clock::now() + 16ms;
+                }
+            } while (FindNextFileW(find, &data));
+            const DWORD error = GetLastError();
+            FindClose(find);
+            if (generation != generation_) return;
+            if (error != ERROR_NO_MORE_FILES) list.error = error;
+        }
+        std::sort(list.rows.begin(), list.rows.end(), Before);
+        list.complete = true;
+        if (list.error) list.watching = false;
+        Publish(list, generation);
+        if (!list.watching) return;
+
+        while (generation == generation_) {
+            // 仅在队列或系统缓冲溢出时重新建立目录快照。
+            if (watcher.Dropped() || watcher.Overflows()) break;
+            if (!watcher.Running()) {
+                list.watching = false;
+                Publish(list, generation);
+                return;
+            }
+            xgwatch::Event event;
+            if (!watcher.Poll(event, 40)) continue;
+            std::unordered_set<std::wstring> changed;
+            const auto deadline = Clock::now() + 40ms;
+            do {
+                changed.insert(xgfs::FileName(event.path));
+                if (!event.oldPath.empty()) changed.insert(xgfs::FileName(event.oldPath));
+            } while (generation == generation_ && Clock::now() < deadline && watcher.Poll(event, 12));
+            if (generation != generation_) return;
+            ApplyChanges(list, changed);
+            Publish(list, generation);
+        }
+    }
+}
+
+}

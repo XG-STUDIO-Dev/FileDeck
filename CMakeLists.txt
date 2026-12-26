@@ -1,0 +1,69 @@
+cmake_minimum_required(VERSION 3.24)
+project(FileDeck LANGUAGES CXX)
+
+if(NOT WIN32 OR NOT MSVC)
+    message(FATAL_ERROR "FileDeck requires Windows and MSVC.")
+endif()
+set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(XGSTUDIO_ROOT "$ENV{XGSTUDIO_ROOT}" CACHE PATH "Parent directory of the XG Studio repositories")
+set(XG_CORE_DIR "" CACHE PATH "Override the XGStudio-cpp-Core source directory")
+set(XG_UI_PRO_DIR "" CACHE PATH "Override the XGStudio-cpp-UI-Pro source directory")
+if(NOT XG_CORE_DIR)
+    set(XG_CORE_DIR "${XGSTUDIO_ROOT}/XGStudio-cpp-Core")
+endif()
+if(NOT XG_UI_PRO_DIR)
+    set(XG_UI_PRO_DIR "${XGSTUDIO_ROOT}/XGStudio-cpp-UI-Pro")
+endif()
+foreach(dir IN ITEMS XG_CORE_DIR XG_UI_PRO_DIR)
+    if(NOT EXISTS "${${dir}}/CMakeLists.txt")
+        message(FATAL_ERROR "Missing ${${dir}}/CMakeLists.txt. Set -DXGSTUDIO_ROOT=<parent> or -D${dir}=<source>.")
+    endif()
+endforeach()
+
+# modCore 在配置时收集已有目标，必须最后引入。
+foreach(module IN ITEMS Fs Watch Secure Crash System Window Core)
+    string(TOUPPER "${module}" upper)
+    set(XG${upper}_BUILD_DEMO OFF)
+    add_subdirectory("${XG_CORE_DIR}/mod${module}" "deps/core/${module}" EXCLUDE_FROM_ALL)
+endforeach()
+set(XGUI_BUILD_DEMO OFF)
+set(XGUI_BUILD_SHARED OFF)
+set(XGUI_STATIC_RUNTIME OFF)
+add_subdirectory("${XG_UI_PRO_DIR}" deps/ui-pro EXCLUDE_FROM_ALL)
+
+add_library(filedeck_lib STATIC
+    src/main/Diagnostics.cpp
+    src/main/LocalDirectory.cpp
+    src/ui/FileView.cpp)
+target_include_directories(filedeck_lib PUBLIC src)
+target_compile_features(filedeck_lib PUBLIC cxx_std_20)
+target_compile_definitions(filedeck_lib PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(filedeck_lib PUBLIC /utf-8 /permissive- /W4)
+target_link_libraries(filedeck_lib PUBLIC XGCORE::xgcore XGUI::xgui XGUI::fluent2)
+
+add_executable(FileDeck WIN32 src/main/Main.cpp)
+target_link_libraries(FileDeck PRIVATE filedeck_lib)
+set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT FileDeck)
+
+set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
+include(InstallRequiredSystemLibraries)
+if(NOT CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
+    message(FATAL_ERROR "MSVC redistributables missing. Check MSVC_REDIST_DIR.")
+endif()
+add_custom_command(TARGET FileDeck POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS} "$<TARGET_FILE_DIR:FileDeck>"
+    VERBATIM)
+install(TARGETS FileDeck RUNTIME DESTINATION .)
+install(FILES ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS} DESTINATION .)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(FileDeckTests tests/Integration.cpp)
+    target_link_libraries(FileDeckTests PRIVATE filedeck_lib)
+    add_test(NAME core.local COMMAND FileDeckTests local)
+    add_test(NAME ui.offscreen COMMAND FileDeckTests offscreen)
+    add_test(NAME ui.composition COMMAND FileDeckTests composition)
+    set_tests_properties(core.local ui.offscreen ui.composition PROPERTIES TIMEOUT 30)
+endif()
