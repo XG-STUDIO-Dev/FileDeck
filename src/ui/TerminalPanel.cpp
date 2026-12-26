@@ -898,6 +898,7 @@ void TerminalPanel::Paint(xgui::Renderer& renderer, xgui::DrawList& dl) {
 }
 
 void TerminalPanel::SeedOffscreenTest(xgui::Renderer& renderer, const xgui::Rect& r, int lineCount, const std::string& tag) {
+    impl_->process.Stop();
     impl_->rect = r;
     impl_->ComputeMetrics(renderer);
     const auto [gc, gr] = impl_->GridFor(r);
