@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ui/FileView.h"
+#include "ui/TerminalPanel.h"
 
 #include <xgui/components/Button.h>
 #include <xgui/components/Input.h>
@@ -21,7 +22,7 @@ class Workbench {
 public:
     explicit Workbench(std::function<void(std::wstring)> open, std::function<void()> close = {},
                        std::function<void(FileOperationRequest)> operation = {}, std::wstring layoutPath = {},
-                       ShellIcons* icons = nullptr);
+                       ShellIcons* icons = nullptr, std::function<void()> terminalNotify = {});
     ~Workbench();
 
     void SetDark(bool dark);
@@ -56,6 +57,9 @@ public:
     void TogglePanel(std::string_view id);
     void OpenPalette();
     void ClosePalette();
+    TerminalPanel& Terminal() { return terminal_; }
+    bool TerminalFocused() const { return termFocused_; }
+    const xgui::Rect& TerminalRect() const { return terminalRect_; }
 
 private:
     struct GitInfo {
@@ -98,6 +102,8 @@ private:
     void PaintTopBar(xgui::Renderer& renderer);
     void PaintSplitter(xgui::Renderer& renderer, int kind, const xgui::Rect& rect);
     void PaintPalette(xgui::Renderer& renderer);
+    void PaintTerminal(xgui::Renderer& renderer);
+    void PasteClipboardToTerminal();
     void FillOpMenu(xgui::Menu& menu);
     void RefreshPalette();
     int PaletteRowAt(xgui::Point point) const;
@@ -117,6 +123,7 @@ private:
 
     std::function<void(std::wstring)> open_;
     FileView view_;
+    TerminalPanel terminal_;
     xgui::Theme theme_;
     xgui::DrawList draw_;
     xgui::MenuBar opMenu_;
@@ -128,6 +135,8 @@ private:
     xgui::Rect bounds_;
     xgui::Rect topRect_, leftRect_, rightRect_, bottomRect_, viewFrame_, addrRect_;
     xgui::Rect leftSplit_, rightSplit_, bottomSplit_;
+    xgui::Rect terminalRect_;
+    bool termFocused_ = false;
     bool leftShown_ = true, rightShown_ = true, bottomShown_ = true;
     bool layoutDirty_ = true;
     float leftW_ = 208.f, rightW_ = 248.f, bottomH_ = 152.f;

@@ -945,7 +945,13 @@ void TestWorkbench() {
     listing->rows.push_back(std::make_shared<Entry>(L"main.cpp", 100000, false, 133700000000000000ull, FILE_ATTRIBUTE_NORMAL));
     workbench.Show(listing);
     workbench.Draw(renderer, renderer.ClientRect());
+    for (int i = 0; i < 200 && workbench.Terminal().ScreenText().find(L"PS") == std::wstring::npos; ++i) {
+        workbench.Tick(.016f);
+        Sleep(25);
+    }
+    workbench.Draw(renderer, renderer.ClientRect());
     Check(workbench.VisibleRows() == 4 && workbench.LiveRows() > 0, "workbench rows");
+    Check(workbench.Terminal().Started() && workbench.Terminal().Cols() > 20, "workbench terminal started");
     Check(renderer.SavePng(L"workbench-light.png"), "save workbench light");
 
     // 修改时间列排序：左栏 208 + 分隔条 6 → 视图 frame.x = 214，表头 y = 40 + 77
@@ -1000,6 +1006,88 @@ void TestWorkbench() {
     Check(renderer.SavePng(L"workbench-dark.png"), "save workbench dark");
 }
 
+void TestTerminal() {
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(960, 320), "terminal renderer");
+    const auto dir = std::filesystem::temp_directory_path() / L"filedeck-terminal-test";
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+    std::filesystem::create_directories(dir, ignored);
+    std::atomic<int> notified{0};
+    {
+        TerminalPanel panel([&] { ++notified; });
+        panel.SetCwd(dir.wstring());
+        panel.SetRect({0, 0, 952, 292});
+        panel.SetDark(false);
+        panel.SetFocused(true);
+        Check(panel.Start(renderer), "terminal start");
+        const int initialCols = panel.Cols();
+        Check(initialCols > 40 && panel.Rows() > 8, "terminal grid dimensions");
+
+        auto paint = [&] {
+            xgui::DrawList dl;
+            panel.Paint(renderer, dl);
+            renderer.Draw(dl, renderer.ClientRect());
+        };
+        auto pump = [&](auto&& until, int ms) {
+            const auto deadline = GetTickCount64() + static_cast<uint64_t>(ms);
+            while (GetTickCount64() < deadline) {
+                if (panel.Poll()) paint();
+                if (until()) return true;
+                Sleep(20);
+            }
+            return until();
+        };
+        auto occurrences = [&](const std::wstring& needle) {
+            const std::wstring text = panel.ScreenText();
+            int count = 0;
+            for (size_t pos = text.find(needle); pos != std::wstring::npos; pos = text.find(needle, pos + needle.size())) ++count;
+            return count;
+        };
+
+        Check(pump([&] { return panel.ScreenText().find(L"PS") != std::wstring::npos; }, 20000), "powershell prompt");
+        for (wchar_t ch : std::wstring(L"Write-Output filedeck-ok")) panel.Char(ch);
+        panel.Char(L'\r');
+        Check(pump([&] { return occurrences(L"filedeck-ok") >= 2; }, 20000), "terminal command output");
+        paint();
+        Check(renderer.SavePng(L"terminal-light.png"), "save terminal light");
+
+        panel.KeyDown(VK_UP, 0);
+        panel.Char(L'\r');
+        Check(pump([&] { return occurrences(L"filedeck-ok") >= 4; }, 20000), "terminal history recall");
+        Check(notified.load() > 0, "terminal notify");
+
+        panel.SetRect({0, 0, 500, 200});
+        Check(panel.Cols() < initialCols, "terminal grid shrinks with panel");
+        Sleep(120);
+        for (wchar_t ch : std::wstring(L"1..30 | % { \"line $_\" }")) panel.Char(ch);
+        panel.Char(L'\r');
+        Check(pump([&] { return occurrences(L"line 30") >= 1; }, 20000), "terminal scrollback output");
+        Check(pump([&] { return panel.ScrollOffset() == 0; }, 1000), "terminal at bottom");
+        panel.Wheel(4.f);
+        Check(panel.ScrollOffset() > 0, "terminal wheel scrollback");
+        paint();
+        Check(renderer.SavePng(L"terminal-scroll.png"), "save terminal scrollback");
+
+        panel.SetDark(true);
+        panel.Wheel(-40.f);
+        panel.SetRect({0, 0, 952, 292});
+        Check(pump([&] { return panel.Running(); }, 300), "terminal still running");
+        for (wchar_t ch : std::wstring(L"cls")) panel.Char(ch);
+        panel.Char(L'\r');
+        Check(pump([&] { return occurrences(L"PS") >= 1 && occurrences(L"line 30") == 0; }, 10000), "terminal cls");
+        paint();
+        Check(renderer.SavePng(L"terminal-dark.png"), "save terminal dark");
+
+        for (wchar_t ch : std::wstring(L"exit")) panel.Char(ch);
+        panel.Char(L'\r');
+        Check(pump([&] { return !panel.Running(); }, 10000), "terminal exits");
+        Check(panel.StatusText().find(L"已退出") != std::wstring::npos, "terminal exit status");
+        paint();
+    }
+    std::filesystem::remove_all(dir, ignored);
+}
+
 void TestComposition() {
     HWND hwnd = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 640, 480,
                                 nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -1032,6 +1120,7 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "offscreen") TestOffscreen();
         else if (std::string_view(argv[1]) == "workbench") TestWorkbench();
         else if (std::string_view(argv[1]) == "icons") TestIcons();
+        else if (std::string_view(argv[1]) == "terminal") TestTerminal();
         else if (std::string_view(argv[1]) == "composition") TestComposition();
         else result = 1;
     } catch (const std::exception& ex) {

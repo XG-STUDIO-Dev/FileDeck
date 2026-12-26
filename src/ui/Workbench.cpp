@@ -175,9 +175,11 @@ std::wstring Trim(const std::wstring& text) {
 }
 
 Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void()> close,
-                     std::function<void(FileOperationRequest)> operation, std::wstring layoutPath, ShellIcons* icons)
+                     std::function<void(FileOperationRequest)> operation, std::wstring layoutPath, ShellIcons* icons,
+                     std::function<void()> terminalNotify)
     : open_(std::move(open)),
-      view_([this](std::wstring path) { if (open_) open_(std::move(path)); }, std::move(close), std::move(operation), icons) {
+      view_([this](std::wstring path) { if (open_) open_(std::move(path)); }, std::move(close), std::move(operation), icons),
+      terminal_(std::move(terminalNotify)) {
     for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.tabs", "panel.quick",
                            "panel.favorites", "panel.pc", "panel.network", "panel.terminal"})
         panels_[id] = true;
@@ -230,6 +232,7 @@ void Workbench::SetDark(bool dark) {
     else ApplyFluent2(theme_);
     theme_.SetDark(dark);
     view_.SetDark(dark);
+    terminal_.SetDark(dark);
     for (auto* control : controls_) control->InvalidateStyle();
     layoutDirty_ = true;
 }
@@ -247,6 +250,10 @@ bool Workbench::PanelVisible(std::string_view id) const {
 void Workbench::TogglePanel(std::string_view id) {
     const std::string key(id);
     panels_[key] = !PanelVisible(id);
+    if (key == "panel.terminal" && !panels_[key]) {
+        termFocused_ = false;
+        terminal_.SetFocused(false);
+    }
     SaveLayout();
     layoutDirty_ = true;
 }
@@ -257,6 +264,7 @@ void Workbench::UpdatePath() {
     const std::wstring& path = current->path;
     if (path == lastPath_) return;
     lastPath_ = path;
+    terminal_.SetCwd(path);
     const auto it = std::find(tabs_.begin(), tabs_.end(), path);
     if (it != tabs_.end()) tabs_.erase(it);
     tabs_.insert(tabs_.begin(), path);
@@ -482,6 +490,14 @@ void Workbench::Layout(Renderer& renderer) {
     rightSplit_ = rightShown_ ? Rect{rightEdge, client.y + topH, kSideBand, midH} : Rect{};
     bottomSplit_ = bottomShown_ ? Rect{client.x, client.y + topH + midH, w, kSideBand} : Rect{};
     bottomRect_ = bottomShown_ ? Rect{client.x, client.y + topH + midH + kSideBand, w, bottomH_} : Rect{};
+    if (bottomShown_) {
+        terminalRect_ = {bottomRect_.x + 4, bottomRect_.y + kSectionH, std::max(0.f, bottomRect_.w - 8.f),
+                         std::max(0.f, bottomRect_.h - kSectionH - 4.f)};
+        terminal_.SetRect(terminalRect_);
+    } else {
+        terminalRect_ = {};
+        terminal_.SetRect({});
+    }
 
     auto arrange = [&](Control& control, Rect box) {
         control.Style();
@@ -669,17 +685,7 @@ void Workbench::BuildPanels() {
     if (bottomShown_) {
         const float x = bottomRect_.x + 10, w = bottomRect_.w - 20, bottom = bottomRect_.B();
         float y = bottomRect_.y + 4;
-        if (addSection(y, x, w, bottom, "panel.terminal", L"终端", true)) {
-            PanelRow prompt;
-            prompt.type = PanelRow::Info;
-            prompt.accent = true;
-            prompt.text = lastPath_.empty() ? L"PS>" : L"PS " + lastPath_ + L">";
-            addRow(y, x + 4, w - 8, bottom, prompt);
-            PanelRow note;
-            note.type = PanelRow::Info;
-            note.text = L"终端尚未接入，后续接入 ConPTY 后在此运行命令。";
-            addRow(y, x + 4, w - 8, bottom, note);
-        }
+        addSection(y, x, w, bottom, "panel.terminal", L"终端", true);
     }
 }
 
@@ -887,6 +893,10 @@ void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
         ClosePalette();
         return;
     }
+    if (termFocused_ && !terminalRect_.Contains(point)) {
+        termFocused_ = false;
+        terminal_.SetFocused(false);
+    }
     if (const int kind = HitSplitter(point)) {
         dragKind_ = kind;
         dragStartX_ = point.x;
@@ -899,6 +909,13 @@ void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
         pressedRow_ = true;
         pressedRowData_ = *row;
         pressedRowPoint_ = point;
+        layoutDirty_ = true;
+        return;
+    }
+    if (bottomShown_ && terminalRect_.Contains(point)) {
+        if (terminal_.Started() && !terminal_.Running()) terminal_.Restart();
+        termFocused_ = true;
+        terminal_.SetFocused(true);
         layoutDirty_ = true;
         return;
     }
@@ -978,11 +995,14 @@ bool Workbench::ContextMenu(std::optional<xgui::Point> point) {
 
 void Workbench::Blur() {
     if (paletteOpen_) ClosePalette();
+    termFocused_ = false;
+    terminal_.SetFocused(false);
     view_.Blur();
 }
 
 bool Workbench::Wheel(xgui::Point point, float steps) {
     if (paletteOpen_) return true;
+    if (bottomShown_ && terminalRect_.Contains(point)) return terminal_.Wheel(steps);
     if (leftRect_.Contains(point) || rightRect_.Contains(point) || bottomRect_.Contains(point)) return true;
     return view_.Wheel(point, steps);
 }
@@ -992,6 +1012,7 @@ int Workbench::Cursor() const {
     if (paletteOpen_) return paletteInputRect_.Contains(mouse_) ? 2 : 0;
     if (hoverCtl_) return hoverCtl_->CursorKind();
     if (viewFrame_.Contains(mouse_)) return view_.Cursor();
+    if (bottomShown_ && terminalRect_.Contains(mouse_)) return 2;
     return hotKey_.empty() ? 0 : 1;
 }
 
@@ -1021,6 +1042,14 @@ bool Workbench::KeyDown(int key, int modifiers) {
         OpenPalette();
         return true;
     }
+    if (termFocused_ && bottomShown_) {
+        if (key == 'V' && (modifiers & (shortcut::Ctrl | shortcut::Shift | shortcut::Alt)) == shortcut::Ctrl) {
+            PasteClipboardToTerminal();
+            return true;
+        }
+        terminal_.KeyDown(key, modifiers);
+        return true;
+    }
     return view_.KeyDown(key, modifiers);
 }
 
@@ -1030,7 +1059,25 @@ void Workbench::Char(wchar_t ch) {
         layoutDirty_ = true;
         return;
     }
+    if (termFocused_ && bottomShown_) {
+        terminal_.Char(ch);
+        return;
+    }
     view_.Char(ch);
+}
+
+void Workbench::PasteClipboardToTerminal() {
+    std::wstring text;
+    if (OpenClipboard(nullptr)) {
+        if (HANDLE data = GetClipboardData(CF_UNICODETEXT); data) {
+            if (const auto* ptr = static_cast<const wchar_t*>(GlobalLock(data))) {
+                text = ptr;
+                GlobalUnlock(data);
+            }
+        }
+        CloseClipboard();
+    }
+    if (!text.empty()) terminal_.Paste(text);
 }
 
 xgui::Input* Workbench::FocusedInput() {
@@ -1045,6 +1092,7 @@ xgui::Rect Workbench::Tick(float seconds) {
         if (control->Tick(seconds) || animated) dirty = dirty.Union(control->Bounds().Inflate(3));
     }
     SyncGit();
+    if (terminal_.Poll() && bottomShown_) dirty = dirty.Union(bottomRect_);
     if (layoutDirty_) dirty = bounds_;
     return dirty;
 }
@@ -1074,6 +1122,7 @@ void Workbench::Paint(Renderer& renderer) {
     if (rightShown_) draw_.FillRect(rightSplit_, base);
     for (const auto& section : sections_) PaintSectionTitle(renderer, section);
     for (const auto& row : rows_) PaintRow(renderer, row);
+    if (bottomShown_) PaintTerminal(renderer);
     if (bottomShown_) {
         const float y = bottomSplit_.y + kSideBand * .5f;
         draw_.FillRect({bottomSplit_.x, y, bottomSplit_.w, 1}, base);
@@ -1106,6 +1155,21 @@ void Workbench::PaintTopBar(Renderer& renderer) {
             draw_.Text(id, {addrRect_.x + 10, addrRect_.y + 6, maxWidth, 18}, text);
         }
     }
+}
+
+void Workbench::PaintTerminal(Renderer& renderer) {
+    if (terminalRect_.Empty()) return;
+    terminal_.Paint(renderer, draw_);
+    const std::wstring status = terminal_.StatusText();
+    if (status.empty()) return;
+    TextSpec spec;
+    spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+    spec.size = 11;
+    spec.align = 2;
+    spec.ellipsis = true;
+    const float maxW = std::min(420.f, std::max(60.f, bottomRect_.w * .45f));
+    const auto id = renderer.AddText(status, spec, maxW);
+    draw_.Text(id, {bottomRect_.R() - 34 - maxW, bottomRect_.y + 5, maxW, 18}, theme_.ColorOf("text.tertiary", Color{}));
 }
 
 void Workbench::PaintSectionTitle(Renderer& renderer, const PanelSection& section) {

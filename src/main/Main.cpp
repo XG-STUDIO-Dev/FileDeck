@@ -20,6 +20,7 @@ constexpr UINT listingReady = WM_APP + 1;
 constexpr UINT operationReady = WM_APP + 2;
 constexpr UINT menuReady = WM_APP + 3;
 constexpr UINT iconsReady = WM_APP + 4;
+constexpr UINT terminalReady = WM_APP + 5;
 
 int KeyModifiers() {
     int modifiers = 0;
@@ -49,7 +50,7 @@ public:
                 [this](filedeck::FileOperationRequest request) {
                     operations_.Enqueue(std::move(request));
                 },
-                {}, &icons_) {
+                {}, &icons_, [hwnd] { PostMessageW(hwnd, terminalReady, 0, 0); }) {
         view_.SetShellMenu([this](filedeck::ShellRequest request) {
             request.shift = GetKeyState(VK_SHIFT) < 0;
             request.ctrl = GetKeyState(VK_CONTROL) < 0;
@@ -107,6 +108,9 @@ public:
             return 0;
         case iconsReady:
             InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        case terminalReady:
+            if (auto dirty = view_.Tick(0.f); !dirty.Empty()) Invalidate(dirty);
             return 0;
         case listingReady:
             if (auto snapshot = directory_.Take()) {

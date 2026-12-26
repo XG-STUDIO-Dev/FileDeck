@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FileDeck LANGUAGES CXX)
+project(FileDeck LANGUAGES C CXX)
 
 if(NOT WIN32 OR NOT MSVC)
     message(FATAL_ERROR "FileDeck requires Windows and MSVC.")
@@ -33,20 +33,40 @@ set(XGUI_BUILD_SHARED OFF)
 set(XGUI_STATIC_RUNTIME OFF)
 add_subdirectory("${XG_UI_PRO_DIR}" deps/ui-pro EXCLUDE_FROM_ALL)
 
+set(FILEDECK_VTERM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/neovim/libvterm")
+add_library(filedeck_vterm STATIC
+    "${FILEDECK_VTERM_DIR}/src/encoding.c"
+    "${FILEDECK_VTERM_DIR}/src/keyboard.c"
+    "${FILEDECK_VTERM_DIR}/src/mouse.c"
+    "${FILEDECK_VTERM_DIR}/src/parser.c"
+    "${FILEDECK_VTERM_DIR}/src/pen.c"
+    "${FILEDECK_VTERM_DIR}/src/screen.c"
+    "${FILEDECK_VTERM_DIR}/src/state.c"
+    "${FILEDECK_VTERM_DIR}/src/unicode.c"
+    "${FILEDECK_VTERM_DIR}/src/vterm.c")
+target_include_directories(filedeck_vterm PUBLIC "${FILEDECK_VTERM_DIR}/include" PRIVATE "${FILEDECK_VTERM_DIR}/src")
+target_compile_definitions(filedeck_vterm PRIVATE _CRT_SECURE_NO_WARNINGS)
+set_target_properties(filedeck_vterm PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF)
+if(MSVC)
+    target_compile_options(filedeck_vterm PRIVATE /W0)
+endif()
+
 add_library(filedeck_lib STATIC
     src/main/Diagnostics.cpp
     src/main/FileOperations.cpp
     src/main/LocalDirectory.cpp
     src/main/ShellIcons.cpp
     src/main/ShellMenu.cpp
+    src/main/TerminalProcess.cpp
     src/ui/FileMenu.cpp
     src/ui/FileView.cpp
+    src/ui/TerminalPanel.cpp
     src/ui/Workbench.cpp)
 target_include_directories(filedeck_lib PUBLIC src)
 target_compile_features(filedeck_lib PUBLIC cxx_std_20)
 target_compile_definitions(filedeck_lib PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(filedeck_lib PUBLIC /utf-8 /permissive- /W4)
-target_link_libraries(filedeck_lib PUBLIC XGCORE::xgcore XGUI::xgui XGUI::fluent2 shell32 ole32)
+target_link_libraries(filedeck_lib PUBLIC XGCORE::xgcore XGUI::xgui XGUI::fluent2 shell32 ole32 PRIVATE filedeck_vterm)
 
 add_executable(FileDeck WIN32 src/main/Main.cpp)
 target_link_libraries(FileDeck PRIVATE filedeck_lib imm32)
@@ -78,6 +98,8 @@ if(BUILD_TESTING)
     add_test(NAME ui.workbench COMMAND FileDeckTests workbench)
     add_test(NAME ui.icons COMMAND FileDeckTests icons)
     add_test(NAME ui.composition COMMAND FileDeckTests composition)
+    add_test(NAME ui.terminal COMMAND FileDeckTests terminal)
     set_tests_properties(core.local core.operations core.shellmenu ui.navigation ui.operations ui.context
                          ui.marquee ui.offscreen ui.workbench ui.icons ui.composition PROPERTIES TIMEOUT 30)
+    set_tests_properties(ui.terminal PROPERTIES TIMEOUT 90)
 endif()
