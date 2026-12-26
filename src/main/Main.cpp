@@ -1,4 +1,5 @@
 #include "main/Diagnostics.h"
+#include "main/FileOperations.h"
 #include "main/LocalDirectory.h"
 #include "ui/FileView.h"
 
@@ -15,6 +16,7 @@
 namespace {
 
 constexpr UINT listingReady = WM_APP + 1;
+constexpr UINT operationReady = WM_APP + 2;
 
 int KeyModifiers() {
     int modifiers = 0;
@@ -36,8 +38,12 @@ class Window {
 public:
     explicit Window(HWND hwnd)
         : hwnd_(hwnd), directory_([hwnd] { PostMessageW(hwnd, listingReady, 0, 0); }),
+          operations_([hwnd] { PostMessageW(hwnd, operationReady, 0, 0); }, hwnd),
           view_([this](std::wstring path) { directory_.Open(std::move(path)); },
-                [hwnd] { DestroyWindow(hwnd); }) {}
+                [hwnd] { DestroyWindow(hwnd); },
+                [this](filedeck::FileOperationRequest request) {
+                    operations_.Enqueue(std::move(request));
+                }) {}
 
     bool Init() {
         if (!renderer_->InitWindow(hwnd_, true)) {
@@ -80,7 +86,13 @@ public:
             if (auto snapshot = directory_.Take()) {
                 view_.Show(std::move(snapshot));
                 InvalidateRect(hwnd_, nullptr, FALSE);
+                if (view_.FocusedInput()) Animate();
             }
+            return 0;
+        case operationReady:
+            for (const auto& result : operations_.Take()) view_.OperationFinished(result);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            Animate();
             return 0;
         case WM_THEMECHANGED:
         case WM_SETTINGCHANGE:
@@ -137,7 +149,7 @@ public:
         case WM_MOUSEMOVE: {
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd_, 0};
             TrackMouseEvent(&track);
-            if (xgui::PopupHost::Instance().PointerMove(p)) {
+            if (xgui::PopupHost::Instance().PointerMove(p) || xgui::PopupHost::Instance().ModalBlocking()) {
                 Animate();
                 return 0;
             }
@@ -155,6 +167,17 @@ public:
             view_.Move({-1, -1});
             Animate();
             return 0;
+        case WM_CONTEXTMENU: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (pt.x == -1 && pt.y == -1) {
+                if (!view_.ContextMenu()) break;
+            } else {
+                ScreenToClient(hwnd_, &pt);
+                if (!view_.ContextMenu(xgui::Point{pt.x / scale, pt.y / scale})) break;
+            }
+            Animate();
+            return 0;
+        }
         case WM_LBUTTONDBLCLK:
         case WM_LBUTTONDOWN:
             SetFocus(hwnd_);
@@ -187,7 +210,8 @@ public:
             ScreenToClient(hwnd_, &pt);
             const xgui::Point point{pt.x / scale, pt.y / scale};
             if (xgui::PopupHost::Instance().Wheel(point, GET_WHEEL_DELTA_WPARAM(wp) / 120.f) ||
-                view_.Wheel(point, GET_WHEEL_DELTA_WPARAM(wp) / 120.f))
+                (!xgui::PopupHost::Instance().ModalBlocking() &&
+                 view_.Wheel(point, GET_WHEEL_DELTA_WPARAM(wp) / 120.f)))
                 Animate();
             return 0;
         }
@@ -263,6 +287,7 @@ private:
 
     HWND hwnd_;
     filedeck::LocalDirectory directory_;
+    filedeck::FileOperationQueue operations_;
     filedeck::FileView view_;
     std::unique_ptr<xgui::Renderer> renderer_ = std::make_unique<xgui::Renderer>();
     UINT timerMs_ = 0;

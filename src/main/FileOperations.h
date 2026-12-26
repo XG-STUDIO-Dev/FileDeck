@@ -1,0 +1,60 @@
+#pragma once
+
+#include <windows.h>
+
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+
+namespace filedeck {
+
+bool IsValidFileName(std::wstring_view name);
+
+enum class FileOperationKind {
+    Open,
+    Rename,
+    Recycle,
+    NewFolder,
+};
+
+struct FileOperationRequest {
+    FileOperationKind kind;
+    std::wstring directory;
+    std::wstring name;
+    std::wstring newName;
+};
+
+struct FileOperationResult {
+    FileOperationRequest request;
+    std::wstring error;
+};
+
+class FileOperationQueue {
+public:
+    explicit FileOperationQueue(std::function<void()> notify, HWND owner = nullptr);
+    ~FileOperationQueue();
+
+    FileOperationQueue(const FileOperationQueue&) = delete;
+    FileOperationQueue& operator=(const FileOperationQueue&) = delete;
+
+    void Enqueue(FileOperationRequest request);
+    std::deque<FileOperationResult> Take();
+
+private:
+    void Run();
+
+    std::function<void()> notify_;
+    HWND owner_;
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    std::deque<FileOperationRequest> queue_;
+    std::deque<FileOperationResult> results_;
+    bool closing_ = false;
+    std::thread worker_;
+};
+
+} // namespace filedeck

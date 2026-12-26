@@ -1,16 +1,21 @@
 #pragma once
 
 #include "main/LocalDirectory.h"
+#include "main/FileOperations.h"
 #include "ui/ActionRegistry.h"
 
 #include <xgui/components/BreadcrumbBar.h>
 #include <xgui/components/Button.h>
+#include <xgui/components/Dialog.h>
 #include <xgui/components/Input.h>
+#include <xgui/components/Menu.h>
 #include <xgui/components/MenuBar.h>
 #include <xgui/components/ScrollView.h>
 #include <xgui/components/VirtualList.h>
 
 #include <array>
+#include <memory>
+#include <optional>
 
 namespace filedeck {
 
@@ -21,7 +26,8 @@ public:
         Size,
     };
 
-    explicit FileView(std::function<void(std::wstring)> open, std::function<void()> close = {});
+    explicit FileView(std::function<void(std::wstring)> open, std::function<void()> close = {},
+                      std::function<void(FileOperationRequest)> operation = {});
     void SetDark(bool dark);
     void Show(Snapshot snapshot);
     void SetFilter(std::wstring filter);
@@ -34,7 +40,9 @@ public:
     void Move(xgui::Point point);
     void Press(xgui::Point point, bool doubleClick);
     void Release(xgui::Point point);
+    bool ContextMenu(std::optional<xgui::Point> point = {});
     void Blur();
+    void OperationFinished(const FileOperationResult& result);
     bool Wheel(xgui::Point point, float steps);
     int Cursor() const;
     int OpenMenuIndex() const { return menuBar_.OpenIndex(); }
@@ -43,6 +51,7 @@ public:
     int LiveRows() const { return list_->LiveRows(); }
     int VisibleRows() const { return static_cast<int>(visible_.size()); }
     Row VisibleRow(int index) const;
+    const std::wstring& OperationStatus() const { return operationStatus_; }
 
 private:
     class ToolbarInput final : public xgui::Input {
@@ -55,10 +64,19 @@ private:
         uint32_t epoch_ = 0;
     };
 
+    void AddMenu(std::string_view id, std::vector<std::string_view> commands);
+    void FillMenu(xgui::Menu& menu, const std::vector<std::string_view>& commands);
     void Navigate(std::wstring path, int historyTarget = -1);
     void Visit(const std::wstring& path);
     void EditAddress();
     void SubmitAddress();
+    void BeginRename();
+    void SubmitRename();
+    void ConfirmDelete();
+    bool CanOperate() const;
+    void StartOperation(FileOperationRequest request, std::wstring status);
+    void SelectResult();
+    void RevealSelection();
     void FocusInput(xgui::Input& input, bool selectAll);
     bool IsVisible(const xgui::Control* control) const;
     void RebuildRows();
@@ -69,6 +87,7 @@ private:
 
     std::function<void(std::wstring)> open_;
     std::function<void()> close_;
+    std::function<void(FileOperationRequest)> operation_;
     Snapshot current_;
     std::vector<Row> visible_;
     std::vector<std::wstring> paths_;
@@ -80,9 +99,19 @@ private:
     xgui::DrawList draw_;
     xgui::Button back_, forward_, up_, refresh_, sortName_, sortSize_;
     xgui::MenuBar menuBar_;
+    std::unique_ptr<xgui::Menu> contextMenu_;
     xgui::BreadcrumbBar crumbs_;
-    ToolbarInput address_, filter_;
+    ToolbarInput address_, filter_, rename_;
     xgui::ScrollView scroll_;
+    xgui::Dialog deleteDialog_;
+    std::wstring operationStatus_;
+    std::wstring selectName_;
+    enum class FollowUp { None, Select, Edit };
+    FollowUp followUp_ = FollowUp::None;
+    bool navigating_ = false;
+    bool operationPending_ = false;
+    bool revealSelection_ = false;
+    bool icons_ = false;
     xgui::VirtualList* list_;
     std::array<xgui::Control*, 11> controls_{
         &menuBar_, &back_, &forward_, &up_, &refresh_, &crumbs_, &address_, &filter_, &sortName_, &sortSize_, &scroll_};

@@ -23,7 +23,7 @@ foreach(dir IN ITEMS XG_CORE_DIR XG_UI_PRO_DIR)
 endforeach()
 
 # modCore 在配置时收集已有目标，必须最后引入。
-foreach(module IN ITEMS Fs Watch Secure Crash System Window Core)
+foreach(module IN ITEMS Fs Watch Secure Crash System Window Shell Core)
     string(TOUPPER "${module}" upper)
     set(XG${upper}_BUILD_DEMO OFF)
     add_subdirectory("${XG_CORE_DIR}/mod${module}" "deps/core/${module}" EXCLUDE_FROM_ALL)
@@ -35,6 +35,7 @@ add_subdirectory("${XG_UI_PRO_DIR}" deps/ui-pro EXCLUDE_FROM_ALL)
 
 add_library(filedeck_lib STATIC
     src/main/Diagnostics.cpp
+    src/main/FileOperations.cpp
     src/main/LocalDirectory.cpp
     src/ui/FileView.cpp)
 target_include_directories(filedeck_lib PUBLIC src)
@@ -63,8 +64,11 @@ if(BUILD_TESTING)
     add_executable(FileDeckTests tests/Integration.cpp)
     target_link_libraries(FileDeckTests PRIVATE filedeck_lib)
     add_test(NAME core.local COMMAND FileDeckTests local)
+    add_test(NAME core.operations COMMAND FileDeckTests operations)
     add_test(NAME ui.navigation COMMAND FileDeckTests navigation)
+    add_test(NAME ui.operations COMMAND FileDeckTests editing)
     add_test(NAME ui.offscreen COMMAND FileDeckTests offscreen)
     add_test(NAME ui.composition COMMAND FileDeckTests composition)
-    set_tests_properties(core.local ui.navigation ui.offscreen ui.composition PROPERTIES TIMEOUT 30)
+    set_tests_properties(core.local core.operations ui.navigation ui.operations ui.offscreen ui.composition
+                         PROPERTIES TIMEOUT 30)
 endif()

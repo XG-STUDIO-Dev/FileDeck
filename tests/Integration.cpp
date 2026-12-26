@@ -1,4 +1,5 @@
 #include "main/Diagnostics.h"
+#include "main/FileOperations.h"
 #include "main/LocalDirectory.h"
 #include "ui/FileView.h"
 
@@ -22,7 +23,7 @@ void Check(bool ok, const char* message) {
 
 void TestLocal() {
     const auto modules = xgcore::Modules();
-    for (const auto* name : {"xgfs", "xgwatch", "xgsecure", "xgcrash", "xgsystem", "xgwindow"}) {
+    for (const auto* name : {"xgfs", "xgwatch", "xgsecure", "xgcrash", "xgsystem", "xgwindow", "xgshell"}) {
         Check(std::find(modules.begin(), modules.end(), name) != modules.end(), name);
     }
     std::wstring dir;
@@ -70,6 +71,64 @@ void TestLocal() {
     provider.Open(dir);
     provider.Open(xgfs::Join(dir, L"dumps"));
     waitFor([](const Listing& list) { return !list.error && list.rows.empty() && list.path.ends_with(L"\\dumps"); });
+}
+
+void TestOperations() {
+    for (auto name : {L"", L".", L"..", L"a\\b", L"../b", L"D:foo", L"f:stream", L"a*", L"\t",
+                      L"foo.", L"foo ", L"CON.txt", L"nul", L"Aux .txt", L"lpt1", L"COM².log"})
+        Check(!IsValidFileName(name), "invalid Windows name");
+    Check(!IsValidFileName(std::wstring_view(L"a\0b", 3)) && !IsValidFileName(std::wstring(256, L'a')), "name limits");
+    Check(IsValidFileName(L".git") && IsValidFileName(L"文件 夹") && IsValidFileName(L"compare.txt"), "legal names");
+
+    std::wstring dir;
+    Check(xgfs::CreateTempDir(L".", dir), "create operations directory");
+    struct Cleanup {
+        std::wstring path;
+        ~Cleanup() { xgfs::Remove(path, true); }
+    } cleanup{dir};
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::thread::id worker;
+    FileOperationQueue queue([&] {
+        std::lock_guard lock(mutex);
+        worker = std::this_thread::get_id();
+        ready.notify_one();
+    });
+    auto run = [&](FileOperationKind kind, std::wstring name = {}, std::wstring target = {}) {
+        queue.Enqueue({kind, dir, std::move(name), std::move(target)});
+        std::unique_lock lock(mutex);
+        Check(ready.wait_for(lock, 5s, [&] { return worker != std::thread::id{}; }), "operation timeout");
+        Check(worker != std::this_thread::get_id(), "operation must run in background");
+        worker = {};
+        auto results = queue.Take();
+        Check(results.size() == 1 && results.front().request.kind == kind && queue.Take().empty(), "take once");
+        return std::move(results.front());
+    };
+    using enum FileOperationKind;
+    Check(xgfs::WriteFile(xgfs::Join(dir, L"新建文件夹"), "existing"), "occupy folder name");
+    auto folder = run(NewFolder);
+    Check(folder.error.empty() && folder.request.newName == L"新建文件夹 (2)" &&
+          xgfs::IsDir(xgfs::Join(dir, folder.request.newName)), "avoid existing file");
+    auto second = run(NewFolder);
+    Check(second.error.empty() && second.request.newName == L"新建文件夹 (3)", "avoid existing folder");
+    Check(run(Rename, folder.request.newName, L"项目").error.empty() &&
+          xgfs::IsDir(xgfs::Join(dir, L"项目")), "shell rename directory");
+    const auto source = xgfs::Join(dir, L"source.txt");
+    Check(xgfs::WriteFile(source, "content"), "create rename source");
+    Check(!run(Rename, L"source.txt", L"..\\escape.txt").error.empty(), "reject path as name");
+    Check(!run(Rename, L"source.txt", L"新建文件夹").error.empty(), "reject collision");
+    std::string data;
+    Check(xgfs::ReadFile(xgfs::Join(dir, L"新建文件夹"), data) && data == "existing", "preserve collision");
+    Check(run(Rename, L"source.txt", L"笔记.txt").error.empty() && !xgfs::Exists(source) &&
+          xgfs::ReadFile(xgfs::Join(dir, L"笔记.txt"), data) && data == "content", "shell rename file");
+    Check(run(Rename, L"笔记.txt", L"笔记.TXT").error.empty(), "case-only rename");
+    WIN32_FIND_DATAW file{};
+    const auto find = FindFirstFileW(xgfs::Join(dir, L"笔记.TXT").c_str(), &file);
+    Check(find != INVALID_HANDLE_VALUE, "renamed file exists");
+    FindClose(find);
+    Check(std::wstring_view(file.cFileName) == L"笔记.TXT", "case changed on disk");
+    Check(!run(Recycle, L"..").error.empty() && !run(Recycle, L"missing.txt").error.empty(), "reject invalid recycle");
+    Check(!run(Rename, L"missing.txt", L"new.txt").error.empty(), "missing source");
 }
 
 void CheckTheme(xgui::Renderer& renderer, bool dark) {
@@ -190,6 +249,141 @@ void TestNavigation() {
     Check(!view.FocusedInput() && opened.empty(), "blur cancels address");
 }
 
+void TestEditing() {
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(840, 520), "editing renderer");
+    auto& popups = xgui::PopupHost::Instance();
+    popups.Attach(&renderer, renderer.ClientRect());
+    const std::wstring path = L"C:\\Projects\\Anvil";
+    std::vector<std::wstring> opened;
+    std::vector<FileOperationRequest> requests;
+    FileView view([&](std::wstring p) { opened.push_back(std::move(p)); }, {},
+                  [&](FileOperationRequest request) { requests.push_back(std::move(request)); });
+    auto show = [&](std::wstring file, std::wstring folder = {}, bool watching = true) {
+        auto list = std::make_shared<Listing>();
+        list->path = path;
+        list->complete = true;
+        list->watching = watching;
+        if (!file.empty()) list->rows.push_back(std::make_shared<Entry>(file, 7, false));
+        if (!folder.empty()) list->rows.push_back(std::make_shared<Entry>(folder, 0, true));
+        view.Show(list);
+        view.Draw(renderer, renderer.ClientRect());
+    };
+    auto finish = [&](std::wstring name = {}, std::wstring error = {}) {
+        Check(requests.size() == 1, "one operation per action");
+        auto request = std::move(requests.front());
+        requests.clear();
+        if (!name.empty()) request.newName = std::move(name);
+        view.OperationFinished({std::move(request), std::move(error)});
+    };
+    using enum FileOperationKind;
+    constexpr int newFolderKeys = shortcut::Ctrl | shortcut::Shift;
+    Check(!view.KeyDown('N', newFolderKeys), "no creation before listing");
+    show(L"notes.txt");
+    Check(!view.KeyDown(VK_F2) && !view.KeyDown(VK_DELETE), "no selection");
+    view.Press({80, 125}, true);
+    view.Release({80, 125});
+    Check(requests.size() == 1 && requests[0].kind == Open && requests[0].directory == path &&
+          requests[0].name == L"notes.txt" && opened.empty(), "double click file");
+    finish();
+    Check(view.KeyDown(VK_RETURN) && requests.size() == 1 && requests[0].kind == Open, "enter opens file");
+    finish({}, L"打开失败");
+    Check(view.OperationStatus() == L"打开失败" && opened.empty(), "open failure");
+
+    show(L"notes.txt", L"assets");
+    Check(view.ContextMenu(xgui::Point{80, 125}) && popups.Key(VK_DOWN) && popups.Key(VK_RETURN) &&
+          opened.size() == 1 && opened.back() == path + L"\\assets", "right click selects clicked folder");
+    opened.clear();
+    popups.Tick(.25f);
+    show(L"notes.txt", L"assets");
+    Check(view.ContextMenu(xgui::Point{80, 160}), "file context menu");
+    popups.Tick(.25f);
+    view.Draw(renderer, renderer.ClientRect());
+    Check(renderer.SavePng(L"context.png"), "save context menu preview");
+    Check(popups.Key(VK_DOWN) && popups.Key(VK_DOWN) && popups.Key(VK_RETURN) &&
+          view.FocusedInput() && view.FocusedInput()->Text() == L"notes.txt", "context menu invokes rename");
+    popups.Tick(.25f);
+    view.KeyDown(VK_ESCAPE);
+    Check(view.ContextMenu() && popups.Key(VK_UP) && popups.Key(VK_RETURN) &&
+          popups.ModalBlocking() && requests.empty(), "keyboard context menu asks before recycling");
+    Check(view.ContextMenu(xgui::Point{80, 125}) && popups.ModalBlocking(), "modal blocks context menu");
+    popups.Key(VK_ESCAPE);
+    popups.Tick(.25f);
+    Check(view.ContextMenu(xgui::Point{80, 280}) && popups.Key(VK_DOWN) && popups.Key(VK_RETURN) &&
+          requests.size() == 1 && requests[0].kind == NewFolder, "blank area menu creates folder");
+    finish({}, L"没有操作权限");
+    popups.Tick(.25f);
+    show(L"notes.txt");
+    Check(!view.KeyDown(VK_DELETE) && view.KeyDown(VK_DOWN), "blank click clears selection");
+    Check(view.KeyDown(VK_F2) && view.FocusedInput() && view.FocusedInput()->SelEnd() == 5, "select stem");
+    view.Tick(.25f);
+    view.Draw(renderer, renderer.ClientRect());
+    Check(view.HitTest({80, 125}) == view.FocusedInput(), "inline editor covers selected row");
+    Check(renderer.SavePng(L"rename.png"), "save rename preview");
+    view.Char(L'新');
+    Check(view.FocusedInput()->Text() == L"新.txt", "preserve extension");
+    view.KeyDown(VK_ESCAPE);
+    Check(!view.FocusedInput() && requests.empty(), "cancel edit");
+    view.KeyDown(VK_F2);
+    view.KeyDown(VK_RETURN);
+    Check(!view.FocusedInput() && requests.empty(), "unchanged name");
+    view.KeyDown(VK_F2);
+    view.FocusedInput()->SetText(L"aux.txt");
+    view.KeyDown(VK_RETURN);
+    Check(view.FocusedInput() && requests.empty() && !view.OperationStatus().empty(), "keep invalid edit");
+    view.FocusedInput()->SetText(L"更名.txt");
+    show(L"notes.txt", L"assets");
+    Check(view.HitTest({80, 165}) == view.FocusedInput(), "editor follows reordered row");
+    view.KeyDown(VK_RETURN);
+    Check(requests.size() == 1 && requests[0].kind == Rename && requests[0].name == L"notes.txt" &&
+          requests[0].newName == L"更名.txt" && !view.KeyDown(VK_DELETE), "submit once");
+    show(L"更名.txt", L"assets");
+    finish();
+    Check(opened.empty() && view.KeyDown(VK_F2) && view.FocusedInput()->Text() == L"更名.txt",
+          "watch before result keeps selection");
+    show({}, L"assets");
+    Check(!view.FocusedInput() && requests.empty(), "disappearing source cancels rename");
+
+    Check(view.KeyDown('N', newFolderKeys) && requests.size() == 1 && requests[0].kind == NewFolder,
+          "create folder shortcut");
+    finish(L"新建文件夹 (2)");
+    Check(!view.FocusedInput() && opened.empty(), "wait for watch");
+    show({}, L"新建文件夹 (2)");
+    Check(view.FocusedInput() && view.FocusedInput()->HasSelection() &&
+          view.FocusedInput()->Text() == L"新建文件夹 (2)", "edit created folder");
+    view.KeyDown(VK_ESCAPE);
+    Check(view.KeyDown(VK_DELETE) && popups.ModalBlocking() && requests.empty(), "confirm recycle");
+    popups.Tick(.25f);
+    view.Draw(renderer, renderer.ClientRect());
+    Check(renderer.SavePng(L"recycle.png"), "save confirmation preview");
+    Check(popups.Key(VK_ESCAPE) && !popups.ModalBlocking() && requests.empty(), "cancel recycle");
+    popups.Tick(.25f);
+    view.KeyDown(VK_DELETE);
+    show(L"other.txt");
+    Check(!popups.ModalBlocking() && requests.empty(), "vanished item closes confirmation");
+    popups.Tick(.25f);
+    view.KeyDown(VK_DOWN);
+    view.KeyDown(VK_DELETE);
+    Check(popups.Key(VK_RETURN) && requests.size() == 1 && requests[0].kind == Recycle &&
+          requests[0].name == L"other.txt", "confirm exact item");
+    finish();
+    Check(opened.empty() && !view.KeyDown(VK_DELETE), "clear recycled selection before watch");
+    popups.Tick(.25f);
+    show({}, {}, false);
+    view.KeyDown('N', newFolderKeys);
+    finish(L"新建文件夹");
+    Check(opened.size() == 1 && opened.back() == path, "refresh only without watch");
+    show({}, L"新建文件夹", false);
+    view.KeyDown(VK_ESCAPE);
+    view.KeyDown('N', newFolderKeys);
+    view.KeyDown(VK_BACK);
+    finish(L"新建文件夹 (2)");
+    Check(opened.size() == 2 && opened.back() == L"C:\\Projects" && !view.FocusedInput(),
+          "completion must not cancel pending navigation");
+    popups.CloseAll();
+    popups.Attach(nullptr, {});
+}
+
 void TestOffscreen() {
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(840, 520), "offscreen device");
@@ -280,7 +474,9 @@ int main(int argc, char** argv) {
     int result = 0;
     try {
         if (std::string_view(argv[1]) == "local") TestLocal();
+        else if (std::string_view(argv[1]) == "operations") TestOperations();
         else if (std::string_view(argv[1]) == "navigation") TestNavigation();
+        else if (std::string_view(argv[1]) == "editing") TestEditing();
         else if (std::string_view(argv[1]) == "offscreen") TestOffscreen();
         else if (std::string_view(argv[1]) == "composition") TestComposition();
         else result = 1;
