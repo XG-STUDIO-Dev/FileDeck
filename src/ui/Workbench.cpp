@@ -496,18 +496,20 @@ void Workbench::Layout(Renderer& renderer) {
                   PanelVisible("panel.pc") || PanelVisible("panel.network");
     bottomShown_ = PanelVisible("panel.terminal");
 
+    const float bodyH = std::max(1.f, h - topH);
     const float midBottom = client.y + h - (bottomShown_ ? bottomH_ + kSideBand : 0.f);
     const float midH = std::max(1.f, midBottom - (client.y + topH));
     topRect_ = {client.x, client.y, w, topH};
     const float frameX = client.x + (leftShown_ ? leftW_ + kSideBand : 0.f);
     const float rightEdge = client.x + w - (rightShown_ ? rightW_ + kSideBand : 0.f);
-    leftRect_ = leftShown_ ? Rect{client.x, client.y + topH, leftW_, midH} : Rect{};
-    rightRect_ = rightShown_ ? Rect{client.x + w - rightW_, client.y + topH, rightW_, midH} : Rect{};
-    viewFrame_ = {frameX, client.y + topH, std::max(1.f, rightEdge - frameX), midH};
-    leftSplit_ = leftShown_ ? Rect{client.x + leftW_, client.y + topH, kSideBand, midH} : Rect{};
-    rightSplit_ = rightShown_ ? Rect{rightEdge, client.y + topH, kSideBand, midH} : Rect{};
-    bottomSplit_ = bottomShown_ ? Rect{client.x, client.y + topH + midH, w, kSideBand} : Rect{};
-    bottomRect_ = bottomShown_ ? Rect{client.x, client.y + topH + midH + kSideBand, w, bottomH_} : Rect{};
+    const float centerW = std::max(1.f, rightEdge - frameX);
+    leftRect_ = leftShown_ ? Rect{client.x, client.y + topH, leftW_, bodyH} : Rect{};
+    rightRect_ = rightShown_ ? Rect{client.x + w - rightW_, client.y + topH, rightW_, bodyH} : Rect{};
+    viewFrame_ = {frameX, client.y + topH, centerW, midH};
+    leftSplit_ = leftShown_ ? Rect{client.x + leftW_, client.y + topH, kSideBand, bodyH} : Rect{};
+    rightSplit_ = rightShown_ ? Rect{rightEdge, client.y + topH, kSideBand, bodyH} : Rect{};
+    bottomSplit_ = bottomShown_ ? Rect{frameX, client.y + topH + midH, centerW, kSideBand} : Rect{};
+    bottomRect_ = bottomShown_ ? Rect{frameX, client.y + topH + midH + kSideBand, centerW, bottomH_} : Rect{};
     if (bottomShown_) {
         terminalRect_ = {bottomRect_.x + 4, bottomRect_.y + kSectionH, std::max(0.f, bottomRect_.w - 8.f),
                          std::max(0.f, bottomRect_.h - kSectionH - 4.f)};

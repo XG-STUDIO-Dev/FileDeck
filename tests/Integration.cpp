@@ -1373,6 +1373,21 @@ void TestDirty() {
             drawDirty(renderer.ClientRect());
         }
         drawDirty(renderer.ClientRect());
+        {
+            const xgui::Rect t = workbench.TerminalRect();
+            const xgui::Rect client = renderer.ClientRect();
+            Check(t.x > 214.f && t.R() < client.w - 254.f && std::abs(t.B() - (client.B() - 4.f)) < 0.5f,
+                  "terminal sits between full-height sidebars");
+            renderer.SavePng(L"workbench-docked.png");
+            workbench.Press({600, 645}, false);
+            workbench.Move({600, 605});
+            drawDirty(renderer.ClientRect());
+            Check(workbench.TerminalRect().B() - workbench.TerminalRect().y > t.B() - t.y + 30.f,
+                  "terminal height splitter drag");
+            workbench.Move({600, 645});
+            workbench.Release({600, 645});
+            drawDirty(renderer.ClientRect());
+        }
         queue.clear();
         const xgui::Rect oldTerminal = workbench.TerminalRect();
 
