@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <iterator>
 #include <numeric>
 #include <string_view>
 #include <unordered_map>
@@ -422,6 +423,7 @@ void FileView::StartOperation(FileOperationRequest request, std::wstring status)
 }
 
 void FileView::OperationFinished(const FileOperationResult& result) {
+    if (marquee_ && result.request.kind != FileOperationKind::Open) CancelPointer();
     operationPending_ = false;
     const auto& request = result.request;
     if (!current_ || current_->path != request.directory) return;
@@ -516,6 +518,82 @@ std::vector<Row> FileView::SelectedRows() const {
     return rows;
 }
 
+bool FileView::RowHighlighted(int index) const {
+    if (!marquee_ || !marquee_->active)
+        return std::binary_search(selection_.begin(), selection_.end(), index);
+    const auto& drag = *marquee_;
+    const bool inside = index >= drag.first && index < drag.end;
+    if (!(drag.modifiers & (shortcut::Ctrl | shortcut::Shift))) return inside;
+    const bool selected = std::binary_search(drag.initial.begin(), drag.initial.end(), index);
+    return drag.modifiers & shortcut::Ctrl ? inside != selected : inside || selected;
+}
+
+int FileView::SelectedCount() const {
+    if (!marquee_ || !marquee_->active) return static_cast<int>(selection_.size());
+    const auto& drag = *marquee_;
+    const int count = drag.end - drag.first;
+    if (!(drag.modifiers & (shortcut::Ctrl | shortcut::Shift))) return count;
+    const auto first = std::lower_bound(drag.initial.begin(), drag.initial.end(), drag.first);
+    const auto end = std::lower_bound(first, drag.initial.end(), drag.end);
+    const int overlap = static_cast<int>(end - first);
+    return static_cast<int>(drag.initial.size()) + count - overlap * (drag.modifiers & shortcut::Ctrl ? 2 : 1);
+}
+
+void FileView::UpdateMarquee(Point p) {
+    auto& drag = *marquee_;
+    if (!drag.active) {
+        if (std::abs(p.x - drag.start.x) < 4 && std::abs(p.y - drag.start.y) < 4) return;
+        drag.active = true;
+        selection_.clear();
+        list_->SetSelected(-1);
+        scroll_.OnPointerLeave();
+    }
+    drag.pointer = p;
+    drag.changed = true;
+    const auto viewport = scroll_.Bounds();
+    const float from = drag.start.y - viewport.y + drag.offset;
+    const float to = std::clamp(p.y - viewport.y, 0.f, viewport.h) + scroll_.Offset();
+    const float row = list_->RowHeight();
+    drag.first = std::clamp(static_cast<int>(std::floor(std::min(from, to) / row)), 0, VisibleRows());
+    const int end = static_cast<int>(std::ceil(std::max(from, to) / row));
+    drag.end = std::min(VisibleRows(), std::max(drag.first + 1, end));
+}
+
+void FileView::FinishMarquee(bool commit) {
+    auto drag = std::move(*marquee_);
+    marquee_.reset();
+    if (!commit) {
+        selection_ = std::move(drag.initial);
+        rangeAnchor_ = drag.anchor;
+        list_->SetSelected(drag.focus);
+        if (drag.active) scroll_.ScrollTo(drag.offset);
+    } else if (drag.active) {
+        // 拖动时只判断可见行，松手才生成整段索引并与按下前的选区合并。
+        selection_.resize(drag.end - drag.first);
+        std::iota(selection_.begin(), selection_.end(), drag.first);
+        if (drag.modifiers & (shortcut::Ctrl | shortcut::Shift)) {
+            std::vector<int> merged;
+            merged.reserve(drag.initial.size() + selection_.size());
+            if (drag.modifiers & shortcut::Ctrl)
+                std::ranges::set_symmetric_difference(drag.initial, selection_, std::back_inserter(merged));
+            else
+                std::ranges::set_union(drag.initial, selection_, std::back_inserter(merged));
+            selection_ = std::move(merged);
+        }
+        const bool down = drag.pointer.y + scroll_.Offset() >= drag.start.y + drag.offset;
+        const int focus = down ? drag.end - 1 : drag.first;
+        rangeAnchor_ = down ? drag.first : drag.end - 1;
+        if (std::binary_search(selection_.begin(), selection_.end(), focus)) list_->SetSelected(focus);
+        else list_->SetSelected(selection_.empty() ? -1 : selection_.front());
+        if (!std::binary_search(selection_.begin(), selection_.end(), rangeAnchor_)) rangeAnchor_ = list_->Selected();
+    }
+    if (drag.active || !commit) {
+        layoutDirty_ = true;
+        scroll_.Invalidate();
+    }
+    if (drag.pending) Show(std::move(drag.pending));
+}
+
 void FileView::RevealSelection() {
     if (list_->Selected() < 0) return;
     const float y = list_->Selected() * list_->RowHeight();
@@ -555,6 +633,7 @@ void FileView::SetSort(SortColumn column) {
 }
 
 void FileView::RebuildRows() {
+    if (marquee_) CancelPointer();
     layoutDirty_ = true;
     const auto selected = Selected();
     const auto anchor = VisibleRow(rangeAnchor_);
@@ -604,6 +683,15 @@ void FileView::RebuildRows() {
 void FileView::Show(Snapshot snapshot) {
     if (!snapshot) return;
     const bool pathChanged = !current_ || current_->path != snapshot->path;
+    if (marquee_) {
+        // 拖动期间保持行号稳定，松手后按名称将选区映射到最新目录快照。
+        if (!pathChanged) {
+            marquee_->pending = std::move(snapshot);
+            return;
+        }
+        marquee_->pending.reset();
+        CancelPointer();
+    }
     if (pathChanged) Visit(snapshot->path);
     historyTarget_ = -1;
     navigating_ = false;
@@ -676,7 +764,7 @@ void FileView::DrawIcons() {
     for (int i = list_->LastFirst(); i < list_->LastLast(); ++i) {
         const float x = viewport.x + 18;
         const float y = std::round(viewport.y + i * list_->RowHeight() - scroll_.Offset() + 10);
-        if (i != list_->Selected() && std::binary_search(selection_.begin(), selection_.end(), i)) {
+        if (i != list_->Selected() && RowHighlighted(i)) {
             draw_.FillRound({viewport.x + 4, y - 10, viewport.w - 8, list_->RowHeight()}, 4, accent.WithAlpha(.10f));
             draw_.FillRound({viewport.x + 5, y - 2, 3, list_->RowHeight() - 16}, 1.5f, accent);
         }
@@ -688,6 +776,15 @@ void FileView::DrawIcons() {
             draw_.FillRect({x + 5, y + 6, 6, 1}, file);
             draw_.FillRect({x + 5, y + 9, 4, 1}, file);
         }
+    }
+    if (marquee_ && marquee_->active) {
+        const auto& drag = *marquee_;
+        const float y = drag.start.y + drag.offset - scroll_.Offset();
+        const Rect box{std::min(drag.start.x, drag.pointer.x), std::min(y, drag.pointer.y),
+                       std::max(1.f, std::abs(drag.start.x - drag.pointer.x)),
+                       std::max(1.f, std::abs(y - drag.pointer.y))};
+        draw_.FillRect(box, accent.WithAlpha(.12f));
+        draw_.StrokeRound(box, 0, 1, accent);
     }
     draw_.PopClip();
 }
@@ -730,7 +827,7 @@ void FileView::Draw(Renderer& renderer, Rect dirty) {
         if (!list_->ItemCount())
             write(filter_.Text().empty() ? L"此文件夹为空" : L"没有匹配项", 24, 122);
     }
-    if (!selection_.empty()) status += L"    已选择 " + std::to_wstring(selection_.size()) + L" 项";
+    if (const int count = SelectedCount()) status += L"    已选择 " + std::to_wstring(count) + L" 项";
     if (!operationStatus_.empty()) status += L"    " + operationStatus_;
     draw_.PushClip({0, h - 30, w - (current_ && current_->watching ? 96.f : 8.f), 30});
     write(status, 18, h - 23);
@@ -752,10 +849,29 @@ Rect FileView::Tick(float seconds) {
     const bool renameAnimated = rename_.TickAnimation(seconds);
     if (rename_.Tick(seconds) || renameAnimated) dirty = dirty.Union(rename_.Bounds().Inflate(3));
     if (contextMenu_.HoverTick(seconds)) dirty = dirty.Union(contextMenu_.Bounds().Inflate(36));
+    if (marquee_ && marquee_->active) {
+        const auto viewport = scroll_.Bounds();
+        const float y = marquee_->pointer.y;
+        const float edge = std::min(24.f, viewport.h / 3);
+        const float speed = std::clamp((y - viewport.B() + edge) / edge, 0.f, 2.f) -
+                            std::clamp((viewport.y + edge - y) / edge, 0.f, 2.f);
+        const float offset = std::clamp(scroll_.Offset() + speed * list_->RowHeight() * 20 * seconds,
+                                        0.f, scroll_.MaxOffset());
+        if (offset != scroll_.Offset()) {
+            scroll_.ScrollTo(offset);
+            UpdateMarquee(marquee_->pointer);
+        }
+        if (std::exchange(marquee_->changed, false))
+            dirty = dirty.Union({0, viewport.y, bounds_.w, bounds_.h - viewport.y});
+    }
     return dirty;
 }
 
 bool FileView::KeyDown(int key, int modifiers) {
+    if (marquee_) {
+        if (key == VK_ESCAPE) CancelPointer();
+        return true;
+    }
     if (contextMenu_.IsOpen()) return contextMenu_.PopupKey(key);
     if (focused_ && focused_->Composing()) return true;
     const bool extend = !focused_ && (key == VK_UP || key == VK_DOWN) && modifiers == shortcut::Shift;
@@ -803,6 +919,10 @@ Control* FileView::Hit(Point p) {
 }
 
 void FileView::Move(Point p) {
+    if (marquee_) {
+        UpdateMarquee(p);
+        if (marquee_->active) return;
+    }
     auto* target = Hit(p);
     if (hover_ != target) {
         if (hover_) {
@@ -831,9 +951,14 @@ void FileView::Press(Point p, bool doubleClick, int modifiers) {
     const int previous = list_->Selected();
     pressed_->OnPointerDown(p);
     if (pressed_ == &scroll_) {
-        if (scroll_.MaxOffset() > 0 && p.x >= scroll_.Bounds().R() - 12) {
+        if (scroll_.MaxOffset() > 0 && p.x >= scroll_.Bounds().R() - 16) {
             list_->SetSelected(previous);
             return;
+        }
+        if (!doubleClick && !navigating_ && !visible_.empty()) {
+            scroll_.ScrollTo(scroll_.Offset());
+            auto initial = modifiers ? selection_ : std::move(selection_);
+            marquee_.emplace(Marquee{p, p, scroll_.Offset(), modifiers, previous, rangeAnchor_, std::move(initial)});
         }
         SelectRow(list_->Selected(), modifiers);
         if (doubleClick && !modifiers) ActionRegistry::Invoke(actions_.Get("file.open"));
@@ -842,13 +967,25 @@ void FileView::Press(Point p, bool doubleClick, int modifiers) {
 
 void FileView::Release(Point p) {
     if (!pressed_) return;
+    const bool listPress = marquee_.has_value();
+    if (marquee_) {
+        UpdateMarquee(p);
+        FinishMarquee(true);
+    }
     pressed_->SetStateBit(ControlState::Pressed, false);
     pressed_->OnPointerUp(p);
     if (pressed_ == Hit(p) && pressed_ != &menuBar_) pressed_->OnActivate();
     pressed_ = nullptr;
+    if (listPress) Move(p);
+}
+
+void FileView::CancelPointer() {
+    if (marquee_) FinishMarquee(false);
+    Release({-1, -1});
 }
 
 void FileView::Blur() {
+    if (marquee_) CancelPointer();
     CancelShellMenu();
     followUp_ = FollowUp::None;
     if (!focused_) return;
@@ -863,6 +1000,13 @@ void FileView::Blur() {
 }
 
 bool FileView::Wheel(Point p, float steps) {
+    if (marquee_) {
+        if (marquee_->active) {
+            scroll_.ScrollTo(scroll_.Offset() - steps * list_->RowHeight() * 3);
+            UpdateMarquee(p);
+        }
+        return true;
+    }
     if (focused_ == &rename_ || contextMenu_.IsOpen()) return false;
     followUp_ = FollowUp::None;
     return scroll_.Bounds().Contains(p) && scroll_.OnWheel(p, steps);

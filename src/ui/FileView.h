@@ -40,6 +40,7 @@ public:
     void Move(xgui::Point point);
     void Press(xgui::Point point, bool doubleClick, int modifiers = 0);
     void Release(xgui::Point point);
+    void CancelPointer();
     bool ContextMenu(std::optional<xgui::Point> point = {});
     void SetShellMenu(std::function<void(ShellRequest)> send) { sendMenu_ = std::move(send); }
     xgui::Rect MenuAnchor() const { return contextMenu_.Anchor(); }
@@ -53,6 +54,7 @@ public:
     bool NeedsLayout() const { return layoutDirty_; }
     int LiveRows() const { return list_->LiveRows(); }
     int VisibleRows() const { return static_cast<int>(visible_.size()); }
+    int SelectedCount() const;
     Row VisibleRow(int index) const;
     const std::wstring& OperationStatus() const { return operationStatus_; }
 
@@ -67,6 +69,18 @@ private:
         uint32_t epoch_ = 0;
     };
 
+    struct Marquee {
+        xgui::Point start, pointer;
+        float offset;
+        int modifiers, focus, anchor;
+        std::vector<int> initial;
+        int first = 0, end = 0;
+        bool active = false, changed = false;
+        Snapshot pending;
+    };
+    void UpdateMarquee(xgui::Point point);
+    void FinishMarquee(bool commit);
+    bool RowHighlighted(int index) const;
     void AddMenu(std::string_view id, std::vector<std::string_view> commands);
     void FillMenu(xgui::Menu& menu, const std::vector<std::string_view>& commands);
     void MenuCommand(ShellRequest::Kind kind, UINT id);
@@ -100,6 +114,7 @@ private:
     std::vector<Row> visible_;
     std::vector<int> selection_;
     int rangeAnchor_ = -1;
+    std::optional<Marquee> marquee_;
     std::vector<std::wstring> paths_;
     std::vector<std::wstring> history_;
     int historyIndex_ = -1;

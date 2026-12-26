@@ -71,8 +71,9 @@ if(BUILD_TESTING)
     add_test(NAME ui.navigation COMMAND FileDeckTests navigation)
     add_test(NAME ui.operations COMMAND FileDeckTests editing)
     add_test(NAME ui.context COMMAND FileDeckTests context)
+    add_test(NAME ui.marquee COMMAND FileDeckTests marquee)
     add_test(NAME ui.offscreen COMMAND FileDeckTests offscreen)
     add_test(NAME ui.composition COMMAND FileDeckTests composition)
-    set_tests_properties(core.local core.operations core.shellmenu ui.navigation ui.operations ui.context ui.offscreen ui.composition
-                         PROPERTIES TIMEOUT 30)
+    set_tests_properties(core.local core.operations core.shellmenu ui.navigation ui.operations ui.context
+                         ui.marquee ui.offscreen ui.composition PROPERTIES TIMEOUT 30)
 endif()

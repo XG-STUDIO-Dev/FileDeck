@@ -637,6 +637,126 @@ void TestContext() {
     popups.Attach(nullptr, {});
 }
 
+void TestMarquee() {
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(840, 520), "marquee renderer");
+    auto& popups = xgui::PopupHost::Instance();
+    popups.Attach(&renderer, renderer.ClientRect());
+    ShellTarget target;
+    FileView view([](std::wstring) {}, {}, [](FileOperationRequest) { Check(false, "unexpected file action"); });
+    view.SetShellMenu([&](ShellRequest r) {
+        if (r.kind == ShellRequest::Load) target = std::move(r.target);
+    });
+    auto show = [&](std::wstring path, int count, int start = 0) {
+        auto listing = std::make_shared<Listing>();
+        listing->path = std::move(path);
+        listing->complete = listing->watching = true;
+        for (int i = start; i < start + count; ++i)
+            listing->rows.push_back(std::make_shared<Entry>(std::to_wstring(1000 + i) + L".txt", 11, false));
+        view.Show(listing);
+        view.Draw(renderer, renderer.ClientRect());
+    };
+    auto row = [](int i) { return xgui::Point{120, 128.f + i * 36}; };
+    auto checkRows = [&](std::vector<int> expected, const char* message) {
+        Check(view.ContextMenu() && target.rows.size() == expected.size(), message);
+        for (size_t i = 0; i < expected.size(); ++i)
+            Check(target.rows[i]->name == std::to_wstring(1000 + expected[i]) + L".txt", message);
+        popups.Key(VK_ESCAPE);
+        popups.Tick(.25f);
+    };
+    const std::wstring path = L"C:\\Marquee";
+    show(path, 6);
+    view.Press(row(1), false);
+    view.Move({122, 166});
+    view.Release({122, 166});
+    checkRows({1}, "small movement remains a click");
+    view.Press({650, 400}, false);
+    view.Move(row(2));
+    Check(view.SelectedCount() == 4 && !view.Tick(.016f).Empty(), "upward preview from whitespace");
+    Check(!view.ContextMenu() && view.KeyDown(VK_DELETE) && !popups.ModalBlocking(), "block actions during drag");
+    view.Draw(renderer, renderer.ClientRect());
+    auto hasBox = [&] {
+        std::vector<uint8_t> pixels;
+        int width = 0, height = 0;
+        Check(renderer.ReadPixels(&pixels, &width, &height), "read marquee preview");
+        const size_t outside = (350 * width + 55) * 4, inside = (350 * width + 500) * 4;
+        return !std::equal(pixels.begin() + outside, pixels.begin() + outside + 3, pixels.begin() + inside);
+    };
+    Check(hasBox(), "selection rectangle visible over whitespace");
+    Check(renderer.SavePng(L"marquee.png"), "selection rectangle preview");
+    view.Move(row(4));
+    Check(view.SelectedCount() == 2, "shrink drag preview");
+    view.Release(row(3));
+    view.Draw(renderer, renderer.ClientRect());
+    Check(!hasBox(), "selection rectangle removed on release");
+    Check(view.ContextMenu(row(4)) && target.rows.size() == 3 && target.rows.front()->name == L"1003.txt",
+          "right click preserves dragged rows including release position");
+    popups.Key(VK_ESCAPE);
+    popups.Tick(.25f);
+    view.Press(row(2), false, shortcut::Ctrl);
+    view.Move(row(4));
+    Check(view.SelectedCount() == 2, "toggle overlap preview");
+    view.Move(row(1));
+    view.Move(row(4));
+    view.Release(row(4));
+    checkRows({2, 5}, "ctrl toggles once against initial selection");
+    view.Press(row(0), false, shortcut::Shift);
+    view.Move(row(2));
+    Check(view.SelectedCount() == 4, "additive preview");
+    view.Release(row(2));
+    checkRows({0, 1, 2, 5}, "shift adds range");
+    view.Press(row(3), false);
+    view.Move(row(5));
+    Check(view.KeyDown(VK_ESCAPE), "escape cancels drag");
+    view.Release(row(5));
+    checkRows({0, 1, 2, 5}, "cancel restores previous selection");
+    view.Press(row(3), false);
+    view.Move(row(5));
+    view.CancelPointer();
+    checkRows({0, 1, 2, 5}, "capture loss restores previous selection");
+    view.Press(row(1), false);
+    view.Move(row(4));
+    show(path, 5, 2);
+    Check(view.VisibleRows() == 6, "hold row positions during drag");
+    view.Release(row(4));
+    checkRows({2, 3, 4}, "watch update retains surviving names");
+
+    show(L"C:\\Many", 500);
+    view.Press(row(1), false);
+    const xgui::Point below{500, 550};
+    view.Move(below);
+    const int initial = view.SelectedCount();
+    for (int i = 0; i < 10; ++i) Check(!view.Tick(.016f).Empty(), "keep edge scrolling");
+    Check(view.SelectedCount() > initial && view.Wheel(row(8), -2), "scroll while dragging");
+    view.SetDark(true);
+    view.Draw(renderer, renderer.ClientRect());
+    Check(view.LiveRows() < 24 && renderer.SavePng(L"marquee-dark.png"), "virtual drag preview");
+    const int count = view.SelectedCount();
+    view.Release(row(8));
+    Check(count == view.SelectedCount() && count > initial && view.ContextMenu() &&
+          target.rows.front()->name == L"1001.txt" && target.rows.size() == count, "content anchor survives scroll");
+    popups.Key(VK_ESCAPE);
+    popups.Tick(.25f);
+    view.Press(row(6), false);
+    view.Move({80, 0});
+    const int before = view.SelectedCount();
+    view.Tick(.1f);
+    Check(view.SelectedCount() > before, "top edge scrolling");
+    view.Blur();
+    Check(view.SelectedCount() == count, "focus loss cancels autoscroll");
+    view.Press({826, 125}, false);
+    view.Move({826, 300});
+    view.Release({826, 300});
+    Check(view.SelectedCount() == count, "scrollbar drag does not select");
+    view.Press(row(1), false);
+    view.Move(row(5));
+    show(L"C:\\Next", 5);
+    view.Release(row(5));
+    Check(!view.SelectedCount(), "navigation cancels drag");
+    popups.CloseAll();
+    popups.Attach(nullptr, {});
+}
+
 void TestOffscreen() {
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(840, 520), "offscreen device");
@@ -651,6 +771,12 @@ void TestOffscreen() {
     view.Show(listing);
     view.Draw(renderer, renderer.ClientRect());
     Check(view.LiveRows() > 0 && view.LiveRows() < 24, "virtualization");
+    view.Press({500, 128}, false);
+    view.Move({50, 500});
+    for (int i = 0; i < 20; ++i) view.Tick(.016f);
+    view.Draw(renderer, renderer.ClientRect());
+    Check(view.SelectedCount() > 15 && view.LiveRows() < 24, "marquee stays virtualized in large directory");
+    view.CancelPointer();
     view.SetFilter(L"文件 9999.txt");
     Check(view.VisibleRows() == 1 && view.VisibleRow(0)->name == L"文件 9999.txt", "file filter");
     view.SetFilter({});
@@ -735,6 +861,7 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "navigation") TestNavigation();
         else if (std::string_view(argv[1]) == "editing") TestEditing();
         else if (std::string_view(argv[1]) == "context") TestContext();
+        else if (std::string_view(argv[1]) == "marquee") TestMarquee();
         else if (std::string_view(argv[1]) == "offscreen") TestOffscreen();
         else if (std::string_view(argv[1]) == "composition") TestComposition();
         else result = 1;

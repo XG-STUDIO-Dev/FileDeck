@@ -149,6 +149,7 @@ public:
                 return 0;
             }
             if (view_.KeyDown(static_cast<int>(wp), KeyModifiers())) {
+                if (wp == VK_ESCAPE && GetCapture() == hwnd_) ReleaseCapture();
                 Animate();
                 return 0;
             }
@@ -184,6 +185,7 @@ public:
             return TRUE;
         }
         case WM_MOUSELEAVE:
+            if (GetCapture() == hwnd_) return 0;
             xgui::PopupHost::Instance().PointerMove({-1, -1});
             view_.Move({-1, -1});
             Animate();
@@ -220,10 +222,14 @@ public:
             Animate();
             return 0;
         case WM_CAPTURECHANGED:
-            view_.Release({-1, -1});
+        case WM_CANCELMODE:
+            view_.CancelPointer();
+            if (msg == WM_CANCELMODE && GetCapture() == hwnd_) ReleaseCapture();
+            Animate();
             return 0;
         case WM_KILLFOCUS:
             view_.Blur();
+            if (GetCapture() == hwnd_) ReleaseCapture();
             Animate();
             return 0;
         case WM_MOUSEWHEEL: {
