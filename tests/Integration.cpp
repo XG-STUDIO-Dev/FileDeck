@@ -1,6 +1,7 @@
 #include "main/Diagnostics.h"
 #include "main/FileOperations.h"
 #include "main/LocalDirectory.h"
+#include "main/ShellIcons.h"
 #include "main/ShellMenu.h"
 #include "ui/FileView.h"
 #include "ui/Workbench.h"
@@ -10,6 +11,7 @@
 #include <xgui/Popup.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -866,6 +868,66 @@ void TestOffscreen() {
     CheckTheme(renderer, false);
 }
 
+void TestIcons() {
+    const auto dir = std::filesystem::temp_directory_path() / L"filedeck-icons-test";
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+    std::filesystem::create_directories(dir / L"sub", ignored);
+    {
+        std::ofstream file(dir / L"note.txt");
+        file << "hello";
+    }
+    std::atomic<int> notified{0};
+    ShellIcons icons([&] { ++notified; });
+    const std::wstring filePath = (dir / L"note.txt").wstring();
+    std::shared_ptr<const ShellIconImage> image;
+    const auto deadline = GetTickCount64() + 5000;
+    while (GetTickCount64() < deadline) {
+        image = icons.Get(filePath);
+        if (image) break;
+        Sleep(20);
+    }
+    Check(image && image->width > 0 && image->height > 0 &&
+              image->bgra.size() == static_cast<size_t>(image->width) * image->height * 4,
+          "shell icon loaded");
+    bool premultiplied = true;
+    for (size_t i = 0; i < image->bgra.size(); i += 4) {
+        if (image->bgra[i] > image->bgra[i + 3] || image->bgra[i + 1] > image->bgra[i + 3] ||
+            image->bgra[i + 2] > image->bgra[i + 3]) {
+            premultiplied = false;
+            break;
+        }
+    }
+    Check(premultiplied, "shell icon premultiplied");
+    Check(icons.Get(filePath) == image, "icon cache hit");
+    Check(notified.load() > 0, "icon notify");
+
+    const int beforeMissing = notified.load();
+    const std::wstring missing = L"Z:\\filedeck-no-such-drive\\ghost.bin";
+    Check(icons.Get(missing) == nullptr, "missing icon pending");
+    const auto missingDeadline = GetTickCount64() + 5000;
+    while (notified.load() == beforeMissing && GetTickCount64() < missingDeadline) Sleep(10);
+    Check(notified.load() > beforeMissing, "missing icon processed");
+    Check(icons.Get(missing) == nullptr && icons.Get(missing) == nullptr, "missing icon negative cache");
+
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(840, 520), "icons renderer");
+    auto listing = std::make_shared<Listing>();
+    listing->path = dir.wstring();
+    listing->complete = listing->watching = true;
+    listing->rows.push_back(std::make_shared<Entry>(L"sub", 0, true, 0, FILE_ATTRIBUTE_DIRECTORY));
+    listing->rows.push_back(std::make_shared<Entry>(L"note.txt", 5, false, 0, FILE_ATTRIBUTE_NORMAL));
+    FileView view([](std::wstring) {}, {}, {}, &icons);
+    view.Show(listing);
+    for (int i = 0; i < 150; ++i) {
+        view.Draw(renderer, renderer.ClientRect());
+        Sleep(15);
+    }
+    view.Draw(renderer, renderer.ClientRect());
+    Check(renderer.SavePng(L"icons.png"), "save icons preview");
+    std::filesystem::remove_all(dir, ignored);
+}
+
 void TestWorkbench() {
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(1320, 800), "workbench renderer");
@@ -969,6 +1031,7 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "marquee") TestMarquee();
         else if (std::string_view(argv[1]) == "offscreen") TestOffscreen();
         else if (std::string_view(argv[1]) == "workbench") TestWorkbench();
+        else if (std::string_view(argv[1]) == "icons") TestIcons();
         else if (std::string_view(argv[1]) == "composition") TestComposition();
         else result = 1;
     } catch (const std::exception& ex) {

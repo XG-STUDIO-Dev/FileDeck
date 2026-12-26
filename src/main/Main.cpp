@@ -19,6 +19,7 @@ namespace {
 constexpr UINT listingReady = WM_APP + 1;
 constexpr UINT operationReady = WM_APP + 2;
 constexpr UINT menuReady = WM_APP + 3;
+constexpr UINT iconsReady = WM_APP + 4;
 
 int KeyModifiers() {
     int modifiers = 0;
@@ -42,11 +43,13 @@ public:
         : hwnd_(hwnd), directory_([hwnd] { PostMessageW(hwnd, listingReady, 0, 0); }),
           operations_([hwnd] { PostMessageW(hwnd, operationReady, 0, 0); }, hwnd),
           shellMenu_(hwnd, menuReady),
+          icons_([hwnd] { PostMessageW(hwnd, iconsReady, 0, 0); }),
           view_([this](std::wstring path) { directory_.Open(std::move(path)); },
                 [hwnd] { DestroyWindow(hwnd); },
                 [this](filedeck::FileOperationRequest request) {
                     operations_.Enqueue(std::move(request));
-                }) {
+                },
+                {}, &icons_) {
         view_.SetShellMenu([this](filedeck::ShellRequest request) {
             request.shift = GetKeyState(VK_SHIFT) < 0;
             request.ctrl = GetKeyState(VK_CONTROL) < 0;
@@ -101,6 +104,9 @@ public:
             for (auto& update : shellMenu_.Take()) view_.UpdateMenu(std::move(update));
             InvalidateRect(hwnd_, nullptr, FALSE);
             Animate();
+            return 0;
+        case iconsReady:
+            InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         case listingReady:
             if (auto snapshot = directory_.Take()) {
@@ -316,6 +322,7 @@ private:
     filedeck::LocalDirectory directory_;
     filedeck::FileOperationQueue operations_;
     filedeck::ShellMenu shellMenu_;
+    filedeck::ShellIcons icons_;
     filedeck::Workbench view_;
     std::unique_ptr<xgui::Renderer> renderer_ = std::make_unique<xgui::Renderer>();
     UINT timerMs_ = 0;

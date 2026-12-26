@@ -175,9 +175,9 @@ std::wstring Trim(const std::wstring& text) {
 }
 
 Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void()> close,
-                     std::function<void(FileOperationRequest)> operation, std::wstring layoutPath)
+                     std::function<void(FileOperationRequest)> operation, std::wstring layoutPath, ShellIcons* icons)
     : open_(std::move(open)),
-      view_([this](std::wstring path) { if (open_) open_(std::move(path)); }, std::move(close), std::move(operation)) {
+      view_([this](std::wstring path) { if (open_) open_(std::move(path)); }, std::move(close), std::move(operation), icons) {
     for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.tabs", "panel.quick",
                            "panel.favorites", "panel.pc", "panel.network", "panel.terminal"})
         panels_[id] = true;

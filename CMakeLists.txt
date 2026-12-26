@@ -37,6 +37,7 @@ add_library(filedeck_lib STATIC
     src/main/Diagnostics.cpp
     src/main/FileOperations.cpp
     src/main/LocalDirectory.cpp
+    src/main/ShellIcons.cpp
     src/main/ShellMenu.cpp
     src/ui/FileMenu.cpp
     src/ui/FileView.cpp
@@ -75,7 +76,8 @@ if(BUILD_TESTING)
     add_test(NAME ui.marquee COMMAND FileDeckTests marquee)
     add_test(NAME ui.offscreen COMMAND FileDeckTests offscreen)
     add_test(NAME ui.workbench COMMAND FileDeckTests workbench)
+    add_test(NAME ui.icons COMMAND FileDeckTests icons)
     add_test(NAME ui.composition COMMAND FileDeckTests composition)
     set_tests_properties(core.local core.operations core.shellmenu ui.navigation ui.operations ui.context
-                         ui.marquee ui.offscreen ui.workbench ui.composition PROPERTIES TIMEOUT 30)
+                         ui.marquee ui.offscreen ui.workbench ui.icons ui.composition PROPERTIES TIMEOUT 30)
 endif()

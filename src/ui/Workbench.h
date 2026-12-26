@@ -20,7 +20,8 @@ namespace filedeck {
 class Workbench {
 public:
     explicit Workbench(std::function<void(std::wstring)> open, std::function<void()> close = {},
-                       std::function<void(FileOperationRequest)> operation = {}, std::wstring layoutPath = {});
+                       std::function<void(FileOperationRequest)> operation = {}, std::wstring layoutPath = {},
+                       ShellIcons* icons = nullptr);
     ~Workbench();
 
     void SetDark(bool dark);

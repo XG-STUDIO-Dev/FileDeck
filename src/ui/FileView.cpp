@@ -118,8 +118,8 @@ std::unordered_map<std::wstring_view, bool> RowTypes(const std::vector<Row>& row
 }
 
 FileView::FileView(std::function<void(std::wstring)> open, std::function<void()> close,
-                   std::function<void(FileOperationRequest)> operation)
-    : open_(std::move(open)), close_(std::move(close)), operation_(std::move(operation)), actions_({
+                   std::function<void(FileOperationRequest)> operation, ShellIcons* icons)
+    : open_(std::move(open)), close_(std::move(close)), operation_(std::move(operation)), shellIcons_(icons), actions_({
         {"folder.back", L"后退", 0xE72B, shortcut::Alt | VK_LEFT,
             [this] { return historyIndex_ > 0; },
             [this] { Navigate(history_[historyIndex_ - 1], historyIndex_ - 1); }},
@@ -876,13 +876,16 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
             dl.FillRound({viewport.x + 5, y - 2, 3, list_->RowHeight() - 16}, 1.5f, accent);
         }
         const auto& row = *visible_[i];
-        if (row.directory) {
-            dl.FillRect({x, y + 2, 7, 3}, accent);
-            dl.FillRect({x, y + 4, 16, 10}, accent);
-        } else {
-            dl.StrokeRound({x + 2.5f, y + 1.5f, 11, 13}, 0, 1, file);
-            dl.FillRect({x + 5, y + 6, 6, 1}, file);
-            dl.FillRect({x + 5, y + 9, 4, 1}, file);
+        const Rect iconBox{x, std::round(rowY + 10), 16, 16};
+        if (!DrawShellIcon(renderer, dl, visible_[i], iconBox)) {
+            if (row.directory) {
+                dl.FillRect({x, y + 2, 7, 3}, accent);
+                dl.FillRect({x, y + 4, 16, 10}, accent);
+            } else {
+                dl.StrokeRound({x + 2.5f, y + 1.5f, 11, 13}, 0, 1, file);
+                dl.FillRect({x + 5, y + 6, 6, 1}, file);
+                dl.FillRect({x + 5, y + 9, 4, 1}, file);
+            }
         }
         const float ty = std::round(rowY + 8);
         const float bx = bounds_.x;
@@ -901,6 +904,31 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
         dl.StrokeRound(box, 0, 1, accent);
     }
     dl.PopClip();
+}
+
+bool FileView::DrawShellIcon(Renderer& renderer, DrawList& dl, const Row& row, Rect box) {
+    if (!shellIcons_ || !current_) return false;
+    std::wstring key = current_->path;
+    if (key.empty() || key.back() != L'\\') key.push_back(L'\\');
+    key += row->name;
+    for (auto& ch : key) ch = static_cast<wchar_t>(towlower(ch));
+    auto it = iconTextures_.find(key);
+    if (it == iconTextures_.end()) {
+        IconTexture texture;
+        if (const auto image = shellIcons_->Get(key)) {
+            texture.image = image;
+            const uint32_t handle = renderer.AddImagePixels(image->bgra.data(), image->width, image->height);
+            if (handle != 0xFFFFFFFFu) {
+                texture.handle = handle;
+                texture.valid = true;
+            }
+        }
+        if (iconTextures_.size() >= 512) iconTextures_.clear();
+        it = iconTextures_.emplace(std::move(key), std::move(texture)).first;
+    }
+    if (!it->second.valid) return false;
+    dl.Bitmap(it->second.handle, box, 0);
+    return true;
 }
 
 void FileView::Draw(Renderer& renderer, Rect dirty) {

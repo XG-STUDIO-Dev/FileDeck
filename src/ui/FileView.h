@@ -2,6 +2,7 @@
 
 #include "main/LocalDirectory.h"
 #include "main/FileOperations.h"
+#include "main/ShellIcons.h"
 #include "ui/FileMenu.h"
 
 #include <xgui/components/BreadcrumbBar.h>
@@ -14,9 +15,11 @@
 #include <xgui/components/VirtualList.h>
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace filedeck {
@@ -31,7 +34,7 @@ public:
     };
 
     explicit FileView(std::function<void(std::wstring)> open, std::function<void()> close = {},
-                      std::function<void(FileOperationRequest)> operation = {});
+                      std::function<void(FileOperationRequest)> operation = {}, ShellIcons* icons = nullptr);
     void SetDark(bool dark);
     void SetFrame(xgui::Rect frame);
     void Show(Snapshot snapshot);
@@ -118,12 +121,20 @@ private:
     void RebuildRows();
     void Layout(xgui::Renderer& renderer);
     void DrawIcons(xgui::Renderer& renderer, xgui::DrawList& dl);
+    bool DrawShellIcon(xgui::Renderer& renderer, xgui::DrawList& dl, const Row& row, xgui::Rect box);
     xgui::Control* Hit(xgui::Point point);
     Row Selected() const;
 
     std::function<void(std::wstring)> open_;
     std::function<void()> close_;
     std::function<void(FileOperationRequest)> operation_;
+    ShellIcons* shellIcons_ = nullptr;
+    struct IconTexture {
+        uint32_t handle = 0;   // 0 也是合法句柄；valid 标记能否绘制，全 false 表示负缓存
+        bool valid = false;
+        std::shared_ptr<const ShellIconImage> image;
+    };
+    std::unordered_map<std::wstring, IconTexture> iconTextures_;
     std::function<bool(std::string_view)> panelVisible_;
     std::function<void(std::string_view)> panelToggle_;
     Snapshot current_;
