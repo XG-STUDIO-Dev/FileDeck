@@ -27,42 +27,63 @@ public:
     void SetSort(SortColumn column);
     void Draw(xgui::Renderer& renderer, xgui::Rect dirty);
     xgui::Rect Tick(float seconds);
-    bool KeyDown(int key);
+    bool KeyDown(int key, int modifiers = 0);
     void Char(wchar_t ch);
+    xgui::Input* FocusedInput() { return focused_; }
     void Move(xgui::Point point);
     void Press(xgui::Point point, bool doubleClick);
     void Release(xgui::Point point);
     void Blur();
     bool Wheel(xgui::Point point, float steps);
     int Cursor() const;
+    bool NeedsLayout() const { return layoutDirty_; }
     int LiveRows() const { return list_->LiveRows(); }
     int VisibleRows() const { return static_cast<int>(visible_.size()); }
     Row VisibleRow(int index) const;
 
 private:
+    class ToolbarInput final : public xgui::Input {
+    public:
+        void Paint(xgui::Renderer&, xgui::DrawList&, const xgui::StyleSnapshot&) override;
+        void OnPointerMove(const xgui::Point& point) override;
+
+    private:
+        float offset_ = 0;
+        uint32_t epoch_ = 0;
+    };
+
+    void Navigate(std::wstring path, int historyTarget = -1);
+    void Visit(const std::wstring& path);
+    void EditAddress();
+    void SubmitAddress();
+    void FocusInput(xgui::Input& input, bool selectAll);
+    bool IsVisible(const xgui::Control* control) const;
     void RebuildRows();
     void Layout(xgui::Renderer& renderer);
     void DrawIcons();
-    xgui::Control* Hit(xgui::Point point) const;
+    xgui::Control* Hit(xgui::Point point);
     Row Selected() const;
 
     std::function<void(std::wstring)> open_;
     Snapshot current_;
     std::vector<Row> visible_;
     std::vector<std::wstring> paths_;
+    std::vector<std::wstring> history_;
+    int historyIndex_ = -1;
+    int historyTarget_ = -1;
     ActionRegistry actions_;
     xgui::Theme theme_;
     xgui::DrawList draw_;
-    xgui::Button up_, refresh_, sortName_, sortSize_;
+    xgui::Button back_, forward_, up_, refresh_, sortName_, sortSize_;
     xgui::BreadcrumbBar crumbs_;
-    xgui::Input filter_;
+    ToolbarInput address_, filter_;
     xgui::ScrollView scroll_;
     xgui::VirtualList* list_;
-    std::array<xgui::Control*, 7> controls_{
-        &up_, &refresh_, &crumbs_, &filter_, &sortName_, &sortSize_, &scroll_};
+    std::array<xgui::Control*, 10> controls_{
+        &back_, &forward_, &up_, &refresh_, &crumbs_, &address_, &filter_, &sortName_, &sortSize_, &scroll_};
     xgui::Control* hover_ = nullptr;
     xgui::Control* pressed_ = nullptr;
-    xgui::Control* focused_ = nullptr;
+    xgui::Input* focused_ = nullptr;
     xgui::Rect bounds_;
     SortColumn sortColumn_ = SortColumn::Name;
     bool descending_ = false;

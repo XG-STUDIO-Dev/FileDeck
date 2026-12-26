@@ -56,28 +56,43 @@ int CompareNames(std::wstring_view a, std::wstring_view b) {
 
 FileView::FileView(std::function<void(std::wstring)> open)
     : open_(std::move(open)), actions_({
+        {"folder.back", L"后退", 0xE72B, shortcut::Alt | VK_LEFT,
+            [this] { return historyIndex_ > 0; },
+            [this] { Navigate(history_[historyIndex_ - 1], historyIndex_ - 1); }},
+        {"folder.forward", L"前进", 0xE72A, shortcut::Alt | VK_RIGHT,
+            [this] { return historyIndex_ + 1 < static_cast<int>(history_.size()); },
+            [this] { Navigate(history_[historyIndex_ + 1], historyIndex_ + 1); }},
         {"folder.up", L"上一级", 0xE74A, VK_BACK,
-            [this] { return paths_.size() > 1; }, [this] { open_(paths_[paths_.size() - 2]); }},
+            [this] { return paths_.size() > 1; }, [this] { Navigate(paths_[paths_.size() - 2]); }},
         {"folder.refresh", L"刷新", 0xE72C, VK_F5,
-            [this] { return current_ != nullptr; }, [this] { open_(current_->path); }},
+            [this] { return current_ != nullptr; }, [this] { Navigate(current_->path); }},
         {"folder.enter", L"进入文件夹", 0xE8B7, VK_RETURN,
             [this] { auto row = Selected(); return row && row->directory; },
-            [this] { open_((std::filesystem::path(current_->path) / Selected()->name).native()); }},
+            [this] { Navigate((std::filesystem::path(current_->path) / Selected()->name).native()); }},
+        {"folder.address", L"编辑地址", 0xE70F, shortcut::Ctrl | 'L',
+            [this] { return current_ != nullptr; }, [this] { EditAddress(); }},
+        {"folder.filter", L"筛选当前文件夹", 0xE71C, shortcut::Ctrl | 'F',
+            [] { return true; }, [this] { FocusInput(filter_, true); }},
         {"sort.name", L"名称", 0, -1,
             [this] { return current_ != nullptr; }, [this] { SetSort(SortColumn::Name); }},
         {"sort.size", L"大小", 0, -1,
             [this] { return current_ != nullptr; }, [this] { SetSort(SortColumn::Size); }}
     }) {
     for (auto* control : controls_) control->AttachTheme(&theme_);
+    Bind(back_, actions_.Get("folder.back"));
+    Bind(forward_, actions_.Get("folder.forward"));
     Bind(up_, actions_.Get("folder.up"));
     Bind(refresh_, actions_.Get("folder.refresh"));
     Bind(sortName_, actions_.Get("sort.name"));
     Bind(sortSize_, actions_.Get("sort.size"));
-    crumbs_.SetOnItemClick([this](int i) { open_(paths_.at(i)); });
-    filter_.SetPlaceholder(L"筛选当前文件夹");
+    crumbs_.SetOnItemClick([this](int i) { Navigate(paths_.at(i)); });
+    address_.SetPlaceholder(L"输入文件夹路径");
+    address_.SetOnSubmit([this](const std::wstring&) { SubmitAddress(); });
+    filter_.SetPlaceholder(actions_.Get("folder.filter").title);
+    filter_.SetOnSubmit([this](const std::wstring&) { Blur(); });
     filter_.SetOnChange([this](const std::wstring&) {
+        scroll_.ScrollTo(0);
         RebuildRows();
-        layoutDirty_ = true;
     });
 
     list_ = new VirtualList;
@@ -89,6 +104,97 @@ FileView::FileView(std::function<void(std::wstring)> open)
         return row.directory ? std::wstring{} : SizeLabel(row.size);
     });
     SetDark(false);
+}
+
+void FileView::Navigate(std::wstring path, int historyTarget) {
+    if (focused_ == &address_) Blur();
+    historyTarget_ = historyTarget;
+    open_(std::move(path));
+}
+
+void FileView::Visit(const std::wstring& path) {
+    // 等目录快照抵达再移动历史游标，取消的导航不应留下记录。
+    if (historyTarget_ >= 0 && history_[historyTarget_] == path) {
+        historyIndex_ = historyTarget_;
+    } else {
+        history_.resize(historyIndex_ + 1);
+        history_.push_back(path);
+        if (history_.size() > 64) history_.erase(history_.begin());
+        historyIndex_ = static_cast<int>(history_.size()) - 1;
+    }
+
+    paths_.clear();
+    std::vector<std::wstring> labels;
+    const std::filesystem::path location(path);
+    auto at = location.root_path();
+    const auto parts = location.relative_path();
+    auto part = parts.begin();
+    // UNC 地址从共享根开始，避免把服务器名当作可枚举的目录。
+    if (at.native().starts_with(L"\\\\") && part != parts.end()) at /= *part++;
+    labels.push_back(at.native());
+    paths_.push_back(at.native());
+    for (; part != parts.end(); ++part) {
+        at /= *part;
+        labels.push_back(part->native());
+        paths_.push_back(at.native());
+    }
+    crumbs_.SetItems(std::move(labels));
+    list_->SetSelected(-1);
+    scroll_.ScrollTo(0);
+    if (focused_ == &address_) Blur();
+}
+
+void FileView::ToolbarInput::Paint(Renderer& renderer, DrawList& draw, const StyleSnapshot& style) {
+    if (epoch_ != renderer.TextEpoch()) {
+        epoch_ = renderer.TextEpoch();
+        handle_ = 0xFFFFFFFFu;
+    }
+    UpdateTextArea();
+    EnsureLayout(renderer);
+    // 当前 UI Pro 用正值计算滚动距离，绘制与指针命中却使用带符号的文本偏移。
+    scrollX_ = std::min(offset_, std::max(0.f, handleWidth_ - TextArea().w + 2));
+    ScrollToCaret(renderer);
+    offset_ = scrollX_;
+    scrollX_ = -offset_;
+    Input::Paint(renderer, draw, style);
+    caretRect_.x -= offset_;
+}
+
+void FileView::ToolbarInput::OnPointerMove(const Point& point) {
+    scrollX_ = -offset_;
+    Input::OnPointerMove(point);
+    scrollX_ = -offset_;
+}
+
+void FileView::FocusInput(Input& input, bool selectAll) {
+    if (focused_ != &input) Blur();
+    focused_ = &input;
+    input.SetStateBit(ControlState::Focused, true);
+    if (selectAll) {
+        input.SetCaret(static_cast<int>(input.Text().size()));
+        input.SetCaret(0, true);
+    }
+    input.Invalidate();
+}
+
+void FileView::EditAddress() {
+    if (focused_ != &address_) address_.SetText(current_->path);
+    FocusInput(address_, true);
+}
+
+void FileView::SubmitAddress() {
+    std::wstring_view text = address_.Text();
+    const auto start = text.find_first_not_of(L" \t\r\n");
+    if (start == text.npos) return;
+    text = text.substr(start, text.find_last_not_of(L" \t\r\n") - start + 1);
+    if (text.size() >= 2 && text.front() == L'"' && text.back() == L'"')
+        text = text.substr(1, text.size() - 2);
+    if (text.empty()) return;
+
+    std::filesystem::path target(text);
+    if (target.has_root_name() && !target.has_root_directory() && !target.has_relative_path())
+        target /= L"\\";
+    Navigate((std::filesystem::path(current_->path) / target).lexically_normal().native());
 }
 
 void FileView::SetDark(bool dark) {
@@ -122,6 +228,7 @@ void FileView::SetSort(SortColumn column) {
 }
 
 void FileView::RebuildRows() {
+    layoutDirty_ = true;
     const auto selected = Selected();
     visible_.clear();
     if (current_) {
@@ -149,30 +256,16 @@ void FileView::RebuildRows() {
         }
     }
     list_->SetSelected(selection);
-    layoutDirty_ = true;
 }
 
 void FileView::Show(Snapshot snapshot) {
     if (!snapshot) return;
     const bool pathChanged = !current_ || current_->path != snapshot->path;
-    if (pathChanged) {
-        list_->SetSelected(-1);
-        paths_.clear();
-        std::vector<std::wstring> labels;
-        const std::filesystem::path path(snapshot->path);
-        auto at = path.root_path();
-        labels.push_back(at.native());
-        paths_.push_back(at.native());
-        for (const auto& part : path.relative_path()) {
-            at /= part;
-            labels.push_back(part.native());
-            paths_.push_back(at.native());
-        }
-        crumbs_.SetItems(std::move(labels));
-        scroll_.ScrollTo(0);
-    }
+    if (pathChanged) Visit(snapshot->path);
+    historyTarget_ = -1;
     current_ = std::move(snapshot);
-    RebuildRows();
+    if (pathChanged && !filter_.Text().empty()) SetFilter({});
+    else RebuildRows();
 }
 
 void FileView::Layout(Renderer& renderer) {
@@ -187,19 +280,37 @@ void FileView::Layout(Renderer& renderer) {
         control.Measure({box.w, box.h}, &renderer);
         control.Arrange(box);
     };
-    auto button = [&](Button& control, const Action& action, float x, float width) {
+    auto button = [&](Button& control, const Action& action, float x, const wchar_t* fallback) {
+        control.SetText(icons ? L"" : fallback);
         control.SetGlyph(icons ? action.glyph : 0);
         control.SetStateBit(ControlState::Disabled, !action.enabled());
-        arrange(control, {x, 10, width, 32});
+        arrange(control, {x, 10, 36, 32});
     };
-    button(up_, actions_.Get("folder.up"), 8, 94);
-    button(refresh_, actions_.Get("folder.refresh"), 106, 80);
-    const float filterX = std::max(198.f, client.w - 202.f);
-    arrange(crumbs_, {198, 10, std::max(1.f, filterX - 204.f), 32});
-    arrange(filter_, {filterX, 10, std::max(1.f, client.w - filterX - 8.f), 32});
-    arrange(sortName_, {18, 53, 120, 30});
-    arrange(sortSize_, {std::max(150.f, client.w - 142.f), 53, 120, 30});
+    button(back_, actions_.Get("folder.back"), 8, L"←");
+    button(forward_, actions_.Get("folder.forward"), 46, L"→");
+    button(up_, actions_.Get("folder.up"), 84, L"↑");
+    button(refresh_, actions_.Get("folder.refresh"), 122, L"↻");
+    const float filterWidth = std::clamp(client.w * .24f, 132.f, 230.f);
+    const float filterX = client.w - filterWidth - 12;
+    arrange(crumbs_, {172, 10, std::max(1.f, filterX - 186), 32});
+    arrange(address_, crumbs_.Bounds().Inflate(Insets(6, 0, 6, 0)));
+    arrange(filter_, {filterX, 10, filterWidth, 32});
+    auto header = [&](Button& control, const Action& action, SortColumn column, float x) {
+        std::wstring label = action.title;
+        if (sortColumn_ == column) label += descending_ ? L" ↓" : L" ↑";
+        control.SetText(std::move(label));
+        control.SetStateBit(ControlState::Disabled, !action.enabled());
+        arrange(control, {x, 53, 82, 30});
+    };
+    header(sortName_, actions_.Get("sort.name"), SortColumn::Name, 8);
+    header(sortSize_, actions_.Get("sort.size"), SortColumn::Size, client.w - 94);
     arrange(scroll_, {6, 86, std::max(1.f, client.w - 18), std::max(1.f, client.h - 118)});
+}
+
+bool FileView::IsVisible(const Control* control) const {
+    if (control == &address_) return focused_ == &address_;
+    if (control == &crumbs_) return focused_ != &address_;
+    return true;
 }
 
 void FileView::DrawIcons() {
@@ -232,11 +343,15 @@ void FileView::Draw(Renderer& renderer, Rect dirty) {
     const float w = bounds_.w, h = bounds_.h;
     draw_.Reset();
     draw_.FillRect(bounds_, base);
-    draw_.FillRound(crumbs_.Bounds().Inflate(Insets(6, 0, 6, 0)), 4, card);
-    draw_.StrokeRound(crumbs_.Bounds().Inflate(Insets(6, 0, 6, 0)), 4, 1, line);
+    if (IsVisible(&crumbs_)) {
+        draw_.FillRound(address_.Bounds(), 4, card);
+        draw_.StrokeRound(address_.Bounds(), 4, 1, line);
+    }
     draw_.FillRect({0, 52, w, h - 82}, card);
     for (const float y : {52.f, 83.f, h - 30}) draw_.FillRect({0, y, w, 1}, line);
-    for (auto* control : controls_) control->Paint(renderer, draw_, control->Style());
+    for (auto* control : controls_) {
+        if (IsVisible(control)) control->Paint(renderer, draw_, control->Style());
+    }
     DrawIcons();
 
     TextSpec label;
@@ -273,14 +388,19 @@ Rect FileView::Tick(float seconds) {
     return dirty;
 }
 
-bool FileView::KeyDown(int key) {
-    if (key == VK_F5) return actions_.HandleKey(key);
+bool FileView::KeyDown(int key, int modifiers) {
+    if (modifiers || key == VK_F5) {
+        if (actions_.HandleKey(key | modifiers)) return true;
+        if (!focused_ || (modifiers & shortcut::Alt) || key == VK_F5) return false;
+    }
     if (focused_) {
+        if (focused_->Composing()) return true;
         if (key == VK_ESCAPE) {
-            filter_.SetText({});
+            if (focused_ == &filter_) SetFilter({});
             Blur();
         } else {
             focused_->OnKeyDown(key);
+            if (focused_) focused_->Invalidate();
         }
         return true;
     }
@@ -300,9 +420,16 @@ void FileView::Char(wchar_t ch) {
     if (focused_) focused_->OnChar(ch);
 }
 
-Control* FileView::Hit(Point p) const {
+Control* FileView::Hit(Point p) {
+    if (current_ && IsVisible(&crumbs_) && address_.Bounds().Contains(p)) {
+        for (size_t i = 0; i < crumbs_.VisibleCount(); ++i) {
+            if (crumbs_.VisibleIndexAt(i) + 1 < static_cast<int>(paths_.size()) &&
+                crumbs_.VisibleRectAt(i).Contains(p)) return &crumbs_;
+        }
+        return &address_;
+    }
     for (auto* control : controls_) {
-        if (control->AcceptsPointer() && control->HitBounds().Contains(p)) return control;
+        if (IsVisible(control) && control->AcceptsPointer() && control->HitBounds().Contains(p)) return control;
     }
     return nullptr;
 }
@@ -322,9 +449,13 @@ void FileView::Move(Point p) {
 
 void FileView::Press(Point p, bool doubleClick) {
     pressed_ = Hit(p);
-    if (focused_ && focused_ != pressed_) focused_->SetStateBit(ControlState::Focused, false);
-    focused_ = pressed_ == &filter_ ? pressed_ : nullptr;
-    if (focused_) focused_->SetStateBit(ControlState::Focused, true);
+    if (pressed_ == &address_ && focused_ != &address_) {
+        pressed_ = nullptr;
+        ActionRegistry::Invoke(actions_.Get("folder.address"));
+        return;
+    }
+    if (pressed_ == &filter_) FocusInput(filter_, false);
+    else if (pressed_ != focused_) Blur();
     if (!pressed_) return;
     pressed_->SetStateBit(ControlState::Pressed, true);
     pressed_->OnPointerDown(p);
@@ -341,7 +472,10 @@ void FileView::Release(Point p) {
 }
 
 void FileView::Blur() {
-    if (focused_) focused_->SetStateBit(ControlState::Focused, false);
+    if (!focused_) return;
+    focused_->SetComposition({});
+    focused_->SetCaret(focused_->Caret());
+    focused_->SetStateBit(ControlState::Focused, false);
     focused_ = nullptr;
 }
 

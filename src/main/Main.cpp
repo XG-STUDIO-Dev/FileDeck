@@ -3,6 +3,7 @@
 #include "ui/FileView.h"
 
 #include <windowsx.h>
+#include <imm.h>
 #include <shellapi.h>
 #include <xgcrash/xgcrash.h>
 #include <xgsystem/xgsystem.h>
@@ -13,6 +14,22 @@
 namespace {
 
 constexpr UINT listingReady = WM_APP + 1;
+
+int KeyModifiers() {
+    int modifiers = 0;
+    if (GetKeyState(VK_CONTROL) < 0) modifiers |= filedeck::shortcut::Ctrl;
+    if (GetKeyState(VK_MENU) < 0) modifiers |= filedeck::shortcut::Alt;
+    if (GetKeyState(VK_SHIFT) < 0) modifiers |= filedeck::shortcut::Shift;
+    return modifiers;
+}
+
+std::wstring ImeText(HIMC context, DWORD part) {
+    const LONG bytes = ImmGetCompositionStringW(context, part, nullptr, 0);
+    if (bytes <= 0 || bytes % sizeof(wchar_t)) return {};
+    std::wstring text(bytes / sizeof(wchar_t), L'\0');
+    if (ImmGetCompositionStringW(context, part, text.data(), bytes) != bytes) return {};
+    return text;
+}
 
 class Window {
 public:
@@ -27,6 +44,10 @@ public:
         }
         Theme();
         xgui::Control::SetDirtyHook([this](xgui::Control* control) {
+            if (view_.NeedsLayout()) {
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
             while (control->Parent()) control = control->Parent();
             Invalidate(control->DamageBounds(*renderer_).Inflate(3));
         });
@@ -78,12 +99,24 @@ public:
             return 0;
         }
         case WM_KEYDOWN:
-            if (view_.KeyDown(static_cast<int>(wp))) return 0;
+        case WM_SYSKEYDOWN:
+            if (view_.KeyDown(static_cast<int>(wp), KeyModifiers())) {
+                Animate();
+                return 0;
+            }
             break;
         case WM_CHAR:
             view_.Char(static_cast<wchar_t>(wp));
             Animate();
             return 0;
+        case WM_IME_STARTCOMPOSITION:
+        case WM_IME_COMPOSITION:
+        case WM_IME_ENDCOMPOSITION:
+            if (auto* input = view_.FocusedInput()) {
+                Ime(*input, msg, lp);
+                return 0;
+            }
+            break;
         case WM_MOUSEMOVE: {
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd_, 0};
             TrackMouseEvent(&track);
@@ -91,10 +124,12 @@ public:
             Animate();
             return 0;
         }
-        case WM_SETCURSOR:
+        case WM_SETCURSOR: {
             if (LOWORD(lp) != HTCLIENT) break;
-            SetCursor(LoadCursorW(nullptr, view_.Cursor() == 1 ? IDC_HAND : IDC_ARROW));
+            const auto cursor = view_.Cursor();
+            SetCursor(LoadCursorW(nullptr, cursor == 2 ? IDC_IBEAM : cursor == 1 ? IDC_HAND : IDC_ARROW));
             return TRUE;
+        }
         case WM_MOUSELEAVE:
             view_.Move({-1, -1});
             Animate();
@@ -116,6 +151,7 @@ public:
             return 0;
         case WM_KILLFOCUS:
             view_.Blur();
+            Animate();
             return 0;
         case WM_MOUSEWHEEL: {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -125,11 +161,8 @@ public:
         }
         case WM_TIMER:
             if (wp != 1) break;
-            if (auto dirty = view_.Tick(0.016f); !dirty.Empty()) Invalidate(dirty);
-            else {
-                KillTimer(hwnd_, 1);
-                animating_ = false;
-            }
+            if (auto dirty = view_.Tick(timerMs_ * .001f); !dirty.Empty()) Invalidate(dirty);
+            else Animate(view_.FocusedInput() ? 500 : 0);
             return 0;
         case WM_DESTROY:
             PostQuitMessage(0);
@@ -139,8 +172,29 @@ public:
     }
 
 private:
-    void Animate() {
-        if (!animating_) animating_ = SetTimer(hwnd_, 1, 16, nullptr) != 0;
+    void Ime(xgui::Input& input, UINT msg, LPARAM flags) {
+        if (msg == WM_IME_ENDCOMPOSITION) input.SetComposition({});
+        else if (auto context = ImmGetContext(hwnd_)) {
+            if (msg == WM_IME_COMPOSITION) {
+                if (flags & GCS_RESULTSTR) input.CommitText(ImeText(context, GCS_RESULTSTR));
+                if (flags & GCS_COMPSTR) input.SetComposition(ImeText(context, GCS_COMPSTR));
+            }
+            const auto caret = input.CaretRect();
+            const float scale = renderer_->Scale();
+            CANDIDATEFORM candidate{};
+            candidate.dwStyle = CFS_CANDIDATEPOS;
+            candidate.ptCurrentPos = {std::lround(caret.x * scale), std::lround(caret.B() * scale)};
+            ImmSetCandidateWindow(context, &candidate);
+            ImmReleaseContext(hwnd_, context);
+        }
+        input.Invalidate();
+        Animate();
+    }
+
+    void Animate(UINT interval = 16) {
+        if (timerMs_ == interval) return;
+        if (!interval) KillTimer(hwnd_, 1);
+        timerMs_ = interval && SetTimer(hwnd_, 1, interval, nullptr) ? interval : 0;
     }
 
     void Invalidate(xgui::Rect rect) {
@@ -168,7 +222,7 @@ private:
     filedeck::LocalDirectory directory_;
     filedeck::FileView view_;
     std::unique_ptr<xgui::Renderer> renderer_ = std::make_unique<xgui::Renderer>();
-    bool animating_ = false;
+    UINT timerMs_ = 0;
 };
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

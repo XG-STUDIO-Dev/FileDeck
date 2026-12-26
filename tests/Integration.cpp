@@ -78,6 +78,108 @@ void CheckTheme(xgui::Renderer& renderer, bool dark) {
     Check(pixels[3] == 255 && (dark ? pixels[0] < 80 : pixels[0] > 200), "theme color");
 }
 
+void TestNavigation() {
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(840, 520), "navigation renderer");
+    std::wstring opened;
+    FileView view([&](std::wstring path) { opened = std::move(path); });
+    auto show = [&](std::wstring path, bool complete = true) {
+        auto snapshot = std::make_shared<Listing>();
+        snapshot->path = std::move(path);
+        snapshot->complete = complete;
+        snapshot->rows.push_back(std::make_shared<Entry>(L"图片", 0, true));
+        snapshot->rows.push_back(std::make_shared<Entry>(L"notes.txt", 21, false));
+        view.Show(snapshot);
+        view.Draw(renderer, renderer.ClientRect());
+        opened.clear();
+    };
+    auto click = [&](float x) {
+        view.Press({x, 24}, false);
+        view.Release({x, 24});
+    };
+    auto type = [&](std::wstring_view text) {
+        for (wchar_t ch : text) view.Char(ch);
+    };
+    auto edit = [&] {
+        Check(view.KeyDown('L', shortcut::Ctrl) && view.FocusedInput() &&
+              view.FocusedInput()->HasSelection(), "select address");
+    };
+
+    const std::wstring home = L"C:\\Projects\\Anvil";
+    const std::wstring other = L"C:\\Projects\\文件 夹";
+    Check(!view.KeyDown('L', shortcut::Ctrl), "address unavailable while starting");
+    show(home);
+    Check(!view.KeyDown(VK_LEFT, shortcut::Alt) && !view.KeyDown('L'), "initial history");
+    click(550);
+    Check(view.FocusedInput() && view.FocusedInput()->Text() == home, "click breadcrumb space");
+    view.KeyDown(VK_BACK);
+    Check(view.KeyDown(VK_RETURN) && opened.empty(), "empty address stays put");
+    type(L"discard");
+    Check(view.KeyDown(VK_ESCAPE) && !view.FocusedInput() && opened.empty(), "cancel address");
+
+    Check(view.KeyDown('F', shortcut::Ctrl), "focus filter");
+    type(L"NOTES");
+    Check(view.VisibleRows() == 1 && view.KeyDown(VK_F5) && opened == home, "refresh while filtering");
+    show(home);
+    Check(view.VisibleRows() == 1 && !view.KeyDown(VK_LEFT, shortcut::Alt), "refresh keeps filter and history");
+    edit();
+    type(L"../");
+    view.FocusedInput()->SetComposition(L"wen");
+    Check(view.KeyDown(VK_RETURN) && opened.empty(), "composition must not submit");
+    view.FocusedInput()->CommitText(L"文件 夹");
+    Check(view.KeyDown(VK_RETURN) && opened == other && !view.FocusedInput(), "relative address");
+    show(other, false);
+    Check(view.VisibleRows() == 2, "folder change clears filter");
+    show(other);
+    click(24);
+    Check(opened == home, "back button");
+    show(home);
+    Check(!view.KeyDown(VK_LEFT, shortcut::Alt), "only one entry per folder visit");
+    Check(view.KeyDown(VK_RIGHT, shortcut::Alt) && opened == other, "forward shortcut");
+    show(other);
+    Check(view.KeyDown(VK_LEFT, shortcut::Alt) && opened == home, "back shortcut");
+    show(home);
+    click(62);
+    Check(opened == other, "forward button");
+    show(other);
+    Check(view.KeyDown(VK_LEFT, shortcut::Alt), "back before branching");
+    show(home);
+    edit();
+    type(L"  \"D:\\Work Files\" ");
+    Check(view.KeyDown(VK_RETURN) && opened == L"D:\\Work Files", "quoted absolute path");
+    show(opened);
+    Check(!view.KeyDown(VK_RIGHT, shortcut::Alt), "new branch discards forward history");
+    click(186);
+    Check(opened == L"D:\\" && !view.FocusedInput(), "ancestor breadcrumb");
+    show(opened);
+    edit();
+    type(L"E:");
+    Check(view.KeyDown(VK_RETURN) && opened == L"E:\\", "drive root");
+    show(L"\\\\host\\share\\folder");
+    Check(view.KeyDown(VK_BACK) && opened == L"\\\\host\\share", "UNC parent");
+    show(opened);
+    Check(!view.KeyDown(VK_BACK), "stop at UNC share");
+
+    show(home);
+    edit();
+    type(std::wstring(160, L'a'));
+    view.Draw(renderer, renderer.ClientRect());
+    const auto* input = view.FocusedInput();
+    Check(input->Bounds().Contains({input->CaretRect().x, input->CaretRect().y}), "long path caret");
+    click(input->Bounds().R() - 50);
+    Check(input->Caret() > 120 && input->Caret() < 160, "click scrolled text");
+    view.KeyDown(VK_HOME);
+    view.Draw(renderer, renderer.ClientRect());
+    Check(input->CaretRect().x >= input->Bounds().x && input->CaretRect().x < input->Bounds().x + 20,
+          "return to path start");
+    view.KeyDown(VK_END);
+    view.Draw(renderer, renderer.ClientRect());
+    Check(input->CaretRect().x < input->Bounds().R() && input->Bounds().R() - input->CaretRect().x < 20,
+          "return to path end");
+    view.Blur();
+    Check(!view.FocusedInput() && opened.empty(), "blur cancels address");
+}
+
 void TestOffscreen() {
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(840, 520), "offscreen device");
@@ -117,6 +219,7 @@ void TestOffscreen() {
           "size sort");
     view.SetFilter({});
     view.Show(listing);
+    view.Draw(renderer, renderer.ClientRect());
     CheckTheme(renderer, false);
     Check(renderer.SavePng(L"light.png"), "save light preview");
     Check(view.KeyDown(VK_DOWN) && view.KeyDown(VK_RETURN) && opened == L"C:\\Projects\\Anvil\\assets", "enter");
@@ -167,6 +270,7 @@ int main(int argc, char** argv) {
     int result = 0;
     try {
         if (std::string_view(argv[1]) == "local") TestLocal();
+        else if (std::string_view(argv[1]) == "navigation") TestNavigation();
         else if (std::string_view(argv[1]) == "offscreen") TestOffscreen();
         else if (std::string_view(argv[1]) == "composition") TestComposition();
         else result = 1;

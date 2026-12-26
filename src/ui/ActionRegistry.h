@@ -7,6 +7,12 @@
 
 namespace filedeck {
 
+namespace shortcut {
+inline constexpr int Ctrl = 1 << 16;
+inline constexpr int Alt = 1 << 17;
+inline constexpr int Shift = 1 << 18;
+}
+
 struct Action {
     std::string_view id;
     const wchar_t* title;
@@ -26,6 +32,7 @@ public:
     }
 
     bool HandleKey(int key) const {
+        if (key <= 0) return false;
         for (const auto& action : actions_) {
             if (key == action.key) return Invoke(action);
         }
