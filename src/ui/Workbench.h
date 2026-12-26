@@ -1,5 +1,6 @@
 #pragma once
 
+#include "main/RemoteClient.h"
 #include "ui/FileView.h"
 #include "ui/TerminalPanel.h"
 
@@ -22,7 +23,9 @@ class Workbench {
 public:
     explicit Workbench(std::function<void(std::wstring)> open, std::function<void()> close = {},
                        std::function<void(FileOperationRequest)> operation = {}, std::wstring layoutPath = {},
-                       ShellIcons* icons = nullptr, std::function<void()> terminalNotify = {});
+                       ShellIcons* icons = nullptr, std::function<void()> terminalNotify = {},
+                       std::function<void(std::wstring, int, std::wstring, std::wstring)> remoteConnect = {},
+                       std::function<void(uint32_t)> remoteDisconnect = {});
     ~Workbench();
 
     void SetDark(bool dark);
@@ -61,6 +64,13 @@ public:
     bool TerminalFocused() const { return termFocused_; }
     const xgui::Rect& TerminalRect() const { return terminalRect_; }
 
+    void SetRemoteConnections(std::vector<RemoteConnection> connections);
+    void SetRemoteNotice(std::wstring text);
+    void OpenRemoteDialog();
+    void CloseRemoteDialog();
+    bool RemoteDialogOpen() const { return remoteOpen_; }
+    const std::vector<RemoteConnection>& RemoteConnections() const { return remoteConns_; }
+
 private:
     struct GitInfo {
         std::wstring key;
@@ -77,7 +87,7 @@ private:
         GitInfo info;
     };
     struct PanelRow {
-        enum Type { Action, Path, Favorite, FavAdd, Info, Close } type = Info;
+        enum Type { Action, Path, Favorite, FavAdd, Info, Close, RemoteNew, RemoteConn } type = Info;
         xgui::Rect rect;
         std::wstring text;
         std::wstring trailing;
@@ -102,7 +112,10 @@ private:
     void PaintTopBar(xgui::Renderer& renderer);
     void PaintSplitter(xgui::Renderer& renderer, int kind, const xgui::Rect& rect);
     void PaintPalette(xgui::Renderer& renderer);
+    void PaintRemoteDialog(xgui::Renderer& renderer);
     void PaintTerminal(xgui::Renderer& renderer);
+    void SubmitRemoteDialog();
+    void FocusRemoteInput(int index);
     void PasteClipboardToTerminal();
     void FillOpMenu(xgui::Menu& menu);
     void RefreshPalette();
@@ -122,6 +135,8 @@ private:
     void SaveLayout() const;
 
     std::function<void(std::wstring)> open_;
+    std::function<void(std::wstring, int, std::wstring, std::wstring)> remoteConnect_;
+    std::function<void(uint32_t)> remoteDisconnect_;
     FileView view_;
     TerminalPanel terminal_;
     xgui::Theme theme_;
@@ -129,6 +144,7 @@ private:
     xgui::MenuBar opMenu_;
     xgui::Button paletteButton_, btnNew_, btnRefresh_, btnRename_, btnDelete_;
     xgui::Input paletteInput_;
+    xgui::Input remoteTarget_, remotePassword_;
     std::vector<xgui::Control*> controls_;
     std::vector<xgui::Control*> topButtons_;
 
@@ -160,6 +176,12 @@ private:
     std::vector<const Action*> paletteItems_;
     int paletteActive_ = 0;
     xgui::Rect paletteRect_, paletteInputRect_;
+
+    bool remoteOpen_ = false;
+    int remoteFocus_ = 0;
+    std::wstring remoteError_, remotePending_, remoteNotice_;
+    std::vector<RemoteConnection> remoteConns_;
+    xgui::Rect remoteDialogRect_, remoteTargetRect_, remotePasswordRect_;
 
     std::wstring layoutPath_;
     std::map<std::string, bool> panels_;

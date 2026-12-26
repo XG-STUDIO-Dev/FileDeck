@@ -1088,6 +1088,112 @@ void TestTerminal() {
     std::filesystem::remove_all(dir, ignored);
 }
 
+void TestRemote() {
+    // sidecar 真实进程：就绪握手、无法连接的目标回传错误事件、析构时退出。
+    std::atomic<int> notified{0};
+    {
+        RemoteClient client([&] { ++notified; });
+        Check(client.WaitReady(8000), "remote sidecar ready");
+        Check(client.Connect(L"127.0.0.1", 1, L"tester", L"pw") > 0, "remote connect queued");
+        bool failed = false;
+        std::wstring error, target;
+        for (int i = 0; i < 800 && !failed; ++i) {
+            for (const auto& event : client.TakeEvents()) {
+                if (!event.error.empty()) {
+                    failed = true;
+                    error = event.error;
+                    target = event.target;
+                }
+            }
+            if (!failed) Sleep(20);
+        }
+        Check(failed && target == L"tester@127.0.0.1:1" && !error.empty(), "remote refused connection event");
+        Check(notified.load() > 0, "remote notify");
+        Check(client.Connections().empty(), "no stuck connection");
+    }
+
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(1320, 800), "remote renderer");
+    std::wstring opened;
+    std::wstring connectedHost, connectedUser, connectedPassword;
+    int connectedPort = 0;
+    uint32_t disconnected = 0;
+    Workbench workbench([&](std::wstring path) { opened = std::move(path); }, {}, {}, L"", nullptr, {},
+                        [&](std::wstring host, int port, std::wstring user, std::wstring password) {
+                            connectedHost = std::move(host);
+                            connectedPort = port;
+                            connectedUser = std::move(user);
+                            connectedPassword = std::move(password);
+                        },
+                        [&](uint32_t id) { disconnected = id; });
+    auto local = std::make_shared<Listing>();
+    local->path = L"C:\\Projects\\Anvil";
+    local->complete = local->watching = true;
+    local->rows.push_back(std::make_shared<Entry>(L"README.md", 2048, false));
+    workbench.Show(local);
+    workbench.Draw(renderer, renderer.ClientRect());
+
+    workbench.OpenRemoteDialog();
+    Check(workbench.RemoteDialogOpen(), "remote dialog opens");
+    for (const wchar_t ch : std::wstring(L"alice@example.com:2222")) workbench.Char(ch);
+    workbench.KeyDown(VK_TAB);
+    for (const wchar_t ch : std::wstring(L"s3cret")) workbench.Char(ch);
+    workbench.Tick(.016f);
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(renderer.SavePng(L"remote-dialog.png"), "save remote dialog");
+    workbench.KeyDown(VK_RETURN);
+    Check(!workbench.RemoteDialogOpen(), "remote dialog closes on submit");
+    Check(connectedHost == L"example.com" && connectedPort == 2222 && connectedUser == L"alice" &&
+          connectedPassword == L"s3cret", "remote dialog parses target");
+
+    workbench.OpenRemoteDialog();
+    for (const wchar_t ch : std::wstring(L"bad-target")) workbench.Char(ch);
+    workbench.KeyDown(VK_RETURN);
+    Check(workbench.RemoteDialogOpen(), "invalid target keeps dialog open");
+    workbench.KeyDown(VK_ESCAPE);
+    Check(!workbench.RemoteDialogOpen(), "escape closes remote dialog");
+
+    RemoteConnection conn;
+    conn.id = 3;
+    conn.port = 2222;
+    conn.host = L"example.com";
+    conn.user = L"alice";
+    conn.target = L"alice@example.com:2222";
+    conn.home = L"/home/alice";
+    workbench.SetRemoteConnections({conn});
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(renderer.SavePng(L"remote-panel.png"), "save remote panel");
+    Check(workbench.RemoteConnections().size() == 1, "remote connections stored");
+
+    // 左栏远程文件：新建行在 y≈285-305，连接行在 y≈310-330。
+    opened.clear();
+    workbench.Press({60, 318}, false);
+    workbench.Release({60, 318});
+    Check(opened == L"sftp://3/", "remote connection row opens sftp path");
+    workbench.Press({60, 293}, false);
+    workbench.Release({60, 293});
+    Check(workbench.RemoteDialogOpen(), "remote new row opens dialog");
+    workbench.KeyDown(VK_ESCAPE);
+
+    auto remote = std::make_shared<Listing>();
+    remote->path = L"sftp://3/docs";
+    remote->complete = true;
+    remote->rows.push_back(std::make_shared<Entry>(L"assets", 0, true, 133900000000000000ull, FILE_ATTRIBUTE_DIRECTORY));
+    remote->rows.push_back(std::make_shared<Entry>(L"notes.txt", 12, false, 133900000000000000ull, FILE_ATTRIBUTE_NORMAL));
+    workbench.Show(remote);
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(renderer.SavePng(L"remote-browse.png"), "save remote browse");
+    opened.clear();
+    workbench.Press({420, 168}, true);
+    workbench.Release({420, 168});
+    Check(opened == L"sftp://3/docs/assets", "remote folder navigates");
+    workbench.Press({420, 204}, true);
+    workbench.Release({420, 204});
+    Check(workbench.OperationStatus() == L"远程文件首版仅支持浏览", "remote file is read-only");
+    workbench.KeyDown(VK_F2);
+    Check(!workbench.FocusedInput(), "rename disabled on remote");
+}
+
 void TestComposition() {
     HWND hwnd = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 640, 480,
                                 nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -1121,6 +1227,7 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "workbench") TestWorkbench();
         else if (std::string_view(argv[1]) == "icons") TestIcons();
         else if (std::string_view(argv[1]) == "terminal") TestTerminal();
+        else if (std::string_view(argv[1]) == "remote") TestRemote();
         else if (std::string_view(argv[1]) == "composition") TestComposition();
         else result = 1;
     } catch (const std::exception& ex) {

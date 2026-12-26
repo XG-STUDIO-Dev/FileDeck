@@ -55,6 +55,7 @@ add_library(filedeck_lib STATIC
     src/main/Diagnostics.cpp
     src/main/FileOperations.cpp
     src/main/LocalDirectory.cpp
+    src/main/RemoteClient.cpp
     src/main/ShellIcons.cpp
     src/main/ShellMenu.cpp
     src/main/TerminalProcess.cpp
@@ -83,6 +84,19 @@ add_custom_command(TARGET FileDeck POST_BUILD
 install(TARGETS FileDeck RUNTIME DESTINATION .)
 install(FILES ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS} DESTINATION .)
 
+find_program(GO_EXECUTABLE NAMES go)
+if(GO_EXECUTABLE)
+    add_custom_target(filedeck_sidecar ALL
+        COMMAND "${GO_EXECUTABLE}" build -ldflags "-H=windowsgui -s -w" -o "$<TARGET_FILE_DIR:FileDeck>/filedeck-sidecar.exe" .
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/src/sidecar"
+        COMMENT "Building Go SFTP sidecar"
+        VERBATIM)
+    add_dependencies(FileDeck filedeck_sidecar)
+    install(FILES "$<TARGET_FILE_DIR:FileDeck>/filedeck-sidecar.exe" DESTINATION .)
+else()
+    message(WARNING "go not found; filedeck-sidecar.exe will not be built")
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(FileDeckTests tests/Integration.cpp)
@@ -99,7 +113,13 @@ if(BUILD_TESTING)
     add_test(NAME ui.icons COMMAND FileDeckTests icons)
     add_test(NAME ui.composition COMMAND FileDeckTests composition)
     add_test(NAME ui.terminal COMMAND FileDeckTests terminal)
+    add_test(NAME core.remote COMMAND FileDeckTests remote)
     set_tests_properties(core.local core.operations core.shellmenu ui.navigation ui.operations ui.context
                          ui.marquee ui.offscreen ui.workbench ui.icons ui.composition PROPERTIES TIMEOUT 30)
-    set_tests_properties(ui.terminal PROPERTIES TIMEOUT 90)
+    set_tests_properties(ui.terminal core.remote PROPERTIES TIMEOUT 90)
+    if(GO_EXECUTABLE)
+        add_test(NAME remote.sidecar COMMAND "${GO_EXECUTABLE}" test -count=1 -timeout 90s ./...
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/src/sidecar")
+        set_tests_properties(remote.sidecar PROPERTIES TIMEOUT 150)
+    endif()
 endif()

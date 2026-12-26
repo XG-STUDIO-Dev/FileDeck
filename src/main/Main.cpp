@@ -1,6 +1,7 @@
 #include "main/Diagnostics.h"
 #include "main/FileOperations.h"
 #include "main/LocalDirectory.h"
+#include "main/RemoteClient.h"
 #include "main/ShellMenu.h"
 #include "ui/Workbench.h"
 
@@ -13,6 +14,7 @@
 #include <xgui/Popup.h>
 
 #include <cmath>
+#include <optional>
 
 namespace {
 
@@ -21,6 +23,28 @@ constexpr UINT operationReady = WM_APP + 2;
 constexpr UINT menuReady = WM_APP + 3;
 constexpr UINT iconsReady = WM_APP + 4;
 constexpr UINT terminalReady = WM_APP + 5;
+constexpr UINT remoteReady = WM_APP + 6;
+
+struct RemoteTarget {
+    uint32_t connId = 0;
+    std::wstring remotePath;
+};
+
+std::optional<RemoteTarget> ParseRemotePath(const std::wstring& path) {
+    if (!path.starts_with(L"sftp://")) return std::nullopt;
+    const std::wstring_view rest = std::wstring_view(path).substr(7);
+    const auto slash = rest.find(L'/');
+    const std::wstring idText(rest.substr(0, slash));
+    if (idText.empty()) return std::nullopt;
+    wchar_t* end = nullptr;
+    const unsigned long id = std::wcstoul(idText.c_str(), &end, 10);
+    if (!end || *end != L'\0' || id == 0) return std::nullopt;
+    std::wstring remote(slash == std::wstring_view::npos ? std::wstring_view() : rest.substr(slash + 1));
+    while (!remote.empty() && remote.front() == L'/') remote.erase(remote.begin());
+    while (!remote.empty() && remote.back() == L'/') remote.pop_back();
+    if (remote.empty()) remote = L".";
+    return RemoteTarget{static_cast<uint32_t>(id), std::move(remote)};
+}
 
 int KeyModifiers() {
     int modifiers = 0;
@@ -45,12 +69,26 @@ public:
           operations_([hwnd] { PostMessageW(hwnd, operationReady, 0, 0); }, hwnd),
           shellMenu_(hwnd, menuReady),
           icons_([hwnd] { PostMessageW(hwnd, iconsReady, 0, 0); }),
-          view_([this](std::wstring path) { directory_.Open(std::move(path)); },
+          remote_([hwnd] { PostMessageW(hwnd, remoteReady, 0, 0); }),
+          view_([this](std::wstring path) {
+                    if (auto target = ParseRemotePath(path)) {
+                        if (remoteTicket_) remote_.CancelList(remoteTicket_);
+                        std::wstring display = L"sftp://" + std::to_wstring(target->connId) + L"/";
+                        if (target->remotePath != L".") display += target->remotePath;
+                        remoteTicket_ = remote_.List(target->connId, target->remotePath, display);
+                        return;
+                    }
+                    directory_.Open(std::move(path));
+                },
                 [hwnd] { DestroyWindow(hwnd); },
                 [this](filedeck::FileOperationRequest request) {
                     operations_.Enqueue(std::move(request));
                 },
-                {}, &icons_, [hwnd] { PostMessageW(hwnd, terminalReady, 0, 0); }) {
+                {}, &icons_, [hwnd] { PostMessageW(hwnd, terminalReady, 0, 0); },
+                [this](std::wstring host, int port, std::wstring user, std::wstring password) {
+                    remote_.Connect(host, port, user, password);
+                },
+                [this](uint32_t connId) { remote_.Disconnect(connId); }) {
         view_.SetShellMenu([this](filedeck::ShellRequest request) {
             request.shift = GetKeyState(VK_SHIFT) < 0;
             request.ctrl = GetKeyState(VK_CONTROL) < 0;
@@ -112,6 +150,28 @@ public:
         case terminalReady:
             if (auto dirty = view_.Tick(0.f); !dirty.Empty()) Invalidate(dirty);
             return 0;
+        case remoteReady: {
+            for (const auto& event : remote_.TakeEvents())
+                if (!event.error.empty()) view_.SetRemoteNotice(event.target + L" 连接失败：" + event.error);
+            view_.SetRemoteConnections(remote_.Connections());
+            for (auto& result : remote_.TakeListings()) {
+                if (result.ticket != remoteTicket_) continue;
+                remoteTicket_ = 0;
+                if (result.cancelled) continue;
+                auto listing = std::make_shared<filedeck::Listing>();
+                listing->path = result.path;
+                listing->rows = std::move(result.rows);
+                listing->complete = result.error.empty() ? result.complete : true;
+                if (!result.error.empty()) {
+                    listing->error = 1;
+                    listing->detail = result.error;
+                }
+                view_.Show(std::move(listing));
+            }
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            Animate();
+            return 0;
+        }
         case listingReady:
             if (auto snapshot = directory_.Take()) {
                 view_.Show(std::move(snapshot));
@@ -327,9 +387,11 @@ private:
     filedeck::FileOperationQueue operations_;
     filedeck::ShellMenu shellMenu_;
     filedeck::ShellIcons icons_;
+    filedeck::RemoteClient remote_;
     filedeck::Workbench view_;
     std::unique_ptr<xgui::Renderer> renderer_ = std::make_unique<xgui::Renderer>();
     UINT timerMs_ = 0;
+    uint64_t remoteTicket_ = 0;
 };
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

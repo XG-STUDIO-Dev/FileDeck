@@ -176,8 +176,12 @@ std::wstring Trim(const std::wstring& text) {
 
 Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void()> close,
                      std::function<void(FileOperationRequest)> operation, std::wstring layoutPath, ShellIcons* icons,
-                     std::function<void()> terminalNotify)
+                     std::function<void()> terminalNotify,
+                     std::function<void(std::wstring, int, std::wstring, std::wstring)> remoteConnect,
+                     std::function<void(uint32_t)> remoteDisconnect)
     : open_(std::move(open)),
+      remoteConnect_(std::move(remoteConnect)),
+      remoteDisconnect_(std::move(remoteDisconnect)),
       view_([this](std::wstring path) { if (open_) open_(std::move(path)); }, std::move(close), std::move(operation), icons),
       terminal_(std::move(terminalNotify)) {
     for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.tabs", "panel.quick",
@@ -193,7 +197,8 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
     }
     view_.SetPanelHooks([this](std::string_view id) { return PanelVisible(id); },
                         [this](std::string_view id) { TogglePanel(id); });
-    controls_ = {&opMenu_, &paletteButton_, &btnNew_, &btnRefresh_, &btnRename_, &btnDelete_, &paletteInput_};
+    controls_ = {&opMenu_, &paletteButton_, &btnNew_, &btnRefresh_, &btnRename_, &btnDelete_, &paletteInput_,
+                 &remoteTarget_, &remotePassword_};
     topButtons_ = {&paletteButton_, &btnNew_, &btnRefresh_, &btnRename_, &btnDelete_};
     for (auto* control : controls_) control->AttachTheme(&theme_);
     opMenu_.AddItem(L"操作", [this](Menu& menu) { FillOpMenu(menu); });
@@ -216,6 +221,11 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
         paletteQuery_ = text;
         RefreshPalette();
     });
+    remoteTarget_.SetPlaceholder(L"user@host[:port]");
+    remotePassword_.SetPlaceholder(L"密码");
+    remotePassword_.SetPassword(true);
+    remoteTarget_.SetOnChange([this](const std::wstring&) { remoteError_.clear(); });
+    remotePassword_.SetOnChange([this](const std::wstring&) { remoteError_.clear(); });
     LoadQuickFolders(quick_);
     LoadDrives(drives_);
     LoadLayout();
@@ -264,12 +274,20 @@ void Workbench::UpdatePath() {
     const std::wstring& path = current->path;
     if (path == lastPath_) return;
     lastPath_ = path;
-    terminal_.SetCwd(path);
+    const bool remote = path.starts_with(L"sftp://");
+    if (remote) {
+        git_ = GitInfo{};
+        ++gitGeneration_;
+        gitRequested_.clear();
+        remoteNotice_.clear();
+    } else {
+        terminal_.SetCwd(path);
+        QueryGit(path);
+    }
     const auto it = std::find(tabs_.begin(), tabs_.end(), path);
     if (it != tabs_.end()) tabs_.erase(it);
     tabs_.insert(tabs_.begin(), path);
     if (tabs_.size() > kMaxTabs) tabs_.resize(kMaxTabs);
-    QueryGit(path);
     layoutDirty_ = true;
 }
 
@@ -525,6 +543,14 @@ void Workbench::Layout(Renderer& renderer) {
         paletteInputRect_ = {paletteRect_.x + 10, paletteRect_.y + 10, pw - 20, 36};
         arrange(paletteInput_, paletteInputRect_);
     }
+    if (remoteOpen_) {
+        const float pw = std::min(420.f, std::max(240.f, w - 80.f));
+        remoteDialogRect_ = {client.x + (w - pw) * .5f, client.y + 110.f, pw, 178.f};
+        remoteTargetRect_ = {remoteDialogRect_.x + 16, remoteDialogRect_.y + 46, pw - 32, 34};
+        remotePasswordRect_ = {remoteDialogRect_.x + 16, remoteDialogRect_.y + 92, pw - 32, 34};
+        arrange(remoteTarget_, remoteTargetRect_);
+        arrange(remotePassword_, remotePasswordRect_);
+    }
     view_.SetFrame(viewFrame_);
     BuildPanels();
     layoutDirty_ = false;
@@ -581,10 +607,40 @@ void Workbench::BuildPanels() {
             gap(y);
         }
         if (PanelVisible("panel.remote") && addSection(y, x, w, bottom, "panel.remote", L"远程文件", true)) {
-            PanelRow row;
-            row.type = PanelRow::Info;
-            row.text = L"SFTP 尚未接入";
-            addRow(y, x, w, bottom, row);
+            PanelRow add;
+            add.type = PanelRow::RemoteNew;
+            add.text = L"＋ 新建 SFTP 连接";
+            add.enabled = static_cast<bool>(remoteConnect_);
+            addRow(y, x, w, bottom, add);
+            auto addConnection = [&](const RemoteConnection& conn) {
+                PanelRow row;
+                row.type = PanelRow::RemoteConn;
+                row.index = static_cast<int>(conn.id);
+                row.path = L"sftp://" + std::to_wstring(conn.id) + L"/";
+                row.text = conn.target.empty() ? conn.user + L"@" + conn.host : conn.target;
+                row.trailing = L"✕";
+                row.strong = lastPath_.starts_with(row.path);
+                addRow(y, x, w, bottom, row);
+            };
+            for (const auto& conn : remoteConns_) addConnection(conn);
+            if (!remotePending_.empty()) {
+                PanelRow row;
+                row.type = PanelRow::Info;
+                row.text = L"正在连接 " + remotePending_ + L"…";
+                addRow(y, x, w, bottom, row);
+            }
+            if (!remoteNotice_.empty()) {
+                PanelRow row;
+                row.type = PanelRow::Info;
+                row.text = remoteNotice_;
+                addRow(y, x, w, bottom, row);
+            }
+            if (remoteConns_.empty() && remotePending_.empty() && remoteNotice_.empty()) {
+                PanelRow row;
+                row.type = PanelRow::Info;
+                row.text = L"尚未连接 SFTP";
+                addRow(y, x, w, bottom, row);
+            }
             gap(y);
         }
         if (git_.repo && PanelVisible("panel.git")) {
@@ -674,10 +730,27 @@ void Workbench::BuildPanels() {
             gap(y);
         }
         if (PanelVisible("panel.network") && addSection(y, x, w, bottom, "panel.network", L"网络位置", true)) {
-            PanelRow row;
-            row.type = PanelRow::Info;
-            row.text = L"网络位置尚未接入";
-            addRow(y, x, w, bottom, row);
+            PanelRow add;
+            add.type = PanelRow::RemoteNew;
+            add.text = L"＋ 新建 SFTP 连接";
+            add.enabled = static_cast<bool>(remoteConnect_);
+            addRow(y, x, w, bottom, add);
+            for (const auto& conn : remoteConns_) {
+                PanelRow row;
+                row.type = PanelRow::RemoteConn;
+                row.index = static_cast<int>(conn.id);
+                row.path = L"sftp://" + std::to_wstring(conn.id) + L"/";
+                row.text = L"SFTP · " + (conn.target.empty() ? conn.user + L"@" + conn.host : conn.target);
+                row.trailing = L"✕";
+                row.strong = lastPath_.starts_with(row.path);
+                if (!addRow(y, x, w, bottom, row)) break;
+            }
+            if (remoteConns_.empty()) {
+                PanelRow row;
+                row.type = PanelRow::Info;
+                row.text = L"暂无网络位置";
+                addRow(y, x, w, bottom, row);
+            }
             gap(y);
         }
     }
@@ -690,6 +763,11 @@ void Workbench::BuildPanels() {
 }
 
 xgui::Control* Workbench::HitControl(xgui::Point point) {
+    if (remoteOpen_) {
+        if (remoteTargetRect_.Contains(point)) return &remoteTarget_;
+        if (remotePasswordRect_.Contains(point)) return &remotePassword_;
+        return nullptr;
+    }
     if (paletteOpen_) return paletteInputRect_.Contains(point) ? &paletteInput_ : nullptr;
     if (opMenu_.Bounds().Contains(point) && opMenu_.AcceptsPointer()) return &opMenu_;
     for (auto* control : topButtons_)
@@ -729,6 +807,16 @@ void Workbench::ActivateRow(const PanelRow& row, float pointX) {
     case PanelRow::FavAdd:
         AddFavoriteCurrent();
         break;
+    case PanelRow::RemoteNew:
+        OpenRemoteDialog();
+        break;
+    case PanelRow::RemoteConn:
+        if (pointX >= row.rect.R() - 24) {
+            if (remoteDisconnect_) remoteDisconnect_(static_cast<uint32_t>(row.index));
+        } else if (open_) {
+            open_(row.path);
+        }
+        break;
     case PanelRow::Close:
         TogglePanel(row.id);
         break;
@@ -751,6 +839,94 @@ void Workbench::RemoveFavorite(int index) {
     favorites_.erase(favorites_.begin() + index);
     SaveLayout();
     layoutDirty_ = true;
+}
+
+void Workbench::SetRemoteConnections(std::vector<RemoteConnection> connections) {
+    remoteConns_ = std::move(connections);
+    if (!remotePending_.empty()) {
+        const bool arrived = std::any_of(remoteConns_.begin(), remoteConns_.end(),
+                                         [this](const RemoteConnection& c) { return c.target == remotePending_; });
+        if (arrived) remotePending_.clear();
+    }
+    layoutDirty_ = true;
+}
+
+void Workbench::SetRemoteNotice(std::wstring text) {
+    remoteNotice_ = std::move(text);
+    remotePending_.clear();
+    layoutDirty_ = true;
+}
+
+void Workbench::OpenRemoteDialog() {
+    if (remoteOpen_) return;
+    if (paletteOpen_) ClosePalette();
+    remoteOpen_ = true;
+    remoteError_.clear();
+    remoteTarget_.SetText(L"");
+    remotePassword_.SetText(L"");
+    FocusRemoteInput(0);
+    layoutDirty_ = true;
+}
+
+void Workbench::CloseRemoteDialog() {
+    if (!remoteOpen_) return;
+    remoteOpen_ = false;
+    remoteTarget_.SetStateBit(ControlState::Focused, false);
+    remotePassword_.SetStateBit(ControlState::Focused, false);
+    remoteTarget_.SetText(L"");
+    remotePassword_.SetText(L"");
+    remoteError_.clear();
+    layoutDirty_ = true;
+}
+
+void Workbench::FocusRemoteInput(int index) {
+    remoteFocus_ = index ? 1 : 0;
+    remoteTarget_.SetStateBit(ControlState::Focused, remoteFocus_ == 0);
+    remotePassword_.SetStateBit(ControlState::Focused, remoteFocus_ == 1);
+    remoteTarget_.Invalidate();
+    remotePassword_.Invalidate();
+    layoutDirty_ = true;
+}
+
+void Workbench::SubmitRemoteDialog() {
+    const std::wstring target = Trim(remoteTarget_.Text());
+    const auto at = target.rfind(L'@');
+    if (at == std::wstring::npos || at == 0 || at + 1 >= target.size()) {
+        remoteError_ = L"格式应为 user@host[:port]";
+        layoutDirty_ = true;
+        return;
+    }
+    const std::wstring user = target.substr(0, at);
+    std::wstring hostPort = target.substr(at + 1);
+    int port = 22;
+    const auto colon = hostPort.rfind(L':');
+    if (colon != std::wstring::npos) {
+        const std::wstring portText = hostPort.substr(colon + 1);
+        wchar_t* end = nullptr;
+        const long value = std::wcstol(portText.c_str(), &end, 10);
+        if (portText.empty() || !end || *end != L'\0' || value <= 0 || value > 65535) {
+            remoteError_ = L"端口应为 1–65535";
+            layoutDirty_ = true;
+            return;
+        }
+        port = static_cast<int>(value);
+        hostPort = hostPort.substr(0, colon);
+    }
+    if (hostPort.empty()) {
+        remoteError_ = L"格式应为 user@host[:port]";
+        layoutDirty_ = true;
+        return;
+    }
+    if (!remoteConnect_) {
+        remoteError_ = L"远程连接尚未配置";
+        layoutDirty_ = true;
+        return;
+    }
+    const std::wstring password = remotePassword_.Text();
+    remotePending_ = target;
+    remoteNotice_.clear();
+    CloseRemoteDialog();
+    remoteConnect_(hostPort, port, user, password);
 }
 
 void Workbench::OpenPalette() {
@@ -835,6 +1011,12 @@ void Workbench::Move(xgui::Point point) {
         view_.Move(point);
         return;
     }
+    if (remoteOpen_) {
+        if (pressedCtl_ == &remoteTarget_ || pressedCtl_ == &remotePassword_) { pressedCtl_->OnPointerMove(point); return; }
+        if (remoteTargetRect_.Contains(point)) remoteTarget_.OnPointerMove(point);
+        else if (remotePasswordRect_.Contains(point)) remotePassword_.OnPointerMove(point);
+        return;
+    }
     if (paletteOpen_) {
         if (paletteInputRect_.Contains(point)) paletteInput_.OnPointerMove(point);
         return;
@@ -877,6 +1059,25 @@ void Workbench::Move(xgui::Point point) {
 
 void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
     mouse_ = point;
+    if (remoteOpen_) {
+        if (!remoteDialogRect_.Contains(point)) {
+            CloseRemoteDialog();
+            return;
+        }
+        if (remoteTargetRect_.Contains(point)) {
+            FocusRemoteInput(0);
+            pressedCtl_ = &remoteTarget_;
+            remoteTarget_.SetStateBit(ControlState::Pressed, true);
+            remoteTarget_.OnPointerDown(point);
+        } else if (remotePasswordRect_.Contains(point)) {
+            FocusRemoteInput(1);
+            pressedCtl_ = &remotePassword_;
+            remotePassword_.SetStateBit(ControlState::Pressed, true);
+            remotePassword_.OnPointerDown(point);
+        }
+        layoutDirty_ = true;
+        return;
+    }
     if (paletteOpen_) {
         if (paletteRect_.Contains(point)) {
             if (paletteInputRect_.Contains(point)) {
@@ -944,6 +1145,10 @@ void Workbench::Release(xgui::Point point) {
         pressedCtl_ = nullptr;
         control->SetStateBit(ControlState::Pressed, false);
         control->OnPointerUp(point);
+        if (control == &remoteTarget_ || control == &remotePassword_) {
+            layoutDirty_ = true;
+            return;
+        }
         if (control == HitControl(point) && control != &opMenu_ && control != &paletteInput_)
             control->OnActivate();
         layoutDirty_ = true;
@@ -995,13 +1200,14 @@ bool Workbench::ContextMenu(std::optional<xgui::Point> point) {
 
 void Workbench::Blur() {
     if (paletteOpen_) ClosePalette();
+    if (remoteOpen_) CloseRemoteDialog();
     termFocused_ = false;
     terminal_.SetFocused(false);
     view_.Blur();
 }
 
 bool Workbench::Wheel(xgui::Point point, float steps) {
-    if (paletteOpen_) return true;
+    if (remoteOpen_ || paletteOpen_) return true;
     if (bottomShown_ && terminalRect_.Contains(point)) return terminal_.Wheel(steps);
     if (leftRect_.Contains(point) || rightRect_.Contains(point) || bottomRect_.Contains(point)) return true;
     return view_.Wheel(point, steps);
@@ -1009,6 +1215,7 @@ bool Workbench::Wheel(xgui::Point point, float steps) {
 
 int Workbench::Cursor() const {
     if (dragKind_ || hotSplit_) return 0;
+    if (remoteOpen_) return remoteTargetRect_.Contains(mouse_) || remotePasswordRect_.Contains(mouse_) ? 2 : 0;
     if (paletteOpen_) return paletteInputRect_.Contains(mouse_) ? 2 : 0;
     if (hoverCtl_) return hoverCtl_->CursorKind();
     if (viewFrame_.Contains(mouse_)) return view_.Cursor();
@@ -1017,6 +1224,23 @@ int Workbench::Cursor() const {
 }
 
 bool Workbench::KeyDown(int key, int modifiers) {
+    if (remoteOpen_) {
+        if (key == VK_ESCAPE) {
+            CloseRemoteDialog();
+            return true;
+        }
+        if (key == VK_RETURN) {
+            SubmitRemoteDialog();
+            return true;
+        }
+        if (key == VK_TAB) {
+            FocusRemoteInput(remoteFocus_ == 0 ? 1 : 0);
+            return true;
+        }
+        (remoteFocus_ == 0 ? remoteTarget_ : remotePassword_).OnKeyDown(key);
+        layoutDirty_ = true;
+        return true;
+    }
     if (paletteOpen_) {
         if (key == VK_ESCAPE) {
             ClosePalette();
@@ -1054,6 +1278,11 @@ bool Workbench::KeyDown(int key, int modifiers) {
 }
 
 void Workbench::Char(wchar_t ch) {
+    if (remoteOpen_) {
+        (remoteFocus_ == 0 ? remoteTarget_ : remotePassword_).OnChar(ch);
+        layoutDirty_ = true;
+        return;
+    }
     if (paletteOpen_) {
         paletteInput_.OnChar(ch);
         layoutDirty_ = true;
@@ -1081,6 +1310,7 @@ void Workbench::PasteClipboardToTerminal() {
 }
 
 xgui::Input* Workbench::FocusedInput() {
+    if (remoteOpen_) return remoteFocus_ == 0 ? &remoteTarget_ : &remotePassword_;
     if (paletteOpen_) return &paletteInput_;
     return view_.FocusedInput();
 }
@@ -1131,6 +1361,7 @@ void Workbench::Paint(Renderer& renderer) {
     PaintSplitter(renderer, 2, rightSplit_);
     PaintSplitter(renderer, 3, bottomSplit_);
     if (paletteOpen_) PaintPalette(renderer);
+    if (remoteOpen_) PaintRemoteDialog(renderer);
 }
 
 void Workbench::PaintTopBar(Renderer& renderer) {
@@ -1217,8 +1448,8 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
     const auto id = renderer.AddText(row.text, spec, textW);
     draw_.Text(id, {row.rect.x + 8, row.rect.y + 3, textW, 19}, fg);
     if (!row.trailing.empty()) {
-        const bool removeButton = row.type == PanelRow::Favorite;
-        Color trailColor = row.type == PanelRow::Action ? tertiary : tertiary;
+        const bool removeButton = row.type == PanelRow::Favorite || row.type == PanelRow::RemoteConn;
+        Color trailColor = tertiary;
         if (removeButton && hot && mouse_.x >= row.rect.R() - 24) trailColor = accent;
         if (row.type == PanelRow::Action || row.type == PanelRow::Favorite) spec.size = 11;
         spec.align = 2;
@@ -1226,8 +1457,44 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
         const auto tid = renderer.AddText(row.trailing, spec, tw);
         if (removeButton && hot && mouse_.x >= row.rect.R() - 24)
             draw_.FillRound({row.rect.R() - 24, row.rect.y + 2, 22, row.rect.h - 4}, 4, hover);
-        draw_.Text(tid, {row.rect.R() - 8 - tw, row.rect.y + (row.type == PanelRow::Favorite ? 4.f : 5.f), tw, 18}, trailColor);
+        draw_.Text(tid, {row.rect.R() - 8 - tw, row.rect.y + (removeButton ? 4.f : 5.f), tw, 18}, trailColor);
     }
+}
+
+void Workbench::PaintRemoteDialog(Renderer& renderer) {
+    const auto accent = theme_.ColorOf("surface.accent", Color{});
+    const auto overlay = theme_.ColorOf("surface.overlay", Color{});
+    const auto line = theme_.ColorOf("stroke.subtle", Color{});
+    const auto primary = theme_.ColorOf("text.primary", Color{});
+    const auto tertiary = theme_.ColorOf("text.tertiary", Color{});
+    draw_.FillRect(bounds_, Color::Black(.28f));
+    draw_.FillRound({remoteDialogRect_.x, remoteDialogRect_.y + 2, remoteDialogRect_.w, remoteDialogRect_.h}, 8, Color::Black(.14f));
+    draw_.FillRound(remoteDialogRect_, 8, overlay);
+    draw_.StrokeRound(remoteDialogRect_, 8, 1, line);
+    const std::wstring family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+    TextSpec title;
+    title.family = family;
+    title.size = 14;
+    title.weight = 600;
+    const auto tid = renderer.AddText(L"新建 SFTP 连接", title, remoteDialogRect_.w - 32);
+    draw_.Text(tid, {remoteDialogRect_.x + 16, remoteDialogRect_.y + 14, remoteDialogRect_.w - 32, 22}, primary);
+    TextSpec label;
+    label.family = family;
+    label.size = 11;
+    const auto serverId = renderer.AddText(L"服务器", label, 80);
+    draw_.Text(serverId, {remoteDialogRect_.x + 16, remoteDialogRect_.y + 32, 80, 14}, tertiary);
+    const auto passId = renderer.AddText(L"密码", label, 80);
+    draw_.Text(passId, {remoteDialogRect_.x + 16, remoteDialogRect_.y + 78, 80, 14}, tertiary);
+    remoteTarget_.Paint(renderer, draw_, remoteTarget_.Style());
+    remotePassword_.Paint(renderer, draw_, remotePassword_.Style());
+    TextSpec foot;
+    foot.family = family;
+    foot.size = 11;
+    foot.ellipsis = true;
+    const std::wstring tip = remoteError_.empty() ? L"Tab 切换字段   Enter 连接   Esc 取消" : remoteError_;
+    const auto fid = renderer.AddText(tip, foot, remoteDialogRect_.w - 32);
+    draw_.Text(fid, {remoteDialogRect_.x + 16, remoteDialogRect_.B() - 28, remoteDialogRect_.w - 32, 18},
+               remoteError_.empty() ? tertiary : accent);
 }
 
 void Workbench::PaintSplitter(Renderer&, int kind, const xgui::Rect& rect) {

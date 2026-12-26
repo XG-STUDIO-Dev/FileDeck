@@ -25,6 +25,7 @@ struct Listing {
     std::wstring path;
     std::vector<Row> rows;
     uint32_t error = 0;
+    std::wstring detail;   // 错误说明或远程只读提示
     bool complete = false;
     bool watching = false;
 };

@@ -16,7 +16,7 @@
 | --- | --- |
 | `src/main/` | C++ 前端入口、生命周期、窗口、本地文件 Provider、Win32/Shell 集成、与 Go sidecar 的 IPC，以及模块装配。 |
 | `src/ui/` | 基于 XG STUDIO C++ UI Pro 的界面：Dock 布局、ActionRegistry、文件列表以及左右栏/底部面板。 |
-| `src/sidecar/` | 规划中的 Go 远程文件 sidecar。第一版只支持 SFTP；不要把它用于本地目录热路径。 |
+| `src/sidecar/` | Go 远程文件 sidecar（独立进程 `filedeck-sidecar.exe`），第一版只支持 SFTP；不要把它用于本地目录热路径。 |
 | `assets/` | 图标、主题和静态资源。系列 Logo 在 `assets/logo/anvil-files-deck.svg`。 |
 | `third_party/<owner>/<repo>/` | 需要随仓库交付的第三方源码；不要只放一个 README 占位。 |
 
@@ -26,7 +26,7 @@
 - **本地文件**：C++。接入 `XGStudio-cpp-Core` 的 FS / Watch / Crash / Secure 等实际能力，不要只链接基础模块或把源码放进 `third_party` 当摆设。Win32 Shell（图标、`IFileOperation`、拖放、右键）也留在 C++。
 - **远程文件**：Go sidecar，独立进程，通过命名管道和二进制帧/Protobuf 通信。发挥 Go 在并发 I/O、网络、连接池、重试和内存安全上的优势；不要用 cgo 把 Go 嵌进 C++ 进程。
 - **Git**：优先复用 GitForge 已验证的命令封装/状态解析；第一版不做 diff 编辑器和分支图。
-- **终端**：放在后期。用 ConPTY + 成熟 VT 解析库，不要从零手写 ANSI 解析；回退默认保持 PowerShell，不要悄悄换成 cmd。
+- **终端**：用 ConPTY + 成熟 VT 解析库（已内置 `third_party/neovim/libvterm`），不要从零手写 ANSI 解析；回退默认保持 PowerShell，不要悄悄换成 cmd。
 
 C++ 统一使用 MSVC `/MD`（不用 `/MT`），VC 运行库随应用 app-local 部署。接入 Core / UI Pro 时优先检查现有本地副本和 CMake 目标，通过路径变量或子模块引用，不要写死个人机器的绝对路径。新增模块后同步更新 Core 的 Info 模块清单（如果该版本要求）。
 
@@ -72,6 +72,7 @@ C++ 统一使用 MSVC `/MD`（不用 `/MT`），VC 运行库随应用 app-local 
 - 命名管道仅允许当前用户访问；协议带版本握手，支持取消、分块列表、流式读写和背压。
 - 列表/元数据批量返回，避免逐文件 RPC；文件内容分块传输，禁止无界缓冲。
 - 第一版只实现 SFTP；WebDAV / S3 / FTP 等后续按真实需求加，不要提前堆协议。
+- 首版 SSH 不校验 known_hosts / 主机指纹（`ssh.InsecureIgnoreHostKey`），属于已知限制，接入保存的主机指纹前必须在文档和汇报里说明。
 
 ## UI 与资源
 
@@ -99,8 +100,8 @@ cmake --install .build --config Release --prefix .build/package
 ```
 
 - 依赖目录默认名为 `XGStudio-cpp-Core` 和 `XGStudio-cpp-UI-Pro`。也可在首次配置时传 `-DXGSTUDIO_ROOT=<共同父目录>`，或分别用 CMake 变量 `XG_CORE_DIR`、`XG_UI_PRO_DIR` 指定源码根目录。
-- 程序为 `.build/Release/FileDeck.exe`，可传入一个目录参数，默认浏览当前工作目录。安装目录包含程序和 app-local VC 运行库。Go sidecar 尚未接入。
-- `core.local` 使用临时目录验证枚举和监听；`ui.navigation` 离屏验证地址栏、面包屑、导航历史和筛选焦点；`ui.offscreen` 在构建目录生成 `light.png`、`dark.png`；`ui.composition` 用隐藏窗口验证 DirectComposition。
+- 程序为 `.build/Release/FileDeck.exe`，可传入一个目录参数，默认浏览当前工作目录。安装目录包含程序、`filedeck-sidecar.exe` 和 app-local VC 运行库；sidecar 由 CMake 调用 Go 工具链构建（找不到 `go` 时警告并跳过；也可用环境变量 `FILEDECK_SIDECAR` 覆盖 sidecar 路径）。
+- `core.local` 使用临时目录验证枚举和监听；`ui.navigation` 离屏验证地址栏、面包屑、导航历史和筛选焦点；`ui.offscreen` 在构建目录生成 `light.png`、`dark.png`；`ui.composition` 用隐藏窗口验证 DirectComposition；`core.remote` 启动真实 sidecar 验证握手和连接失败事件；`remote.sidecar` 在 `src/sidecar/` 运行 Go 端到端测试（内置 ssh+sftp 测试服务器）。
 
 - 代码落地后按改动范围完成编译和相关验证；涉及 UI/窗口时优先离屏渲染验证，不在用户主桌面随意弹出可见 GUI 窗口。
 - 用无头 Edge/Chrome 做界面测试时，只清理本次启动的进程树，禁止按进程名批量关闭浏览器。

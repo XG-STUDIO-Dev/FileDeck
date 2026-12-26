@@ -20,6 +20,22 @@ namespace {
 
 using namespace xgui;
 
+bool IsRemotePath(std::wstring_view path) {
+    return path.starts_with(L"sftp://");
+}
+
+std::wstring RemoteRoot(std::wstring_view path) {
+    const auto scheme = path.find(L"//");
+    if (scheme == std::wstring_view::npos) return std::wstring(path);
+    const auto slash = path.find(L'/', scheme + 2);
+    return std::wstring(slash == std::wstring_view::npos ? std::wstring_view(path) : path.substr(0, slash + 1));
+}
+
+std::wstring RemoteJoin(const std::wstring& base, std::wstring_view name) {
+    if (base.ends_with(L"/")) return base + std::wstring(name);
+    return base + L"/" + std::wstring(name);
+}
+
 std::wstring SizeLabel(uint64_t bytes) {
     constexpr const wchar_t* units[] = {L"B", L"KB", L"MB", L"GB", L"TB", L"PB", L"EB"};
     size_t unit = 0;
@@ -131,11 +147,19 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
         {"folder.refresh", L"刷新", 0xE72C, VK_F5,
             [this] { return current_ != nullptr; }, [this] { Navigate(current_->path); }},
         {"file.open", L"打开", 0xE8E5, VK_RETURN,
-            [this] { return selection_.size() == 1 && (Selected()->directory || CanOperate()); },
+            [this] { return selection_.size() == 1 && (Selected()->directory || CanOperate() || IsRemotePath(current_->path)); },
             [this] {
                 const auto row = Selected();
-                if (row->directory) Navigate((std::filesystem::path(current_->path) / row->name).native());
-                else StartOperation({FileOperationKind::Open, current_->path, {row->name}, {}}, L"正在打开…");
+                const bool remote = IsRemotePath(current_->path);
+                if (row->directory) {
+                    Navigate(remote ? RemoteJoin(current_->path, row->name)
+                                    : (std::filesystem::path(current_->path) / row->name).native());
+                } else if (remote) {
+                    operationStatus_ = L"远程文件首版仅支持浏览";
+                    layoutDirty_ = true;
+                } else {
+                    StartOperation({FileOperationKind::Open, current_->path, {row->name}, {}}, L"正在打开…");
+                }
             }},
         {"file.rename", L"重命名", 0xE70F, VK_F2,
             [this] { return selection_.size() == 1 && CanOperate(); }, [this] { BeginRename(); }},
@@ -335,20 +359,41 @@ void FileView::Visit(const std::wstring& path) {
 
     paths_.clear();
     std::vector<std::wstring> labels;
-    const std::filesystem::path location(path);
-    auto at = location.root_path();
-    const auto parts = location.relative_path();
-    auto part = parts.begin();
-    // UNC 地址从共享根开始，避免把服务器名当作可枚举的目录。
-    if (at.native().starts_with(L"\\\\") && part != parts.end()) at /= *part++;
-    labels.push_back(at.native());
-    paths_.push_back(at.native());
-    for (; part != parts.end(); ++part) {
-        at /= *part;
-        labels.push_back(part->native());
+    if (IsRemotePath(path)) {
+        const std::wstring root = RemoteRoot(path);
+        labels.push_back(L"SFTP");
+        paths_.push_back(root);
+        std::wstring at = root;
+        size_t pos = root.size();
+        while (pos < path.size()) {
+            const auto next = path.find(L'/', pos);
+            const std::wstring part = path.substr(pos, next == std::wstring::npos ? std::wstring::npos : next - pos);
+            if (!part.empty() && part != L".") {
+                at += part;
+                labels.push_back(part);
+                paths_.push_back(at);
+                if (next != std::wstring::npos) at.push_back(L'/');
+            }
+            if (next == std::wstring::npos) break;
+            pos = next + 1;
+        }
+        crumbs_.SetItems(std::move(labels));
+    } else {
+        const std::filesystem::path location(path);
+        auto at = location.root_path();
+        const auto parts = location.relative_path();
+        auto part = parts.begin();
+        // UNC 地址从共享根开始，避免把服务器名当作可枚举的目录。
+        if (at.native().starts_with(L"\\\\") && part != parts.end()) at /= *part++;
+        labels.push_back(at.native());
         paths_.push_back(at.native());
+        for (; part != parts.end(); ++part) {
+            at /= *part;
+            labels.push_back(part->native());
+            paths_.push_back(at.native());
+        }
+        crumbs_.SetItems(std::move(labels));
     }
-    crumbs_.SetItems(std::move(labels));
     SelectRow(-1);
     scroll_.ScrollTo(0);
     if (focused_ != &filter_) Blur();
@@ -405,6 +450,25 @@ void FileView::SubmitAddress() {
         text = text.substr(1, text.size() - 2);
     if (text.empty()) return;
 
+    if (IsRemotePath(text)) {
+        Navigate(std::wstring(text));
+        return;
+    }
+    if (current_ && IsRemotePath(current_->path)) {
+        std::wstring value(text);
+        std::replace(value.begin(), value.end(), L'\\', L'/');
+        if (value.starts_with(L"/")) Navigate(RemoteRoot(current_->path) + value.substr(1));
+        else if (value == L".") Navigate(current_->path);
+        else if (value == L"..") {
+            const std::wstring& here = current_->path;
+            const std::wstring root = RemoteRoot(here);
+            std::wstring trimmed = here;
+            while (trimmed.size() > root.size() && trimmed.back() == L'/') trimmed.pop_back();
+            const auto slash = trimmed.rfind(L'/');
+            Navigate(slash != std::wstring::npos && slash + 1 > root.size() ? trimmed.substr(0, slash + 1) : root);
+        } else Navigate(RemoteJoin(current_->path, value));
+        return;
+    }
     std::filesystem::path target(text);
     if (target.has_root_name() && !target.has_root_directory() && !target.has_relative_path())
         target /= L"\\";
@@ -465,7 +529,8 @@ void FileView::ConfirmDelete() {
 }
 
 bool FileView::CanOperate() const {
-    return operation_ && current_ && current_->complete && !current_->error && !navigating_ && !operationPending_;
+    return operation_ && current_ && current_->complete && !current_->error && !navigating_ && !operationPending_ &&
+           !IsRemotePath(current_->path);
 }
 
 void FileView::StartOperation(FileOperationRequest request, std::wstring status) {
@@ -907,7 +972,7 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
 }
 
 bool FileView::DrawShellIcon(Renderer& renderer, DrawList& dl, const Row& row, Rect box) {
-    if (!shellIcons_ || !current_) return false;
+    if (!shellIcons_ || !current_ || IsRemotePath(current_->path)) return false;
     std::wstring key = current_->path;
     if (key.empty() || key.back() != L'\\') key.push_back(L'\\');
     key += row->name;
@@ -972,9 +1037,11 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
         status = std::to_wstring(list_->ItemCount()) + L" / " +
                  std::to_wstring(current_->rows.size()) + L" 个项目";
     if (!current_ || !current_->complete) status += L"    正在读取…";
+    else if (!current_->detail.empty()) status = current_->detail;
     else if (current_->error) status = L"无法读取目录，Windows 错误 " + std::to_wstring(current_->error);
     else {
-        if (!current_->watching) status += L"    自动更新不可用";
+        if (IsRemotePath(current_->path)) status += L"    SFTP 只读浏览";
+        else if (!current_->watching) status += L"    自动更新不可用";
         if (!list_->ItemCount())
             write(filter_.Text().empty() ? L"此文件夹为空" : L"没有匹配项", x0 + 24, y0 + 122);
     }
