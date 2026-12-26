@@ -9,6 +9,7 @@
 #include <cmath>
 #include <filesystem>
 #include <string_view>
+#include <utility>
 
 namespace filedeck {
 namespace {
@@ -212,6 +213,20 @@ bool FileView::ContextMenu(std::optional<Point> point) {
         anchor.y = viewport.y + (list_->Selected() + 1) * list_->RowHeight() - scroll_.Offset();
     }
 
+    if (loadMenu_ && CanOperate()) {
+        const auto row = Selected();
+        if (loadMenu_({current_->path, row ? row->name : L"", row && row->directory})) {
+            shellAnchor_ = anchor;
+            menuLoading_ = true;
+            layoutDirty_ = true;
+            scroll_.Invalidate();
+            return true;
+        }
+    }
+    return LocalMenu(anchor);
+}
+
+bool FileView::LocalMenu(Point anchor) {
     contextMenu_ = std::make_unique<Menu>();
     contextMenu_->AttachTheme(&theme_);
     contextMenu_->SetAnchor({anchor.x, anchor.y, 1, 1});
@@ -219,6 +234,36 @@ bool FileView::ContextMenu(std::optional<Point> point) {
     if (Selected()) FillMenu(*contextMenu_, {"file.open", "", "file.rename", "file.delete"});
     else FillMenu(*contextMenu_, {"folder.new", "folder.refresh"});
     return contextMenu_->Open();
+}
+
+void FileView::ShellMenuReady() {
+    if (!std::exchange(menuLoading_, false)) return;
+    layoutDirty_ = true;
+    scroll_.Invalidate();
+}
+
+void FileView::CancelShellMenu() {
+    shellAnchor_.reset();
+    ShellMenuReady();
+}
+
+void FileView::ShellMenuFinished(MenuResult result) {
+    const auto anchor = shellAnchor_;
+    CancelShellMenu();
+    if (!anchor) return;
+    switch (result) {
+    case MenuResult::Cancel: break;
+    case MenuResult::Fallback: LocalMenu(*anchor); break;
+    case MenuResult::Open: ActionRegistry::Invoke(actions_.Get("file.open")); break;
+    case MenuResult::Rename: ActionRegistry::Invoke(actions_.Get("file.rename")); break;
+    case MenuResult::Recycle: ActionRegistry::Invoke(actions_.Get("file.delete")); break;
+    case MenuResult::NewFolder: ActionRegistry::Invoke(actions_.Get("folder.new")); break;
+    case MenuResult::Refresh: ActionRegistry::Invoke(actions_.Get("folder.refresh")); break;
+    case MenuResult::Failed: operationStatus_ = L"系统菜单命令执行失败"; break;
+    case MenuResult::Invoked:
+        if (!current_->watching) ActionRegistry::Invoke(actions_.Get("folder.refresh"));
+        break;
+    }
 }
 
 void FileView::Navigate(std::wstring path, int historyTarget) {
@@ -486,6 +531,7 @@ void FileView::RebuildRows() {
     if (selection < 0) {
         if (focused_ == &rename_) Blur();
         deleteDialog_.Close();
+        if (selected) CancelShellMenu();
         if (selected && contextMenu_) contextMenu_->Close();
     }
 }
@@ -615,7 +661,8 @@ void FileView::Draw(Renderer& renderer, Rect dirty) {
         if (!list_->ItemCount())
             write(filter_.Text().empty() ? L"此文件夹为空" : L"没有匹配项", 24, 122);
     }
-    if (!operationStatus_.empty()) status += L"    " + operationStatus_;
+    if (menuLoading_) status += L"    正在加载系统菜单…  Esc 取消";
+    else if (!operationStatus_.empty()) status += L"    " + operationStatus_;
     draw_.PushClip({0, h - 30, w - (current_ && current_->watching ? 96.f : 8.f), 30});
     write(status, 18, h - 23);
     draw_.PopClip();
@@ -639,6 +686,10 @@ Rect FileView::Tick(float seconds) {
 }
 
 bool FileView::KeyDown(int key, int modifiers) {
+    if (shellAnchor_ && key != VK_SHIFT && key != VK_CONTROL && key != VK_MENU) {
+        CancelShellMenu();
+        if (key == VK_ESCAPE) return true;
+    }
     if (focused_ && focused_->Composing()) return true;
     if (modifiers || key == VK_F5) {
         if (actions_.HandleKey(key | modifiers)) return true;
@@ -697,6 +748,7 @@ void FileView::Move(Point p) {
 }
 
 void FileView::Press(Point p, bool doubleClick) {
+    CancelShellMenu();
     followUp_ = FollowUp::None;
     pressed_ = Hit(p);
     if (pressed_ == &address_ && focused_ != &address_) {
@@ -722,6 +774,7 @@ void FileView::Release(Point p) {
 }
 
 void FileView::Blur() {
+    CancelShellMenu();
     followUp_ = FollowUp::None;
     if (!focused_) return;
     if (focused_ == &rename_) {
@@ -735,6 +788,7 @@ void FileView::Blur() {
 }
 
 bool FileView::Wheel(Point p, float steps) {
+    CancelShellMenu();
     if (focused_ == &rename_ || (contextMenu_ && contextMenu_->IsOpen())) return false;
     followUp_ = FollowUp::None;
     return scroll_.Bounds().Contains(p) && scroll_.OnWheel(p, steps);

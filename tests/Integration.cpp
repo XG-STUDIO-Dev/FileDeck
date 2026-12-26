@@ -1,6 +1,7 @@
 #include "main/Diagnostics.h"
 #include "main/FileOperations.h"
 #include "main/LocalDirectory.h"
+#include "main/ShellMenu.h"
 #include "ui/FileView.h"
 
 #include <xgcore/xgcore.h>
@@ -129,6 +130,77 @@ void TestOperations() {
     Check(std::wstring_view(file.cFileName) == L"笔记.TXT", "case changed on disk");
     Check(!run(Recycle, L"..").error.empty() && !run(Recycle, L"missing.txt").error.empty(), "reject invalid recycle");
     Check(!run(Rename, L"missing.txt", L"new.txt").error.empty(), "missing source");
+}
+
+void TestShellMenu() {
+    const auto hwnd = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 640, 480,
+                                     nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    Check(hwnd && !IsWindowVisible(hwnd), "hidden menu owner");
+    std::wstring dir;
+    Check(xgfs::CreateTempDir(L".", dir), "create menu directory");
+    struct Cleanup {
+        HWND hwnd;
+        std::wstring path;
+        ~Cleanup() { DestroyWindow(hwnd); xgfs::Remove(path, true); }
+    } cleanup{hwnd, dir};
+    Check(xgfs::WriteFile(xgfs::Join(dir, L"示例 文件.txt"), "filedeck"), "create menu file");
+    Check(xgfs::EnsureDir(xgfs::Join(dir, L"项目")), "create menu folder");
+    constexpr UINT ready = WM_APP + 42, finished = WM_APP + 43;
+    ShellMenu menus(hwnd, ready, finished);
+    auto wait = [&] {
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            if (msg.hwnd == hwnd && (msg.message == ready || msg.message == finished)) return msg.message;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        return UINT{0};
+    };
+    auto inspect = [&](std::wstring name, bool folder, bool extended) {
+        const auto start = std::chrono::steady_clock::now();
+        Check(menus.Begin({dir, name, folder}, extended), "request shell menu");
+        Check(wait() == ready, "shell menu unavailable");
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start);
+        const auto menu = menus.Ready();
+        Check(menu && GetMenuItemCount(menu) > 0, "populated native menu");
+        Check(!menus.Begin({dir, {}, false}, false), "one active menu");
+        Check(menus.Forward(WM_INITMENUPOPUP, reinterpret_cast<WPARAM>(menu), 0).has_value(), "shell messages");
+        std::printf("%s (%lld ms):", name.empty() ? "background" : folder ? "folder" : "file", elapsed.count());
+        int newFolders = 0;
+        UINT create = 0;
+        for (int i = 0; i < GetMenuItemCount(menu); ++i) {
+            wchar_t label[512]{};
+            if (!GetMenuStringW(menu, i, label, 512, MF_BYPOSITION)) continue;
+            if (std::wstring_view(label).starts_with(L"新建文件夹")) ++newFolders;
+            if (std::wstring_view(label) == L"新建文件夹") create = GetMenuItemID(menu, i);
+            char utf8[2048]{};
+            WideCharToMultiByte(CP_UTF8, 0, label, -1, utf8, sizeof(utf8), nullptr, nullptr);
+            const auto sub = GetSubMenu(menu, i);
+            if (sub && std::wstring_view(label) == L"7-Zip") {
+                menus.Forward(WM_INITMENUPOPUP, reinterpret_cast<WPARAM>(sub), MAKELPARAM(i, 0));
+                Check(GetMenuItemCount(sub) > 0, "7-Zip submenu");
+                menus.Forward(WM_UNINITMENUPOPUP, reinterpret_cast<WPARAM>(sub), 0);
+            }
+            std::printf(" %s%s |", utf8, sub ? " >" : "");
+        }
+        std::printf("\n");
+        if (name.empty()) {
+            Check(newFolders == 1 && create > 0x6fff && create < 0x8000, "one new folder entry");
+            menus.Choose(create, {}, false, false);
+            Check(wait() == finished && menus.Finish() == MenuResult::NewFolder, "return to FileDeck command");
+        } else {
+            menus.Choose(0, {}, false, false);
+            Check(wait() == finished && menus.Finish() == MenuResult::Cancel, "cancel native menu");
+        }
+    };
+    inspect(L"示例 文件.txt", false, false);
+    inspect(L"项目", true, false);
+    inspect({}, false, false);
+    inspect(L"项目", true, true);
+    Check(menus.Begin({dir, L"missing.txt", false}, false) && wait() == finished &&
+          menus.Finish() == MenuResult::Fallback, "missing item falls back");
+    Check(!IsWindowVisible(hwnd) && xgfs::Exists(xgfs::Join(dir, L"示例 文件.txt")), "non-interactive menu test");
 }
 
 void CheckTheme(xgui::Renderer& renderer, bool dark) {
@@ -380,6 +452,30 @@ void TestEditing() {
     finish(L"新建文件夹 (2)");
     Check(opened.size() == 2 && opened.back() == L"C:\\Projects" && !view.FocusedInput(),
           "completion must not cancel pending navigation");
+    show(L"notes.txt", L"assets");
+    ShellTarget target;
+    view.SetShellMenu([&](ShellTarget t) { target = std::move(t); return true; });
+    Check(view.ContextMenu(xgui::Point{80, 160}) && view.ShellAnchor() && target.directory == path &&
+          target.name == L"notes.txt" && !target.folder, "request system file menu");
+    Check(view.KeyDown(VK_ESCAPE) && !view.ShellAnchor(), "cancel while loading");
+    view.ShellMenuFinished(MenuResult::Fallback);
+    Check(popups.Empty() && view.ContextMenu(), "no stale fallback");
+    view.ShellMenuReady();
+    view.ShellMenuFinished(MenuResult::Rename);
+    Check(view.FocusedInput() && view.FocusedInput()->Text() == L"notes.txt", "native rename uses inline editor");
+    view.KeyDown(VK_ESCAPE);
+    Check(view.ContextMenu() && target.name == L"notes.txt", "native keyboard menu");
+    view.ShellMenuFinished(MenuResult::Recycle);
+    Check(popups.ModalBlocking() && requests.empty(), "native delete retains confirmation");
+    popups.Key(VK_ESCAPE);
+    popups.Tick(.25f);
+    Check(view.ContextMenu(xgui::Point{80, 125}) && target.name == L"assets" && target.folder, "native folder");
+    view.KeyDown(VK_DOWN);
+    view.ShellMenuFinished(MenuResult::Recycle);
+    Check(!popups.ModalBlocking() && requests.empty(), "stale command ignored");
+    Check(view.ContextMenu(xgui::Point{80, 280}) && target.name.empty() && target.directory == path, "native background");
+    view.ShellMenuFinished(MenuResult::Fallback);
+    Check(popups.Count() && popups.Key(VK_ESCAPE), "local menu on shell failure");
     popups.CloseAll();
     popups.Attach(nullptr, {});
 }
@@ -475,6 +571,7 @@ int main(int argc, char** argv) {
     try {
         if (std::string_view(argv[1]) == "local") TestLocal();
         else if (std::string_view(argv[1]) == "operations") TestOperations();
+        else if (std::string_view(argv[1]) == "shellmenu") TestShellMenu();
         else if (std::string_view(argv[1]) == "navigation") TestNavigation();
         else if (std::string_view(argv[1]) == "editing") TestEditing();
         else if (std::string_view(argv[1]) == "offscreen") TestOffscreen();

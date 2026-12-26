@@ -2,6 +2,7 @@
 
 #include "main/LocalDirectory.h"
 #include "main/FileOperations.h"
+#include "main/ShellMenu.h"
 #include "ui/ActionRegistry.h"
 
 #include <xgui/components/BreadcrumbBar.h>
@@ -41,6 +42,10 @@ public:
     void Press(xgui::Point point, bool doubleClick);
     void Release(xgui::Point point);
     bool ContextMenu(std::optional<xgui::Point> point = {});
+    void SetShellMenu(std::function<bool(ShellTarget)> load) { loadMenu_ = std::move(load); }
+    std::optional<xgui::Point> ShellAnchor() const { return shellAnchor_; }
+    void ShellMenuReady();
+    void ShellMenuFinished(MenuResult result);
     void Blur();
     void OperationFinished(const FileOperationResult& result);
     bool Wheel(xgui::Point point, float steps);
@@ -66,6 +71,8 @@ private:
 
     void AddMenu(std::string_view id, std::vector<std::string_view> commands);
     void FillMenu(xgui::Menu& menu, const std::vector<std::string_view>& commands);
+    bool LocalMenu(xgui::Point anchor);
+    void CancelShellMenu();
     void Navigate(std::wstring path, int historyTarget = -1);
     void Visit(const std::wstring& path);
     void EditAddress();
@@ -100,6 +107,9 @@ private:
     xgui::Button back_, forward_, up_, refresh_, sortName_, sortSize_;
     xgui::MenuBar menuBar_;
     std::unique_ptr<xgui::Menu> contextMenu_;
+    std::function<bool(ShellTarget)> loadMenu_;
+    std::optional<xgui::Point> shellAnchor_;
+    bool menuLoading_ = false;
     xgui::BreadcrumbBar crumbs_;
     ToolbarInput address_, filter_, rename_;
     xgui::ScrollView scroll_;

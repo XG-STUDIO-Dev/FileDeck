@@ -37,6 +37,7 @@ add_library(filedeck_lib STATIC
     src/main/Diagnostics.cpp
     src/main/FileOperations.cpp
     src/main/LocalDirectory.cpp
+    src/main/ShellMenu.cpp
     src/ui/FileView.cpp)
 target_include_directories(filedeck_lib PUBLIC src)
 target_compile_features(filedeck_lib PUBLIC cxx_std_20)
@@ -65,10 +66,11 @@ if(BUILD_TESTING)
     target_link_libraries(FileDeckTests PRIVATE filedeck_lib)
     add_test(NAME core.local COMMAND FileDeckTests local)
     add_test(NAME core.operations COMMAND FileDeckTests operations)
+    add_test(NAME core.shellmenu COMMAND FileDeckTests shellmenu)
     add_test(NAME ui.navigation COMMAND FileDeckTests navigation)
     add_test(NAME ui.operations COMMAND FileDeckTests editing)
     add_test(NAME ui.offscreen COMMAND FileDeckTests offscreen)
     add_test(NAME ui.composition COMMAND FileDeckTests composition)
-    set_tests_properties(core.local core.operations ui.navigation ui.operations ui.offscreen ui.composition
+    set_tests_properties(core.local core.operations core.shellmenu ui.navigation ui.operations ui.offscreen ui.composition
                          PROPERTIES TIMEOUT 30)
 endif()
