@@ -905,11 +905,11 @@ void TestViews() {
     view.Show(listing);
     draw();
     Check(view.View() == Mode::Details, "default details mode");
-    click({650, 16});
+    click({746, 16});
     Check(view.View() == Mode::List && renderer.SavePng(L"view-list.png"), "toolbar list mode");
     click({100, 122});
     checkFocus(1);
-    click({790, 16});
+    click({814, 16});
     Check(view.View() == Mode::LargeIcons && renderer.SavePng(L"view-large.png"), "toolbar large icons");
     const auto edit = checkFocus(1);
     Check(edit.Contains({211, 172}) && !edit.Contains({74, 172}), "rename follows second icon");

@@ -119,6 +119,45 @@ void DrawGenericIcon(DrawList& dl, const Entry& entry, Rect box, bool dark) {
     }
 }
 
+void DrawViewModeIcon(DrawList& dl, Rect button, FileView::ViewMode mode, const Color& color) {
+    const float x = button.CX() - 8;
+    const float y = button.CY() - 8;
+    const float weight = 1.35f;
+    auto line = [&](float x0, float y0, float x1, float y1, float width = 1.35f) {
+        dl.Line({x + x0, y + y0}, {x + x1, y + y1}, width, color);
+    };
+    auto tile = [&](float tx, float ty, float size, bool filled) {
+        const Rect r{x + tx, y + ty, size, size};
+        if (filled) dl.FillRound(r, 1.2f, color);
+        else dl.StrokeRound(r, 1.1f, weight, color);
+    };
+    switch (mode) {
+    case FileView::ViewMode::Details:
+        dl.StrokeRound({x + 1, y + 1, 14, 14}, 2, weight, color);
+        line(5.5f, 1.5f, 5.5f, 14.5f);
+        line(8.5f, 4.5f, 13, 4.5f);
+        line(8.5f, 8, 13, 8);
+        line(8.5f, 11.5f, 13, 11.5f);
+        break;
+    case FileView::ViewMode::List:
+        for (const float row : {2.5f, 7.f, 11.5f}) {
+            dl.FillRound({x + 1, y + row, 2.5f, 2.5f}, 1, color);
+            line(6, row + 1.25f, 15, row + 1.25f);
+        }
+        break;
+    case FileView::ViewMode::MediumIcons:
+        for (int row = 0; row < 2; ++row)
+            for (int col = 0; col < 2; ++col)
+                tile(1.f + col * 7.f, 1.f + row * 7.f, 5.f, false);
+        break;
+    case FileView::ViewMode::LargeIcons:
+        for (int row = 0; row < 2; ++row)
+            for (int col = 0; col < 2; ++col)
+                tile(1.f + col * 7.f, 1.f + row * 7.f, 5.f, true);
+        break;
+    }
+}
+
 std::wstring TypeLabel(const Entry& entry) {
     if (entry.directory) return L"文件夹";
     const auto dot = entry.name.rfind(L'.');
@@ -288,6 +327,11 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
     Bind(viewList_, actions_.Get("view.list"));
     Bind(viewMedium_, actions_.Get("view.medium"));
     Bind(viewLarge_, actions_.Get("view.large"));
+    for (auto* button : {&viewDetails_, &viewList_, &viewMedium_, &viewLarge_}) {
+        button->SetText(L"");
+        button->SetGlyph(0);
+        button->SetVariant("transparent");
+    }
     AddMenu("menu.file", {"folder.address", "folder.refresh", "folder.up", "", "file.open",
                           "folder.new", "file.rename", "file.delete", "", "app.close"});
     AddMenu("menu.view", {"view.details", "view.list", "view.medium", "view.large", "",
@@ -1029,15 +1073,18 @@ void FileView::Layout(Renderer& renderer) {
     arrange(crumbs_, {client.x + pathX, navY + 6, std::max(1.f, filterX - pathX - 14), 32});
     arrange(address_, crumbs_.Bounds().Inflate(Insets(6, 0, 6, 0)));
     arrange(filter_, filterWidth ? Rect{client.x + filterX, navY + 6, filterWidth, 32} : address_.Bounds());
-    float viewX = bar.R() - 300;
+    constexpr float modeWidth = 32.f;
+    constexpr float modeGap = 2.f;
+    constexpr float modeGroupWidth = modeWidth * 4 + modeGap * 3;
+    float viewX = bar.R() - modeGroupWidth - 10;
     auto mode = [&](Button& b, float w) {
         arrange(b, {viewX, bar.CY() - 14, w, 28});
         viewX += w + 2;
     };
-    mode(viewDetails_, 84);
-    mode(viewList_, 56);
-    mode(viewMedium_, 72);
-    mode(viewLarge_, 72);
+    mode(viewDetails_, modeWidth);
+    mode(viewList_, modeWidth);
+    mode(viewMedium_, modeWidth);
+    mode(viewLarge_, modeWidth);
     const auto cols = ColumnsFor(client.w);
     auto header = [&](Button& control, const Action& action, SortColumn column, float x, float w) {
         std::wstring label = action.title;
@@ -1198,13 +1245,15 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
     out.FillRect({x0, navY, w, 44}, base);
     out.FillRect({x0, area.B() - 30, w, 30}, base);
     if (IsVisible(&viewDetails_)) {
+        const Rect group = Rect::LTRB(viewDetails_.Bounds().x - 5, viewDetails_.Bounds().y - 3,
+                                     viewLarge_.Bounds().R() + 5, viewDetails_.Bounds().B() + 3);
+        out.FillRound(group, 7, base);
+        out.StrokeRound(group, 7, 1, line);
         const auto active = viewMode_ == ViewMode::Details ? viewDetails_.Bounds() :
                             viewMode_ == ViewMode::List ? viewList_.Bounds() :
                             viewMode_ == ViewMode::MediumIcons ? viewMedium_.Bounds() : viewLarge_.Bounds();
         const auto accent = theme_.ColorOf("surface.accent", Color{});
-        out.FillRound(active, 4, accent.WithAlpha(dark_ ? .22f : .12f));
-        out.FillRect({active.x + 12, active.B() - 2, active.w - 24, 2}, accent);
-        out.FillRect({viewDetails_.Bounds().x - 9, active.y + 4, 1, 20}, line);
+        out.FillRound(active.Inflate(-2), 5, accent.WithAlpha(dark_ ? .25f : .14f));
     }
     if (IsVisible(&crumbs_)) {
         out.FillRound(address_.Bounds(), 4, card);
@@ -1214,6 +1263,20 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
     if (viewMode_ == ViewMode::Details) out.FillRect({x0, navY + 75, w, 1}, line);
     for (auto* control : controls_) {
         if (IsVisible(control)) control->Paint(renderer, out, control->Style());
+    }
+    if (IsVisible(&viewDetails_)) {
+        const auto accent = theme_.ColorOf("surface.accent", Color{});
+        const auto primary = theme_.ColorOf("text.primary", text);
+        const auto drawMode = [&](Button& button, ViewMode mode) {
+            const bool active = viewMode_ == mode;
+            const Color color = active ? accent :
+                button.HasState(ControlState::Hovered) ? primary : text;
+            DrawViewModeIcon(out, button.Bounds(), mode, color);
+        };
+        drawMode(viewDetails_, ViewMode::Details);
+        drawMode(viewList_, ViewMode::List);
+        drawMode(viewMedium_, ViewMode::MediumIcons);
+        drawMode(viewLarge_, ViewMode::LargeIcons);
     }
     DrawIcons(renderer, out);
     if (IsVisible(&rename_)) rename_.Paint(renderer, out, rename_.Style());
