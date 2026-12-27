@@ -258,6 +258,10 @@ void TestNavigation() {
     const std::wstring other = L"C:\\Projects\\文件 夹";
     Check(!view.KeyDown('L', shortcut::Ctrl), "address unavailable while starting");
     show(home);
+    Check(view.KeyDown(VK_TAB), "focus toolbar button");
+    view.Tick(.7f);
+    Check(view.TooltipVisible(), "keyboard focus tooltip");
+    Check(view.KeyDown(VK_ESCAPE) && !view.TooltipVisible(), "clear toolbar focus");
     xgui::PopupHost::Instance().Attach(&renderer, renderer.ClientRect());
     view.Press({20, 16}, false);
     view.Release({20, 16});
@@ -1107,6 +1111,54 @@ void TestWorkbench() {
     workbench.Tick(.016f);
     workbench.Draw(renderer, renderer.ClientRect());
     Check(renderer.SavePng(L"workbench-dark.png"), "save workbench dark");
+
+    // P0：窄窗口仍能找到操作，面板全部关闭后保留恢复入口。
+    auto local = std::make_shared<Listing>();
+    local->path = std::filesystem::current_path().wstring();
+    local->complete = local->watching = true;
+    local->rows.push_back(std::make_shared<Entry>(L"PLAN.md", 1, false));
+    workbench.Show(local);
+    xgui::PopupHost::Instance().Attach(&renderer, renderer.ClientRect());
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(workbench.ContextMenu(xgui::Point{500, 360}), "favorite context menu");
+    Check(xgui::PopupHost::Instance().Key(VK_END) &&
+              xgui::PopupHost::Instance().Key(VK_RETURN) &&
+              workbench.OperationStatus() == L"已添加到收藏夹",
+          "add favorite from path context menu");
+    xgui::PopupHost::Instance().Tick(.2f);
+    Check(workbench.ContextMenu(xgui::Point{500, 360}), "duplicate favorite context menu");
+    Check(xgui::PopupHost::Instance().Key(VK_END) &&
+              xgui::PopupHost::Instance().Key(VK_RETURN) &&
+              workbench.OperationStatus() == L"已在收藏夹中",
+          "duplicate favorite feedback");
+    xgui::PopupHost::Instance().CloseAll();
+    xgui::PopupHost::Instance().Tick(.2f);
+
+    renderer.Resize(520, 800, 96.f);
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(!workbench.MoreButtonRect().Empty(), "narrow more actions button");
+    const auto more = workbench.MoreButtonRect();
+    workbench.Move({more.CX(), more.CY()});
+    workbench.Tick(.7f);
+    Check(workbench.TooltipVisible(), "toolbar tooltip");
+    workbench.Press({more.CX(), more.CY()}, false);
+    workbench.Release({more.CX(), more.CY()});
+    Check(xgui::PopupHost::Instance().Count() > 0, "more actions menu opens");
+    xgui::PopupHost::Instance().CloseAll();
+    xgui::PopupHost::Instance().Tick(.2f);
+
+    for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.tabs", "panel.quick",
+                           "panel.favorites", "panel.pc", "panel.network", "panel.terminal"})
+        workbench.TogglePanel(id);
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(!workbench.RestorePanelsRect().Empty(), "restore panels entry");
+    const auto restore = workbench.RestorePanelsRect();
+    workbench.Press({restore.CX(), restore.CY()}, false);
+    workbench.Release({restore.CX(), restore.CY()});
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(workbench.PanelVisible("panel.toolbox") && workbench.PanelVisible("panel.terminal"),
+          "restore all panels");
+    xgui::PopupHost::Instance().Attach(nullptr, {});
 }
 
 void TestTerminal() {

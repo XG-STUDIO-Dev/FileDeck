@@ -224,12 +224,32 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
     }
     fileTabs_.push_back(MakeFileTab({}));
     termTabs_.push_back(MakeTermTab());
-    controls_ = {&paletteButton_, &btnNew_, &btnRefresh_, &btnRename_, &btnDelete_, &paletteInput_,
-                 &remoteTarget_, &remotePassword_};
-    topButtons_ = {&paletteButton_, &btnNew_, &btnRefresh_, &btnRename_, &btnDelete_};
+    controls_ = {&paletteButton_, &moreButton_, &restorePanelsButton_, &btnNew_, &btnRefresh_, &btnRename_,
+                 &btnDelete_, &paletteInput_, &remoteTarget_, &remotePassword_};
+    topButtons_ = {&paletteButton_, &moreButton_, &btnNew_, &btnRefresh_, &btnRename_, &btnDelete_};
     for (auto* control : controls_) control->AttachTheme(&theme_);
     paletteButton_.SetVariant("secondary");
     paletteButton_.SetOnPress([this] { OpenPalette(); });
+    moreButton_.SetText(L"更多操作");
+    moreButton_.SetGlyph(0xE712);
+    moreButton_.SetVariant("secondary");
+    moreButton_.SetOnPress([this] {
+        if (moreMenu_ && moreMenu_->IsOpen()) return;
+        moreMenu_ = std::make_unique<Menu>();
+        FillMoreMenu(*moreMenu_);
+        moreMenu_->SetOwner(&moreButton_);
+        moreMenu_->SetAnchor(moreButton_.ScreenBounds());
+        moreMenu_->SetPlacement(1);
+        moreMenu_->SetGap(2.f);
+        moreMenu_->SetOnClosed([this] {
+            if (moreMenu_) moreMenu_.reset();
+            layoutDirty_ = true;
+        });
+        moreMenu_->Open();
+    });
+    restorePanelsButton_.SetText(L"恢复所有面板");
+    restorePanelsButton_.SetVariant("secondary");
+    restorePanelsButton_.SetOnPress([this] { RestorePanels(); });
     auto bind = [this](Button& button, const char* id) {
         button.SetText(ActiveView().Command(id).title);
         button.SetVariant("subtle");
@@ -257,6 +277,11 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
 }
 
 Workbench::~Workbench() {
+    if (moreMenu_) {
+        moreMenu_->SetOnClosed({});
+        moreMenu_->Close();
+        moreMenu_.reset();
+    }
     std::lock_guard lock(gitState_->mutex);
     gitState_->cancelled = true;
 }
@@ -285,6 +310,8 @@ std::unique_ptr<Workbench::FileTab> Workbench::MakeFileTab(const std::wstring& p
                                    [this](bool dark) { SetDark(dark); });
     tab->view->SetPanelHooks([this](std::string_view key) { return PanelVisible(key); },
                              [this](std::string_view key) { TogglePanel(key); });
+    tab->view->SetPanelRestoreHook([this] { RestorePanels(); });
+    tab->view->SetFavoriteHook([this] { return AddFavoriteCurrent(); });
     if (shellMenuSend_) tab->view->SetShellMenu(shellMenuSend_);
     if (!viewFrame_.Empty()) tab->view->SetFrame(viewFrame_, topRect_);
     return tab;
@@ -454,6 +481,16 @@ void Workbench::TogglePanel(std::string_view id) {
         termFocused_ = false;
         ActiveTerm().SetFocused(false);
     }
+    SaveLayout();
+    layoutDirty_ = true;
+}
+
+void Workbench::RestorePanels() {
+    for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.tabs", "panel.quick",
+                           "panel.favorites", "panel.pc", "panel.network", "panel.terminal"})
+        panels_[id] = true;
+    termFocused_ = false;
+    ActiveTerm().SetFocused(false);
     SaveLayout();
     layoutDirty_ = true;
 }
@@ -687,7 +724,7 @@ void Workbench::SaveLayout() const {
 
 void Workbench::FillOpMenu(Menu& menu) {
     static const char* const ids[] = {"file.open", "file.rename", "file.delete", "", "folder.new", "folder.refresh",
-                                      "folder.up", "folder.address", "folder.filter", "", "file.selectAll"};
+                                      "folder.up", "folder.address", "folder.filter", "favorite.add", "", "file.selectAll"};
     menu.SetCheckGlyph(iconFamily_.empty() ? 0 : 0xE73E);
     std::vector<std::string> picks;
     for (const char* id : ids) {
@@ -724,6 +761,135 @@ void Workbench::FillOpMenu(Menu& menu) {
     });
 }
 
+void Workbench::FillMoreMenu(Menu& menu) {
+    menu.SetCheckGlyph(iconFamily_.empty() ? 0 : 0xE73E);
+    std::vector<std::function<void()>> picks;
+    auto addAction = [&](const char* id) {
+        const auto& action = ActiveView().Command(id);
+        const size_t index = menu.AddItem(action.title, ShortcutLabel(action.key), iconFamily_.empty() ? 0 : action.glyph);
+        menu.SetEnabledItem(index, action.enabled());
+        picks.push_back([this, id = std::string(id)] { ActiveView().Invoke(id); });
+    };
+    auto addView = [&](const char* id, bool checked) {
+        const auto& action = ActiveView().Command(id);
+        const size_t index = menu.AddToggle(action.title, checked, iconFamily_.empty() ? 0 : action.glyph);
+        menu.SetEnabledItem(index, action.enabled());
+        picks.push_back([this, id = std::string(id)] { ActiveView().Invoke(id); });
+    };
+
+    addAction("folder.address");
+    addAction("folder.filter");
+    menu.AddSeparator();
+    picks.emplace_back();
+    addView("view.details", ActiveView().View() == FileView::ViewMode::Details);
+    addView("view.list", ActiveView().View() == FileView::ViewMode::List);
+    addView("view.medium", ActiveView().View() == FileView::ViewMode::MediumIcons);
+    addView("view.large", ActiveView().View() == FileView::ViewMode::LargeIcons);
+    menu.AddSeparator();
+    picks.emplace_back();
+    for (const char* id : {"sort.name", "sort.type", "sort.time", "sort.size"}) addAction(id);
+    menu.AddSeparator();
+    picks.emplace_back();
+    addAction("favorite.add");
+    menu.AddItem(L"恢复所有面板");
+    picks.push_back([this] { RestorePanels(); });
+    menu.AddSeparator();
+    picks.emplace_back();
+    const auto panel = [&](const char* id, const wchar_t* title) {
+        menu.AddToggle(title, PanelVisible(id));
+        picks.push_back([this, id = std::string(id)] { TogglePanel(id); });
+    };
+    panel("panel.toolbox", L"工具箱");
+    panel("panel.remote", L"远程文件");
+    panel("panel.git", L"Git 更改与提交");
+    panel("panel.tabs", L"标签");
+    panel("panel.quick", L"快速访问");
+    panel("panel.favorites", L"收藏夹");
+    panel("panel.pc", L"此电脑");
+    panel("panel.network", L"网络位置");
+    panel("panel.terminal", L"终端");
+    menu.AddSeparator();
+    picks.emplace_back();
+    const size_t palette = menu.AddItem(L"命令面板", ShortcutLabel(shortcut::Ctrl | shortcut::Shift | 'P'));
+    picks.push_back([this] { OpenPalette(); });
+    const size_t newFile = menu.AddItem(L"新建文件标签页", ShortcutLabel(shortcut::Ctrl | 'T'));
+    picks.push_back([this] { NewFileTab(); });
+    const size_t newTerm = menu.AddItem(L"新建终端标签页", ShortcutLabel(shortcut::Ctrl | shortcut::Shift | 'T'));
+    picks.push_back([this] { NewTerminalTab(); });
+    (void)palette;
+    (void)newFile;
+    (void)newTerm;
+    menu.SetOnPick([picks = std::move(picks)](size_t i) {
+        if (i < picks.size() && picks[i]) picks[i]();
+    });
+}
+
+void Workbench::UpdateTooltip(std::wstring key, Rect anchor, std::wstring text, int placement) {
+    if (key.empty() || text.empty() || anchor.Empty()) {
+        ClearTooltip();
+        return;
+    }
+    if (key != tooltipKey_) {
+        tooltipKey_ = std::move(key);
+        tooltipText_ = std::move(text);
+        tooltipWait_ = 0.f;
+        tooltipVisible_ = false;
+        layoutDirty_ = true;
+    }
+    tooltipAnchor_ = anchor;
+    tooltipPlacement_ = placement;
+}
+
+void Workbench::ClearTooltip() {
+    const bool changed = !tooltipKey_.empty() || tooltipVisible_;
+    tooltipKey_.clear();
+    tooltipText_.clear();
+    tooltipAnchor_ = {};
+    tooltipRect_ = {};
+    tooltipWait_ = 0.f;
+    tooltipVisible_ = false;
+    if (changed) layoutDirty_ = true;
+}
+
+void Workbench::ClearKeyboardFocus() {
+    if (keyboardFocus_) keyboardFocus_->SetStateBit(ControlState::Focused, false);
+    keyboardFocus_ = nullptr;
+}
+
+void Workbench::FocusNextTopControl(bool reverse) {
+    std::vector<Control*> candidates;
+    for (auto* control : topButtons_)
+        if (!control->Bounds().Empty() && control->AcceptsPointer()) candidates.push_back(control);
+    if (allPanelsClosed_ && !restorePanelsButton_.Bounds().Empty() && restorePanelsButton_.AcceptsPointer())
+        candidates.push_back(&restorePanelsButton_);
+    if (candidates.empty()) return;
+    int current = -1;
+    for (int i = 0; i < static_cast<int>(candidates.size()); ++i)
+        if (candidates[i] == keyboardFocus_) { current = i; break; }
+    const int step = reverse ? -1 : 1;
+    const int index = (current + step + static_cast<int>(candidates.size()) * 2) %
+                      static_cast<int>(candidates.size());
+    ClearKeyboardFocus();
+    keyboardFocus_ = candidates[index];
+    keyboardFocus_->SetStateBit(ControlState::Focused, true);
+    std::wstring text;
+    if (keyboardFocus_ == &paletteButton_) text = L"命令面板　" + ShortcutLabel(shortcut::Ctrl | shortcut::Shift | 'P');
+    else if (keyboardFocus_ == &moreButton_) text = L"更多操作";
+    else if (keyboardFocus_ == &restorePanelsButton_) text = L"恢复所有面板";
+    else if (keyboardFocus_ == &btnNew_) text = std::wstring(ActiveView().Command("folder.new").title) + L"　" +
+                                                   ShortcutLabel(ActiveView().Command("folder.new").key);
+    else if (keyboardFocus_ == &btnRefresh_) text = std::wstring(ActiveView().Command("folder.refresh").title) + L"　" +
+                                                       ShortcutLabel(ActiveView().Command("folder.refresh").key);
+    else if (keyboardFocus_ == &btnRename_) text = std::wstring(ActiveView().Command("file.rename").title) + L"　" +
+                                                      ShortcutLabel(ActiveView().Command("file.rename").key);
+    else if (keyboardFocus_ == &btnDelete_) text = std::wstring(ActiveView().Command("file.delete").title) + L"　" +
+                                                     ShortcutLabel(ActiveView().Command("file.delete").key);
+    UpdateTooltip(L"keyboard-control-" +
+                      std::to_wstring(reinterpret_cast<uintptr_t>(keyboardFocus_)) + L"|" + text,
+                  keyboardFocus_->Bounds(), std::move(text), 1);
+    layoutDirty_ = true;
+}
+
 void Workbench::Layout(Renderer& renderer) {
     const Rect client = renderer.ClientRect();
     bounds_ = client;
@@ -739,6 +905,7 @@ void Workbench::Layout(Renderer& renderer) {
     rightShown_ = PanelVisible("panel.tabs") || PanelVisible("panel.quick") || PanelVisible("panel.favorites") ||
                   PanelVisible("panel.pc") || PanelVisible("panel.network");
     bottomShown_ = PanelVisible("panel.terminal");
+    allPanelsClosed_ = !leftShown_ && !rightShown_ && !bottomShown_;
     if (leftShown_ && rightShown_) {
         const float budget = std::max(320.f, w - 2 * kSideBand - 252.f);
         if (leftW_ + rightW_ > budget) {
@@ -797,11 +964,21 @@ void Workbench::Layout(Renderer& renderer) {
     quick(btnRefresh_, "folder.refresh", 56);
     quick(btnRename_, "file.rename", 68);
     quick(btnDelete_, "file.delete", 56);
-    const float available = client.R() - 324 - x;
-    const float paletteWidth = std::min(300.f, available - 8);
+    const bool showMore = w < 1040;
+    const float right = client.R() - 8.f;
+    const float moreWidth = showMore ? (w < 620.f ? 92.f : 104.f) : 0.f;
+    const float moreX = right - moreWidth;
+    const float paletteRight = moreX - (showMore ? 8.f : 0.f);
+    const float paletteAvailable = paletteRight - x;
+    const bool showPalette = paletteAvailable >= 160.f;
+    const float paletteWidth = showPalette ? std::min(300.f, paletteAvailable - 8.f) : 0.f;
     paletteButton_.SetGlyph(iconFamily_.empty() ? 0 : 0xE721);
     paletteButton_.SetText(paletteWidth >= 218 ? L"命令面板      Ctrl+Shift+P" : L"命令面板");
-    arrange(paletteButton_, {x + (available - paletteWidth) / 2, topRect_.y + 5, paletteWidth, 30});
+    arrange(paletteButton_, showPalette ? Rect{x + (paletteAvailable - paletteWidth) / 2, topRect_.y + 5,
+                                               paletteWidth, 30} : Rect{});
+    arrange(moreButton_, showMore ? Rect{moreX, topRect_.y + 5, moreWidth, 30} : Rect{});
+    arrange(restorePanelsButton_, allPanelsClosed_ ?
+        Rect{viewFrame_.CX() - 70.f, viewFrame_.CY() - 18.f, 140.f, 36.f} : Rect{});
 
     if (paletteOpen_) {
         const float pw = std::min(520.f, std::max(240.f, w - 80.f));
@@ -980,6 +1157,9 @@ void Workbench::BuildPanels() {
                 row.index = i;
                 row.path = favorites_[i];
                 row.text = LeafName(favorites_[i]);
+                if (!favorites_[i].starts_with(L"sftp://") &&
+                    GetFileAttributesW(favorites_[i].c_str()) == INVALID_FILE_ATTRIBUTES)
+                    row.text += L"（路径不可用）";
                 row.trailing = L"×";
                 if (!addRow(y, x, w, bottom, row)) break;
             }
@@ -1037,6 +1217,9 @@ xgui::Control* Workbench::HitControl(xgui::Point point) {
     if (paletteOpen_) return paletteInputRect_.Contains(point) ? &paletteInput_ : nullptr;
     for (auto* control : topButtons_)
         if (control->Bounds().Contains(point) && control->AcceptsPointer()) return control;
+    if (allPanelsClosed_ && restorePanelsButton_.Bounds().Contains(point) &&
+        restorePanelsButton_.AcceptsPointer())
+        return &restorePanelsButton_;
     if (viewFrame_.Contains(point) || topRect_.Contains(point)) return ActiveView().HitTest(point);
     return nullptr;
 }
@@ -1090,13 +1273,17 @@ void Workbench::ActivateRow(const PanelRow& row, float pointX) {
     }
 }
 
-void Workbench::AddFavoriteCurrent() {
-    if (lastPath_.empty()) return;
-    if (std::find(favorites_.begin(), favorites_.end(), lastPath_) != favorites_.end()) return;
+bool Workbench::AddFavoriteCurrent() {
+    if (lastPath_.empty()) return false;
+    const std::wstring key = PathCompareKey(lastPath_);
+    if (std::any_of(favorites_.begin(), favorites_.end(),
+                    [&](const std::wstring& path) { return PathCompareKey(path) == key; }))
+        return false;
     favorites_.push_back(lastPath_);
     if (favorites_.size() > kMaxFavorites) favorites_.erase(favorites_.begin());
     SaveLayout();
     layoutDirty_ = true;
+    return true;
 }
 
 void Workbench::RemoveFavorite(int index) {
@@ -1262,6 +1449,7 @@ bool Workbench::NeedsLayout() const {
 void Workbench::Move(xgui::Point point) {
     mouse_ = point;
     if (dragKind_) {
+        ClearTooltip();
         if (dragKind_ == 1) leftW_ = std::clamp(dragStartSize_ + (point.x - dragStartX_), 150.f, std::max(160.f, bounds_.w * .42f));
         else if (dragKind_ == 2) rightW_ = std::clamp(dragStartSize_ - (point.x - dragStartX_), 170.f, std::max(170.f, bounds_.w * .42f));
         else bottomH_ = std::clamp(dragStartSize_ - (point.y - dragStartY_), 90.f, std::max(90.f, bounds_.h - 40.f - 160.f));
@@ -1269,32 +1457,58 @@ void Workbench::Move(xgui::Point point) {
         return;
     }
     if (termMouse_) {
+        ClearTooltip();
         ActiveTerm().PointerMove(point);
         return;
     }
     if (pressedCtl_) {
+        ClearTooltip();
         pressedCtl_->OnPointerMove(point);
         return;
     }
     if (viewPressed_) {
+        ClearTooltip();
         ActiveView().Move(point);
         return;
     }
     if (remoteOpen_) {
+        ClearTooltip();
         if (pressedCtl_ == &remoteTarget_ || pressedCtl_ == &remotePassword_) { pressedCtl_->OnPointerMove(point); return; }
         if (remoteTargetRect_.Contains(point)) remoteTarget_.OnPointerMove(point);
         else if (remotePasswordRect_.Contains(point)) remotePassword_.OnPointerMove(point);
         return;
     }
     if (paletteOpen_) {
+        ClearTooltip();
         if (paletteInputRect_.Contains(point)) paletteInput_.OnPointerMove(point);
         return;
     }
     if (fileTabBarRect_.Contains(point)) {
         int hov = -2;
         const auto geom = ComputeFileTabs();
-        for (size_t i = 0; i < geom.tabs.size(); ++i)
-            if (geom.tabs[i].Contains(point)) { hov = static_cast<int>(i); break; }
+        bool tip = false;
+        for (size_t i = 0; i < geom.tabs.size(); ++i) {
+            if (geom.closes[i].Contains(point)) {
+                hov = static_cast<int>(i);
+                UpdateTooltip(L"file-tab-close-" + std::to_wstring(i), geom.closes[i], L"关闭文件夹标签页", 1);
+                tip = true;
+                break;
+            }
+            if (geom.tabs[i].Contains(point)) {
+                hov = static_cast<int>(i);
+                const auto& tab = *fileTabs_[i];
+                const auto& current = tab.view->Current();
+                const std::wstring title = FolderTabTitle(current ? current->path : tab.requested);
+                UpdateTooltip(L"file-tab-" + std::to_wstring(i) + L"|" + title, geom.tabs[i],
+                              L"文件夹标签页　" + title, 1);
+                tip = true;
+                break;
+            }
+        }
+        if (!tip && geom.plus.Contains(point))
+            UpdateTooltip(L"file-tab-plus", geom.plus, L"新建文件夹标签页　" + ShortcutLabel(shortcut::Ctrl | 'T'), 1);
+        else if (!tip && !geom.plus.Contains(point))
+            ClearTooltip();
         if (hov != hotFileTab_) { hotFileTab_ = hov; layoutDirty_ = true; }
         if (hoverCtl_) {
             hoverCtl_->SetStateBit(ControlState::Hovered, false);
@@ -1309,8 +1523,27 @@ void Workbench::Move(xgui::Point point) {
     if (bottomShown_ && ComputeTermTabs().hitBand.Contains(point)) {
         int hov = -2;
         const auto geom = ComputeTermTabs();
-        for (size_t i = 0; i < geom.tabs.size(); ++i)
-            if (geom.tabs[i].Contains(point)) { hov = static_cast<int>(i); break; }
+        bool tip = false;
+        for (size_t i = 0; i < geom.tabs.size(); ++i) {
+            if (geom.closes[i].Contains(point)) {
+                hov = static_cast<int>(i);
+                UpdateTooltip(L"term-tab-close-" + std::to_wstring(i), geom.closes[i], L"关闭终端标签页", 1);
+                tip = true;
+                break;
+            }
+            if (geom.tabs[i].Contains(point)) {
+                hov = static_cast<int>(i);
+                UpdateTooltip(L"term-tab-" + std::to_wstring(i), geom.tabs[i],
+                              L"终端标签页　" + termTabs_[i]->title, 1);
+                tip = true;
+                break;
+            }
+        }
+        if (!tip && !geom.plus.Empty() && geom.plus.Contains(point))
+            UpdateTooltip(L"term-tab-plus", geom.plus, L"新建终端标签页　" +
+                          ShortcutLabel(shortcut::Ctrl | shortcut::Shift | 'T'), 1);
+        else if (!tip)
+            ClearTooltip();
         if (hov != hotTermTab_) { hotTermTab_ = hov; layoutDirty_ = true; }
         return;
     } else if (hotTermTab_ != -1) {
@@ -1320,6 +1553,9 @@ void Workbench::Move(xgui::Point point) {
     Control* target = nullptr;
     for (auto* control : topButtons_)
         if (control->Bounds().Contains(point) && control->AcceptsPointer()) { target = control; break; }
+    if (!target && allPanelsClosed_ && restorePanelsButton_.Bounds().Contains(point) &&
+        restorePanelsButton_.AcceptsPointer())
+        target = &restorePanelsButton_;
     if (hoverCtl_ != target) {
         if (hoverCtl_) {
             hoverCtl_->SetStateBit(ControlState::Hovered, false);
@@ -1330,11 +1566,26 @@ void Workbench::Move(xgui::Point point) {
         layoutDirty_ = true;
     }
     if (target) {
+        std::wstring text;
+        if (target == &paletteButton_) text = L"命令面板　" + ShortcutLabel(shortcut::Ctrl | shortcut::Shift | 'P');
+        else if (target == &moreButton_) text = L"更多操作";
+        else if (target == &restorePanelsButton_) text = L"恢复所有面板";
+        else if (target == &btnNew_) text = std::wstring(ActiveView().Command("folder.new").title) + L"　" +
+                                                ShortcutLabel(ActiveView().Command("folder.new").key);
+        else if (target == &btnRefresh_) text = std::wstring(ActiveView().Command("folder.refresh").title) + L"　" +
+                                                    ShortcutLabel(ActiveView().Command("folder.refresh").key);
+        else if (target == &btnRename_) text = std::wstring(ActiveView().Command("file.rename").title) + L"　" +
+                                                   ShortcutLabel(ActiveView().Command("file.rename").key);
+        else if (target == &btnDelete_) text = std::wstring(ActiveView().Command("file.delete").title) + L"　" +
+                                                  ShortcutLabel(ActiveView().Command("file.delete").key);
+        UpdateTooltip(L"top-control-" + std::to_wstring(reinterpret_cast<uintptr_t>(target)) + L"|" + text,
+                      target->Bounds(), std::move(text), 1);
         target->OnPointerMove(point);
         ActiveView().Move({-1, -1});
         return;
     }
     if (viewFrame_.Contains(point) || topRect_.Contains(point)) {
+        ClearTooltip();
         ActiveView().Move(point);
     } else {
         ActiveView().Move({-1, -1});
@@ -1344,6 +1595,18 @@ void Workbench::Move(xgui::Point point) {
     if (const auto* row = HitRow(point)) key = std::to_wstring(row->type) + L"|" + Wide(row->id) + L"|" + row->path + L"|" +
                                              std::to_wstring(row->index) + L"|" + std::to_wstring(static_cast<int>(row->rect.y));
     const int split = HitSplitter(point);
+    if (const auto* row = HitRow(point)) {
+        std::wstring text = row->text;
+        if (row->type == PanelRow::Close)
+            text = std::wstring(L"关闭") + (row->id == "panel.terminal" ? L"终端" : L"面板");
+        else if (row->type == PanelRow::Favorite) text = row->path;
+        else if (row->type == PanelRow::Path) text = row->path;
+        else if (row->type == PanelRow::FavAdd) text = L"将当前文件夹添加到收藏夹";
+        else if (row->type == PanelRow::RemoteNew) text = L"新建 SFTP 连接";
+        UpdateTooltip(L"panel-row-" + key, row->rect, std::move(text), row->rect.x < bounds_.w * .5f ? 2 : 3);
+    } else if (!split) {
+        ClearTooltip();
+    }
     if (key != hotKey_ || split != hotSplit_) {
         hotKey_ = std::move(key);
         hotSplit_ = split;
@@ -1353,6 +1616,8 @@ void Workbench::Move(xgui::Point point) {
 
 void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
     mouse_ = point;
+    ClearTooltip();
+    ClearKeyboardFocus();
     if (remoteOpen_) {
         if (!remoteDialogRect_.Contains(point)) {
             CloseRemoteDialog();
@@ -1455,6 +1720,13 @@ void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
         layoutDirty_ = true;
         return;
     }
+    if (allPanelsClosed_ && restorePanelsButton_.Bounds().Contains(point)) {
+        pressedCtl_ = &restorePanelsButton_;
+        restorePanelsButton_.SetStateBit(ControlState::Pressed, true);
+        restorePanelsButton_.OnPointerDown(point);
+        layoutDirty_ = true;
+        return;
+    }
     if (viewFrame_.Contains(point) || (topRect_.Contains(point) && ActiveView().HitTest(point))) {
         viewPressed_ = true;
         ActiveView().Press(point, doubleClick, modifiers);
@@ -1554,6 +1826,8 @@ bool Workbench::ContextMenu(std::optional<xgui::Point> point) {
 }
 
 void Workbench::Blur() {
+    ClearTooltip();
+    ClearKeyboardFocus();
     if (termMouse_) {
         termMouse_ = false;
         ActiveTerm().CancelPointer();
@@ -1653,6 +1927,24 @@ bool Workbench::KeyDown(int key, int modifiers) {
         ActiveTerm().KeyDown(key, modifiers);
         return true;
     }
+    if (key == VK_TAB && !(modifiers & (shortcut::Ctrl | shortcut::Alt)) &&
+        (keyboardFocus_ || !ActiveView().FocusedInput())) {
+        FocusNextTopControl((modifiers & shortcut::Shift) != 0);
+        return true;
+    }
+    if (keyboardFocus_ && (key == VK_RETURN || key == VK_SPACE)) {
+        keyboardFocus_->OnActivate();
+        return true;
+    }
+    if (keyboardFocus_ && key == VK_ESCAPE) {
+        ClearKeyboardFocus();
+        ClearTooltip();
+        return true;
+    }
+    if (keyboardFocus_) {
+        ClearKeyboardFocus();
+        ClearTooltip();
+    }
     return ActiveView().KeyDown(key, modifiers);
 }
 
@@ -1696,6 +1988,13 @@ xgui::Input* Workbench::FocusedInput() {
 
 xgui::Rect Workbench::Tick(float seconds) {
     xgui::Rect dirty = ActiveView().Tick(seconds);
+    if (!tooltipKey_.empty() && !tooltipVisible_) {
+        tooltipWait_ += seconds;
+        if (tooltipWait_ >= .7f) {
+            tooltipVisible_ = true;
+            dirty = dirty.Union(bounds_);
+        }
+    }
     for (auto* control : controls_) {
         const bool animated = control->TickAnimation(seconds);
         if (control->Tick(seconds) || animated) dirty = dirty.Union(control->Bounds().Inflate(3));
@@ -1735,6 +2034,7 @@ void Workbench::Paint(Renderer& renderer) {
         draw_.FillRect({bottomRect_.x, bottomRect_.y + kSectionH - 1, bottomRect_.w, 1}, line);
     }
     ActiveView().Paint(renderer, draw_, bounds_);
+    if (allPanelsClosed_) restorePanelsButton_.Paint(renderer, draw_, restorePanelsButton_.Style());
     if (!fileTabBarRect_.Empty()) PaintFileTabs(renderer);
     if (leftShown_) draw_.FillRect(leftSplit_, base);
     if (rightShown_) draw_.FillRect(rightSplit_, base);
@@ -1751,6 +2051,7 @@ void Workbench::Paint(Renderer& renderer) {
     PaintSplitter(renderer, 3, bottomSplit_);
     if (paletteOpen_) PaintPalette(renderer);
     if (remoteOpen_) PaintRemoteDialog(renderer);
+    PaintTooltip(renderer);
 }
 
 xgui::Rect Workbench::CaptionButtonRect(int id) const {
@@ -1960,6 +2261,41 @@ void Workbench::PaintTerminal(Renderer& renderer) {
         draw_.Text(renderer.AddText(status, spec, maxW), {leftBound, bottomRect_.y + 5, maxW, 18},
                    theme_.ColorOf("text.tertiary", Color{}));
     }
+}
+
+void Workbench::PaintTooltip(Renderer& renderer) {
+    if (!tooltipVisible_ || tooltipText_.empty() || tooltipAnchor_.Empty() || bounds_.Empty()) return;
+    TextSpec spec;
+    spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+    spec.size = 12;
+    spec.lineHeight = 16;
+    spec.wrap = true;
+    const float maxTextW = std::min(340.f, std::max(80.f, bounds_.w - 24.f));
+    const auto handle = renderer.AddText(tooltipText_, spec, maxTextW);
+    const auto textBounds = renderer.TextBounds(handle);
+    const float width = std::min(maxTextW + 18.f, std::max(80.f, textBounds.w + 18.f));
+    const float height = std::max(26.f, textBounds.h + 10.f);
+    const float gap = 6.f;
+    float x = tooltipAnchor_.x + (tooltipAnchor_.w - width) * .5f;
+    float y = tooltipAnchor_.y - gap - height;
+    if (tooltipPlacement_ == 0) y = tooltipAnchor_.B() + gap;
+    else if (tooltipPlacement_ == 2) {
+        x = tooltipAnchor_.R() + gap;
+        y = tooltipAnchor_.y + (tooltipAnchor_.h - height) * .5f;
+    } else if (tooltipPlacement_ == 3) {
+        x = tooltipAnchor_.x - gap - width;
+        y = tooltipAnchor_.y + (tooltipAnchor_.h - height) * .5f;
+    }
+    x = std::clamp(x, bounds_.x + 8.f, std::max(bounds_.x + 8.f, bounds_.R() - width - 8.f));
+    y = std::clamp(y, bounds_.y + 8.f, std::max(bounds_.y + 8.f, bounds_.B() - height - 8.f));
+    tooltipRect_ = {x, y, width, height};
+    const auto bg = theme_.ColorOf("tooltip.bg", dark_ ? Color::Hex(0xFF2B2B2B) : Color::Hex(0xFFFFFFFF));
+    const auto fg = theme_.ColorOf("tooltip.fg", dark_ ? Color::Hex(0xFFFFFFFF) : Color::Hex(0xFF1B1B1B));
+    const auto stroke = theme_.ColorOf("tooltip.stroke", dark_ ? Color::Hex(0xFF3D3D3D) : Color::Hex(0xFFE0E0E0));
+    draw_.FillRound(tooltipRect_.Inflate(5.f), 8.f, Color::Black(.12f));
+    draw_.FillRound(tooltipRect_, 4.f, bg);
+    draw_.StrokeRound(tooltipRect_, 4.f, 1.f, stroke);
+    draw_.Text(handle, {tooltipRect_.x + 9.f, tooltipRect_.y + 5.f, width - 18.f, textBounds.h}, fg);
 }
 
 void Workbench::PaintSectionTitle(Renderer& renderer, const PanelSection& section) {

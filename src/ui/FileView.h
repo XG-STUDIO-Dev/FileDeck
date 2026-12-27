@@ -79,6 +79,8 @@ public:
         panelVisible_ = std::move(visible);
         panelToggle_ = std::move(toggle);
     }
+    void SetPanelRestoreHook(std::function<void()> restore) { panelRestore_ = std::move(restore); }
+    void SetFavoriteHook(std::function<bool()> add) { favoriteAdd_ = std::move(add); }
     xgui::Rect Tick(float seconds);
     bool KeyDown(int key, int modifiers = 0);
     void Char(wchar_t ch);
@@ -103,6 +105,7 @@ public:
     int SelectedCount() const;
     Row VisibleRow(int index) const;
     const std::wstring& OperationStatus() const { return operationStatus_; }
+    bool TooltipVisible() const { return tooltipVisible_; }
 
 private:
     class ToolbarInput final : public xgui::Input {
@@ -155,6 +158,11 @@ private:
     void RebuildRows();
     void Layout(xgui::Renderer& renderer);
     void DrawIcons(xgui::Renderer& renderer, xgui::DrawList& dl);
+    void PaintTooltip(xgui::Renderer& renderer, xgui::DrawList& out);
+    void UpdateTooltip(xgui::Control* target);
+    void ClearTooltip();
+    void FocusNextControl(bool reverse);
+    void ClearKeyboardFocus();
     bool DrawShellIcon(xgui::Renderer& renderer, xgui::DrawList& dl, const Row& row, xgui::Rect box);
     bool IsSortControl(const xgui::Control* control) const;
     xgui::Control* Hit(xgui::Point point);
@@ -169,6 +177,8 @@ private:
     std::function<void(bool)> changeTheme_;
     std::function<bool(std::string_view)> panelVisible_;
     std::function<void(std::string_view)> panelToggle_;
+    std::function<void()> panelRestore_;
+    std::function<bool()> favoriteAdd_;
     Snapshot current_;
     std::vector<Row> visible_;
     std::vector<int> selection_;
@@ -207,6 +217,14 @@ private:
     xgui::Control* hover_ = nullptr;
     xgui::Control* pressed_ = nullptr;
     xgui::Input* focused_ = nullptr;
+    xgui::Control* keyboardFocus_ = nullptr;
+    std::wstring tooltipKey_;
+    std::wstring tooltipText_;
+    xgui::Rect tooltipAnchor_;
+    xgui::Rect tooltipRect_;
+    int tooltipPlacement_ = 0;
+    float tooltipWait_ = 0.f;
+    bool tooltipVisible_ = false;
     xgui::Rect bounds_;
     xgui::Rect frame_, toolbar_;
     bool hasFrame_ = false;

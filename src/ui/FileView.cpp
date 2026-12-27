@@ -283,6 +283,13 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
             [this] { return current_ != nullptr; }, [this] { EditAddress(); }},
         {"folder.filter", L"筛选当前文件夹", 0xE71C, shortcut::Ctrl | 'F',
             [] { return true; }, [this] { FocusInput(filter_, true); }},
+        {"favorite.add", L"添加到收藏夹", 0xE734, -1,
+            [this] { return static_cast<bool>(favoriteAdd_) && current_ != nullptr; },
+            [this] {
+                if (favoriteAdd_)
+                    operationStatus_ = favoriteAdd_() ? L"已添加到收藏夹" : L"已在收藏夹中";
+                layoutDirty_ = true;
+            }},
         {"app.close", L"退出", 0, shortcut::Alt | VK_F4,
             [this] { return static_cast<bool>(close_); }, [this] { close_(); }},
         {"menu.file", L"文件", 0, shortcut::Alt | 'F',
@@ -333,11 +340,11 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
         button->SetVariant("transparent");
     }
     AddMenu("menu.file", {"folder.address", "folder.refresh", "folder.up", "", "file.open",
-                          "folder.new", "file.rename", "file.delete", "", "app.close"});
+                          "folder.new", "file.rename", "file.delete", "", "favorite.add", "app.close"});
     AddMenu("menu.view", {"view.details", "view.list", "view.medium", "view.large", "",
-                           "folder.filter", "sort.name", "sort.type", "sort.time", "sort.size", "", "view.dark",
+                          "folder.filter", "sort.name", "sort.type", "sort.time", "sort.size", "", "view.dark",
                            "", "panel.toolbox", "panel.remote", "panel.git", "panel.tabs", "panel.quick",
-                           "panel.favorites", "panel.pc", "panel.network", "panel.terminal"});
+                           "panel.favorites", "panel.pc", "panel.network", "panel.terminal", "", "panel.restore"});
     AddMenu("menu.tools", {"folder.refresh", "folder.address", "folder.filter", "", "file.selectAll", "file.rename", "file.delete"});
     AddMenu("menu.window", {"app.close"});
     crumbs_.SetOnItemClick([this](int i) { Navigate(paths_.at(i)); });
@@ -378,6 +385,11 @@ void FileView::FillMenu(Menu& menu, const std::vector<std::string_view>& command
             continue;
         }
         if (command.starts_with("panel.")) {
+            if (command == "panel.restore") {
+                menu.AddItem(L"恢复所有面板");
+                items.push_back([this] { if (panelRestore_) panelRestore_(); });
+                continue;
+            }
             menu.AddToggle(PanelTitle(command), panelVisible_ && panelVisible_(command));
             items.push_back([this, command = std::string(command)] { if (panelToggle_) panelToggle_(command); });
             continue;
@@ -428,7 +440,7 @@ bool FileView::ContextMenu(std::optional<Point> point) {
 
     std::vector<const Action*> commands;
     if (selection_.empty()) {
-        commands = {&actions_.Get("folder.new"), &actions_.Get("folder.refresh")};
+        commands = {&actions_.Get("folder.new"), &actions_.Get("folder.refresh"), &actions_.Get("favorite.add")};
     } else {
         if (selection_.size() == 1) commands = {&actions_.Get("file.open"), &actions_.Get("file.rename")};
         commands.push_back(&actions_.Get("file.delete"));
@@ -555,7 +567,9 @@ void FileView::ToolbarInput::OnPointerMove(const Point& point) {
 
 void FileView::FocusInput(Input& input, bool selectAll) {
     if (focused_ != &input) Blur();
+    ClearKeyboardFocus();
     focused_ = &input;
+    keyboardFocus_ = &input;
     layoutDirty_ = true;
     input.SetStateBit(ControlState::Focused, true);
     if (selectAll) {
@@ -563,6 +577,127 @@ void FileView::FocusInput(Input& input, bool selectAll) {
         input.SetCaret(0, true);
     }
     input.Invalidate();
+}
+
+void FileView::ClearKeyboardFocus() {
+    if (keyboardFocus_) keyboardFocus_->SetStateBit(ControlState::Focused, false);
+    keyboardFocus_ = nullptr;
+}
+
+void FileView::FocusNextControl(bool reverse) {
+    std::array<Control*, 15> candidates{
+        &menuBar_, &back_, &forward_, &up_, &refresh_, &address_, &filter_,
+        &sortName_, &sortType_, &sortTime_, &sortSize_,
+        &viewDetails_, &viewList_, &viewMedium_, &viewLarge_};
+    int current = -1;
+    for (int i = 0; i < static_cast<int>(candidates.size()); ++i)
+        if (candidates[i] == keyboardFocus_) { current = i; break; }
+    for (size_t step = 1; step <= candidates.size(); ++step) {
+        const int offset = reverse ? -static_cast<int>(step) : static_cast<int>(step);
+        const int index = (current + offset + static_cast<int>(candidates.size()) * 2) %
+                          static_cast<int>(candidates.size());
+        Control* target = candidates[index];
+        if (!IsVisible(target) || !target->AcceptsPointer()) continue;
+        if (target == &address_ || target == &filter_) {
+            FocusInput(*static_cast<Input*>(target), false);
+        } else {
+            Blur();
+            keyboardFocus_ = target;
+            target->SetStateBit(ControlState::Focused, true);
+            UpdateTooltip(target);
+        }
+        layoutDirty_ = true;
+        return;
+    }
+}
+
+void FileView::UpdateTooltip(Control* target) {
+    if (!target) {
+        ClearTooltip();
+        return;
+    }
+
+    std::wstring text;
+    if (target == &back_) text = actions_.Get("folder.back").title;
+    else if (target == &forward_) text = actions_.Get("folder.forward").title;
+    else if (target == &up_) text = actions_.Get("folder.up").title;
+    else if (target == &refresh_) text = actions_.Get("folder.refresh").title;
+    else if (target == &sortName_) text = L"按名称排序";
+    else if (target == &sortType_) text = L"按类型排序";
+    else if (target == &sortTime_) text = L"按修改时间排序";
+    else if (target == &sortSize_) text = L"按大小排序";
+    else if (target == &viewDetails_) text = actions_.Get("view.details").title;
+    else if (target == &viewList_) text = actions_.Get("view.list").title;
+    else if (target == &viewMedium_) text = actions_.Get("view.medium").title;
+    else if (target == &viewLarge_) text = actions_.Get("view.large").title;
+    else if (target == &address_) text = L"编辑地址　" + ShortcutLabel(actions_.Get("folder.address").key);
+    else if (target == &filter_) text = L"筛选当前文件夹　" + ShortcutLabel(actions_.Get("folder.filter").key);
+    else if (target == &menuBar_) text = L"菜单";
+    if (text.empty()) {
+        ClearTooltip();
+        return;
+    }
+    if (target == &back_) text += L"　" + ShortcutLabel(actions_.Get("folder.back").key);
+    else if (target == &forward_) text += L"　" + ShortcutLabel(actions_.Get("folder.forward").key);
+    else if (target == &up_) text += L"　" + ShortcutLabel(actions_.Get("folder.up").key);
+    else if (target == &refresh_) text += L"　" + ShortcutLabel(actions_.Get("folder.refresh").key);
+
+    const std::wstring key = std::to_wstring(reinterpret_cast<uintptr_t>(target)) + L"|" + text;
+    if (key != tooltipKey_) {
+        tooltipKey_ = key;
+        tooltipText_ = std::move(text);
+        tooltipWait_ = 0.f;
+        tooltipVisible_ = false;
+        layoutDirty_ = true;
+    }
+    tooltipAnchor_ = target->Bounds();
+    tooltipPlacement_ = 1;
+}
+
+void FileView::ClearTooltip() {
+    const bool changed = !tooltipKey_.empty() || tooltipVisible_;
+    tooltipKey_.clear();
+    tooltipText_.clear();
+    tooltipAnchor_ = {};
+    tooltipRect_ = {};
+    tooltipWait_ = 0.f;
+    tooltipVisible_ = false;
+    if (changed) layoutDirty_ = true;
+}
+
+void FileView::PaintTooltip(Renderer& renderer, DrawList& out) {
+    if (!tooltipVisible_ || tooltipText_.empty() || tooltipAnchor_.Empty() || bounds_.Empty()) return;
+    TextSpec spec;
+    spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+    spec.size = 12;
+    spec.lineHeight = 16;
+    spec.wrap = true;
+    const float maxTextW = std::min(320.f, std::max(80.f, bounds_.w - 24.f));
+    const auto handle = renderer.AddText(tooltipText_, spec, maxTextW);
+    const auto textBounds = renderer.TextBounds(handle);
+    const float width = std::min(maxTextW + 18.f, std::max(80.f, textBounds.w + 18.f));
+    const float height = std::max(26.f, textBounds.h + 10.f);
+    const float gap = 6.f;
+    float x = tooltipAnchor_.x + (tooltipAnchor_.w - width) * .5f;
+    float y = tooltipAnchor_.y - gap - height;
+    if (tooltipPlacement_ == 0) y = tooltipAnchor_.B() + gap;
+    else if (tooltipPlacement_ == 2) {
+        x = tooltipAnchor_.R() + gap;
+        y = tooltipAnchor_.y + (tooltipAnchor_.h - height) * .5f;
+    } else if (tooltipPlacement_ == 3) {
+        x = tooltipAnchor_.x - gap - width;
+        y = tooltipAnchor_.y + (tooltipAnchor_.h - height) * .5f;
+    }
+    x = std::clamp(x, bounds_.x + 8.f, std::max(bounds_.x + 8.f, bounds_.R() - width - 8.f));
+    y = std::clamp(y, bounds_.y + 8.f, std::max(bounds_.y + 8.f, bounds_.B() - height - 8.f));
+    tooltipRect_ = {x, y, width, height};
+    const auto bg = theme_.ColorOf("tooltip.bg", dark_ ? Color::Hex(0xFF2B2B2B) : Color::Hex(0xFFFFFFFF));
+    const auto fg = theme_.ColorOf("tooltip.fg", dark_ ? Color::Hex(0xFFFFFFFF) : Color::Hex(0xFF1B1B1B));
+    const auto stroke = theme_.ColorOf("tooltip.stroke", dark_ ? Color::Hex(0xFF3D3D3D) : Color::Hex(0xFFE0E0E0));
+    out.FillRound(tooltipRect_.Inflate(5.f), 8.f, Color::Black(.12f));
+    out.FillRound(tooltipRect_, 4.f, bg);
+    out.StrokeRound(tooltipRect_, 4.f, 1.f, stroke);
+    out.Text(handle, {tooltipRect_.x + 9.f, tooltipRect_.y + 5.f, width - 18.f, textBounds.h}, fg);
 }
 
 void FileView::EditAddress() {
@@ -1313,10 +1448,22 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
         out.Circle({x0 + w - 82, y0 + h - 15}, 3, theme_.ColorOf("surface.accent", Color{}));
         write(L"自动更新", x0 + w - 72, y0 + h - 23);
     }
+    PaintTooltip(renderer, out);
 }
 
 Rect FileView::Tick(float seconds) {
     Rect dirty;
+    if (pointer_.x >= 0 && bounds_.Contains(pointer_)) UpdateTooltip(Hit(pointer_));
+    else if (focused_) UpdateTooltip(focused_);
+    else if (keyboardFocus_) UpdateTooltip(keyboardFocus_);
+    else ClearTooltip();
+    if (!tooltipKey_.empty() && !tooltipVisible_) {
+        tooltipWait_ += seconds;
+        if (tooltipWait_ >= .7f) {
+            tooltipVisible_ = true;
+            dirty = dirty.Union(bounds_);
+        }
+    }
     for (auto* control : controls_) {
         const bool animated = control->TickAnimation(seconds);
         if (control->Tick(seconds) || animated) dirty = dirty.Union(control->Bounds().Inflate(3));
@@ -1349,6 +1496,18 @@ bool FileView::KeyDown(int key, int modifiers) {
     }
     if (contextMenu_.IsOpen()) return contextMenu_.PopupKey(key);
     if (focused_ && focused_->Composing()) return true;
+    if (key == VK_TAB && !(modifiers & (shortcut::Ctrl | shortcut::Alt))) {
+        FocusNextControl((modifiers & shortcut::Shift) != 0);
+        return true;
+    }
+    if (keyboardFocus_ && keyboardFocus_ != focused_ && (key == VK_RETURN || key == VK_SPACE)) {
+        keyboardFocus_->OnActivate();
+        return true;
+    }
+    if (keyboardFocus_ && keyboardFocus_ != focused_ && key == VK_ESCAPE) {
+        Blur();
+        return true;
+    }
     const bool horizontal = IconGrid() && (key == VK_LEFT || key == VK_RIGHT);
     const bool extend = !focused_ && (horizontal || key == VK_UP || key == VK_DOWN) && modifiers == shortcut::Shift;
     if ((modifiers && !extend) || key == VK_F5) {
@@ -1413,9 +1572,12 @@ void FileView::Move(Point p) {
         if (hover_) hover_->SetStateBit(ControlState::Hovered, true);
     }
     if (auto* receiver = pressed_ ? pressed_ : hover_) receiver->OnPointerMove(p);
+    UpdateTooltip(target);
 }
 
 void FileView::Press(Point p, bool doubleClick, int modifiers) {
+    ClearTooltip();
+    ClearKeyboardFocus();
     CancelShellMenu();
     followUp_ = FollowUp::None;
     pressed_ = Hit(p);
@@ -1462,6 +1624,8 @@ void FileView::CancelPointer() {
 }
 
 void FileView::Blur() {
+    ClearTooltip();
+    ClearKeyboardFocus();
     if (marquee_) CancelPointer();
     CancelShellMenu();
     followUp_ = FollowUp::None;

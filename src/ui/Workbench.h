@@ -76,6 +76,9 @@ public:
     void SelectTerminalTab(int index);
     void CloseTerminalTab(int index);
     const xgui::Rect& FileTabBarRect() const { return fileTabBarRect_; }
+    const xgui::Rect& MoreButtonRect() const { return moreButton_.Bounds(); }
+    const xgui::Rect& RestorePanelsRect() const { return restorePanelsButton_.Bounds(); }
+    bool TooltipVisible() const { return tooltipVisible_; }
     const xgui::Rect& CaptionRect() const { return captionRect_; }
     xgui::Rect CaptionButtonRect(int id) const;
     void SetCaptionHot(int id);
@@ -169,6 +172,7 @@ private:
     void PaintRow(xgui::Renderer& renderer, const PanelRow& row);
     void PaintCaption(xgui::Renderer& renderer);
     void PaintTopBar(xgui::Renderer& renderer);
+    void PaintTooltip(xgui::Renderer& renderer);
     void PaintSplitter(xgui::Renderer& renderer, int kind, const xgui::Rect& rect);
     void PaintPalette(xgui::Renderer& renderer);
     void PaintRemoteDialog(xgui::Renderer& renderer);
@@ -185,7 +189,13 @@ private:
     void QueryGit(const std::wstring& path);
     void ActivateRow(const PanelRow& row, float pointX);
     void RemoveFavorite(int index);
-    void AddFavoriteCurrent();
+    bool AddFavoriteCurrent();
+    void RestorePanels();
+    void FillMoreMenu(xgui::Menu& menu);
+    void UpdateTooltip(std::wstring key, xgui::Rect anchor, std::wstring text, int placement);
+    void ClearTooltip();
+    void FocusNextTopControl(bool reverse);
+    void ClearKeyboardFocus();
     xgui::Control* HitControl(xgui::Point point);
     const PanelRow* HitRow(xgui::Point point) const;
     int HitSplitter(xgui::Point point) const;
@@ -213,9 +223,10 @@ private:
     xgui::Theme theme_;
     xgui::DrawList draw_;
     std::wstring iconFamily_;
-    xgui::Button paletteButton_, btnNew_, btnRefresh_, btnRename_, btnDelete_;
+    xgui::Button paletteButton_, moreButton_, restorePanelsButton_, btnNew_, btnRefresh_, btnRename_, btnDelete_;
     xgui::Input paletteInput_;
     xgui::Input remoteTarget_, remotePassword_;
+    std::unique_ptr<xgui::Menu> moreMenu_;
     std::vector<xgui::Control*> controls_;
     std::vector<xgui::Control*> topButtons_;
 
@@ -244,6 +255,7 @@ private:
     int hotSplit_ = 0;
     xgui::Control* hoverCtl_ = nullptr;
     xgui::Control* pressedCtl_ = nullptr;
+    xgui::Control* keyboardFocus_ = nullptr;
     bool pressedRow_ = false;
     PanelRow pressedRowData_;
     xgui::Point pressedRowPoint_{};
@@ -269,6 +281,15 @@ private:
     std::vector<std::pair<std::wstring, std::wstring>> quick_;
     std::vector<std::pair<std::wstring, std::wstring>> drives_;
     std::wstring lastPath_;
+
+    std::wstring tooltipKey_;
+    std::wstring tooltipText_;
+    xgui::Rect tooltipAnchor_;
+    xgui::Rect tooltipRect_;
+    int tooltipPlacement_ = 0;
+    float tooltipWait_ = 0.f;
+    bool tooltipVisible_ = false;
+    bool allPanelsClosed_ = false;
 
     std::shared_ptr<GitState> gitState_ = std::make_shared<GitState>();
     uint64_t gitGeneration_ = 0, gitApplied_ = 0;
