@@ -1,8 +1,16 @@
 # XG STUDIO Anvil FileDeck 会话交接
 
-交接日期：2026-12-27 · 本地分支：`main` · 最新功能提交：`b3f72db`
+交接日期：2026-12-27 · 本地分支：`main` · 最新功能提交：`8cb10e6`
 
-当前已完成基础设置页、Git 工作区状态装饰、本地地址栏的“此电脑”导航、Shell 关联图标、目录监听状态文案，以及文件列表和 SFTP 的加载/空状态/错误恢复入口。后续优先级见 [PLAN.md](PLAN.md)，开发与验收约束见 [AGENTS.md](AGENTS.md)。
+当前已完成基础设置页、Git 工作区状态装饰、本地地址栏的“此电脑”导航、Shell 关联图标、目录监听状态文案、文件列表和 SFTP 的加载/空状态/错误恢复入口，以及一轮完整的工作台视觉层级优化。后续优先级见 [PLAN.md](PLAN.md)，开发与验收约束见 [AGENTS.md](AGENTS.md)。
+
+### `8cb10e6` · 工作台视觉层级优化
+
+- 标题栏增加窗口按钮分隔线；顶栏的文件操作按钮归入统一的圆角操作组。
+- 文件夹标签和终端标签统一活动态、悬停态、关闭按钮反馈；活动面板行增加强调条；左右栏增加边界和分区标题色条。
+- 文件列表增加导航按钮组、当前排序列提示、列表行分隔线、视图按钮悬停态和更清晰的选中态。
+- 空目录、筛选无结果、读取失败和加载状态使用独立卡片，按钮绘制在卡片上层；状态栏的 Watch 提示改为轻量徽章。
+- 终端内容区、SFTP 对话框、命令面板和设置页补充分隔线、边框和错误提示颜色。
 
 ### `b3f72db` · 文件列表状态和远程连接错误恢复
 
@@ -20,7 +28,7 @@
 ## 从哪里继续
 
 1. 在仓库根目录检查 `git status --short --branch` 和 `git log -5 --oneline`，确认本次交接后是否又有改动。
-2. 复核本轮功能时使用 `.build/Release` 或 `.build/package`。本轮已经重新安装，`.build/package` 包含 `b3f72db` 的 `FileDeck.exe`、`filedeck-sidecar.exe` 和 app-local VC 运行库。
+2. 复核本轮功能时使用 `.build/Release` 或 `.build/package`。本轮已经重新安装，`.build/package` 包含 `8cb10e6` 的 `FileDeck.exe`、`filedeck-sidecar.exe` 和 app-local VC 运行库。
 3. 若没有新的功能指令，建议先补验“此电脑”在未就绪设备、窄窗口和高 DPI 下的表现，再按计划推进 P1 的操作反馈和错误恢复。
 
 ## 本轮行为与代码入口
@@ -48,7 +56,7 @@
 
 ## 验证记录
 
-Release 构建通过。2026-12-27 在 `2cc338e` 上复跑了下列筛选命令，**18/18 通过**，包括设置页离屏检查、`core.remote` 和 `remote.sidecar`。
+Release 构建通过。2026-12-27 在 `8cb10e6` 上复跑了下列筛选命令，**18/18 通过**，包括设置页离屏检查、工作台视觉截图、`core.remote` 和 `remote.sidecar`。
 
 ```powershell
 cmake --build .build --config Release --parallel 2
@@ -63,7 +71,7 @@ ctest --test-dir .build -C Release -R '^(core\.|ui\.|remote\.)' -E '^ui\.termina
 | `ui.navigation` | 模拟卷信息、面包屑点击、前进后退、根目录返回、按卷标筛选、操作禁用、宽度 252 和 420 下的首项点击 |
 | `ui.icons` | 同后缀复用、按路径取图、失败缓存、四种视图的 Shell 位图及远程条目 |
 | `ui.offscreen`、`ui.views`、`ui.tabs` | 10 万行虚拟化功能、视图切换、标签隔离 |
-| `ui.workbench` | 设置页离屏打开/关闭、主题设置持久化、工作台布局和 Git 面板 |
+| `ui.workbench` | 设置页离屏打开/关闭、主题设置持久化、工作台布局和 Git 面板；顶栏、面板、标签和弹窗视觉状态 |
 | `core.operations`、`ui.operations` | 多源文件和嵌套目录复制、单文件移动、剪贴板替身及输入框焦点；空目录、筛选无结果和读取失败恢复入口 |
 | `core.remote` | sidecar 握手、连接失败事件，以及远程面板重新连接入口 |
 
@@ -76,7 +84,7 @@ ctest --test-dir .build -C Release -R '^(core\.|ui\.|remote\.)' -E '^ui\.termina
 - **磁盘与文件操作**：空读卡器、无介质光驱、断开的映射盘，以及复制、移动的同名冲突和系统撤销仍需专项验收。
 - **SFTP**：首版只读。`src/sidecar/server.go` 使用 `ssh.InsecureIgnoreHostKey()`，尚未校验服务器主机指纹，存在连接到冒充服务器的风险。
 
-此前 `core.remote` 曾单次失败，单独重跑及本轮均通过。Go 端 SFTP 流测试的收发时序已在 `8e3902e` 修正；若再遇到失败，先区分 C++ 端进程握手与 Go 端流测试，保留对应日志。
+本轮并行筛选时 `core.remote` 曾单次失败，随后单独重跑和最终完整回归均通过；若再遇到失败，先区分 C++ 端进程握手与 Go 端流测试，保留对应日志。Go 端 SFTP 流测试的收发时序已在 `8e3902e` 修正。
 
 ## 保留的开发约束
 
