@@ -1494,19 +1494,24 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
     else if (current_->error) status = L"无法读取目录，Windows 错误 " + std::to_wstring(current_->error);
     else {
         if (IsRemotePath(current_->path)) status += L"    SFTP 只读浏览";
-        else if (!current_->watching) status += L"    自动更新不可用";
+        else if (!current_->watching) status += L"    Watch 服务不可用";
         if (!list_->ItemCount())
             write(filter_.Text().empty() ? L"此文件夹为空" : L"没有匹配项", x0 + 24, scroll_.Bounds().y + 12);
     }
     if (const int count = SelectedCount()) status += L"    已选择 " + std::to_wstring(count) + L" 项";
     if (!operationStatus_.empty()) status += L"    " + operationStatus_;
-    out.PushClip({x0, y0 + h - 30, w - (current_ && current_->watching ? 96.f : 8.f), 30});
+    float statusRight = area.R() - 8;
+    if (current_ && current_->watching) {
+        const auto watchLabel = renderer.AddText(L"Watch 服务已开启", label);
+        const float width = renderer.TextBounds(watchLabel).w;
+        const float x = area.R() - 18 - width;
+        out.Circle({x - 10, y0 + h - 15}, 3, theme_.ColorOf("surface.accent", Color{}));
+        out.Text(watchLabel, {x, y0 + h - 23, width, 20}, text);
+        statusRight = x - 24;
+    }
+    out.PushClip({x0, y0 + h - 30, std::max(0.f, statusRight - x0), 30});
     write(status, x0 + 18, y0 + h - 23);
     out.PopClip();
-    if (current_ && current_->watching) {
-        out.Circle({x0 + w - 82, y0 + h - 15}, 3, theme_.ColorOf("surface.accent", Color{}));
-        write(L"自动更新", x0 + w - 72, y0 + h - 23);
-    }
     PaintTooltip(renderer, out);
 }
 
