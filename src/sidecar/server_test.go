@@ -411,7 +411,7 @@ func TestEndToEndSFTP(t *testing.T) {
 	}
 	closed := false
 	written := 0
-	for i := 0; i < len(payloadText) || !closed; {
+	for i := 0; i < len(payloadText); {
 		for credits == 0 && !closed {
 			f = cli.recv(10 * time.Second)
 			if f.typ == frameStreamClosed {
@@ -446,6 +446,9 @@ func TestEndToEndSFTP(t *testing.T) {
 	}
 	for !closed {
 		f = cli.recv(10 * time.Second)
+		if f.typ == frameWriteCredit && f.req == writeID {
+			continue
+		}
 		if f.typ != frameStreamClosed {
 			t.Fatalf("expected stream closed, got %d", f.typ)
 		}
