@@ -198,6 +198,23 @@ std::wstring Trim(const std::wstring& text) {
     return text.substr(a, b - a);
 }
 
+Color GitStatusColor(GitStatus status, bool dark, const Color& fallback) {
+    switch (status) {
+    case GitStatus::Untracked:
+    case GitStatus::Added:
+        return Color::Hex(dark ? 0xFF8AD88A : 0xFF107C10);
+    case GitStatus::Modified:
+        return Color::Hex(dark ? 0xFFFFD36A : 0xFF9B6B00);
+    case GitStatus::Renamed:
+        return Color::Hex(dark ? 0xFF7CC7FF : 0xFF166AC6);
+    case GitStatus::Deleted:
+    case GitStatus::Conflict:
+        return Color::Hex(dark ? 0xFFFF8C86 : 0xFFC42B1C);
+    default:
+        return fallback;
+    }
+}
+
 }
 
 Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void()> close,
@@ -223,10 +240,14 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
             CoTaskMemFree(base);
         }
     }
+    if (!layoutPath_.empty())
+        settingsPath_ = (std::filesystem::path(layoutPath_).parent_path() / L"settings.json").wstring();
+    LoadSettings();
     fileTabs_.push_back(MakeFileTab({}));
     termTabs_.push_back(MakeTermTab());
     controls_ = {&paletteButton_, &moreButton_, &restorePanelsButton_, &btnNew_, &btnRefresh_, &btnRename_,
-                 &btnDelete_, &paletteInput_, &remoteTarget_, &remotePassword_};
+                 &btnDelete_, &settingsSystem_, &settingsLight_, &settingsDark_, &settingsClose_, &settingsGit_,
+                 &paletteInput_, &remoteTarget_, &remotePassword_};
     topButtons_ = {&paletteButton_, &moreButton_, &btnNew_, &btnRefresh_, &btnRename_, &btnDelete_};
     for (auto* control : controls_) control->AttachTheme(&theme_);
     paletteButton_.SetVariant("secondary");
@@ -271,6 +292,20 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
     remotePassword_.SetPassword(true);
     remoteTarget_.SetOnChange([this](const std::wstring&) { remoteError_.clear(); });
     remotePassword_.SetOnChange([this](const std::wstring&) { remoteError_.clear(); });
+    settingsSystem_.SetText(L"跟随系统");
+    settingsLight_.SetText(L"浅色");
+    settingsDark_.SetText(L"深色");
+    settingsClose_.SetText(L"完成");
+    settingsGit_.SetLabel(L"在文件列表和导航中显示 Git 状态颜色");
+    for (auto* button : {&settingsSystem_, &settingsLight_, &settingsDark_, &settingsClose_})
+        button->SetVariant("secondary");
+    settingsSystem_.SetOnPress([this] { SetThemePreference(ThemePreference::System); });
+    settingsLight_.SetOnPress([this] { SetThemePreference(ThemePreference::Light); });
+    settingsDark_.SetOnPress([this] { SetThemePreference(ThemePreference::Dark); });
+    settingsClose_.SetOnPress([this] { CloseSettings(); });
+    settingsGit_.SetOnChange([this](bool enabled) { SetGitDecorations(enabled); });
+    settingsGit_.SetChecked(settings_.gitDecorations);
+    UpdateSettingsControls();
     LoadQuickFolders(quick_);
     LoadDrives(drives_);
     LoadLayout();
@@ -296,7 +331,37 @@ void Workbench::SetDark(bool dark) {
     for (auto& tab : fileTabs_) tab->view->SetDark(dark);
     for (auto& tab : termTabs_) tab->term->SetDark(dark);
     for (auto* control : controls_) control->InvalidateStyle();
+    if (themeNotify_) themeNotify_(dark_);
     layoutDirty_ = true;
+}
+
+void Workbench::SetSystemDark(bool dark) {
+    systemDark_ = dark;
+    if (settings_.theme == ThemePreference::System) SetDark(dark);
+}
+
+void Workbench::SetThemePreference(ThemePreference preference) {
+    settings_.theme = preference;
+    SaveSettings();
+    SetDark(preference == ThemePreference::Dark ||
+            (preference == ThemePreference::System && systemDark_));
+    UpdateSettingsControls();
+}
+
+void Workbench::SetGitDecorations(bool enabled) {
+    if (settings_.gitDecorations == enabled) return;
+    settings_.gitDecorations = enabled;
+    settingsGit_.SetChecked(enabled);
+    SaveSettings();
+    for (auto& tab : fileTabs_) tab->view->SetGitDecorations(enabled);
+    layoutDirty_ = true;
+}
+
+void Workbench::UpdateSettingsControls() {
+    settingsSystem_.SetVariant(settings_.theme == ThemePreference::System ? "primary" : "secondary");
+    settingsLight_.SetVariant(settings_.theme == ThemePreference::Light ? "primary" : "secondary");
+    settingsDark_.SetVariant(settings_.theme == ThemePreference::Dark ? "primary" : "secondary");
+    settingsGit_.SetChecked(settings_.gitDecorations);
 }
 
 std::unique_ptr<Workbench::FileTab> Workbench::MakeFileTab(const std::wstring& path) {
@@ -305,10 +370,12 @@ std::unique_ptr<Workbench::FileTab> Workbench::MakeFileTab(const std::wstring& p
     tab->requested = path;
     const uint64_t id = tab->id;
     tab->view = std::make_unique<FileView>([this, id](std::wstring p) { OnTabOpen(id, std::move(p)); },
-                                          closeCallback_, operationCallback_, shellIcons_, iconCache_);
+                                           closeCallback_, operationCallback_, shellIcons_, iconCache_);
     tab->view->SetDark(dark_);
     tab->view->SetWorkbenchActions([this](Menu& menu) { FillOpMenu(menu); },
-                                   [this](bool dark) { SetDark(dark); });
+                                   [this](bool dark) { SetThemePreference(dark ? ThemePreference::Dark : ThemePreference::Light); },
+                                   [this] { OpenSettings(); });
+    tab->view->SetGitDecorations(settings_.gitDecorations);
     tab->view->SetPanelHooks([this](std::string_view key) { return PanelVisible(key); },
                              [this](std::string_view key) { TogglePanel(key); });
     tab->view->SetPanelRestoreHook([this] { RestorePanels(); });
@@ -466,7 +533,11 @@ void Workbench::Show(Snapshot snapshot) {
     }
     fileTabs_[target]->view->Show(snapshot);
     fileTabs_[target]->requested = snapshot->path;
-    if (target == activeFile_) UpdatePath();
+    if (target == activeFile_) {
+        UpdatePath();
+        if (snapshot->complete && snapshot->path != kComputerPath && !snapshot->path.starts_with(L"sftp://"))
+            QueryGit(snapshot->path, true);
+    }
     layoutDirty_ = true;
 }
 
@@ -507,6 +578,7 @@ void Workbench::UpdatePath() {
         git_ = GitInfo{};
         ++gitGeneration_;
         gitRequested_.clear();
+        ApplyGitToViews();
         if (remote) remoteNotice_.clear();
     } else {
         ActiveTerm().SetCwd(path);
@@ -520,8 +592,8 @@ void Workbench::UpdatePath() {
     if (tabs_.size() > kMaxTabs) tabs_.resize(kMaxTabs);
 }
 
-void Workbench::QueryGit(const std::wstring& path) {
-    if (path == gitRequested_) return;
+void Workbench::QueryGit(const std::wstring& path, bool force) {
+    if (!force && path == gitRequested_) return;
     gitRequested_ = path;
     const uint64_t generation = ++gitGeneration_;
     if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
@@ -533,7 +605,9 @@ void Workbench::QueryGit(const std::wstring& path) {
         const auto revLines = SplitLines(rev.text);
         if (rev.code == 0 && revLines.size() >= 2 && Trim(revLines[1]) == L"true") {
             info.repo = true;
-            const auto status = RunGit(path, L"status --porcelain=v1 -b");
+            info.root = Trim(revLines[0]);
+            const auto rootKey = NormalizeGitPath(info.root);
+            const auto status = RunGit(path, L"-c core.quotepath=false status --porcelain=v1 -b --untracked-files=all");
             for (const auto& line : SplitLines(status.text)) {
                 if (line.starts_with(L"## ")) {
                     std::wstring branch = line.substr(3);
@@ -546,8 +620,25 @@ void Workbench::QueryGit(const std::wstring& path) {
                 std::wstring code = line.substr(0, 2);
                 code.erase(std::remove(code.begin(), code.end(), L' '), code.end());
                 if (code.empty()) code = L"?";
-                info.changes.emplace_back(std::move(code), line.substr(3));
-                if (info.changes.size() >= 8) break;
+                std::wstring displayPath = line.substr(3);
+                std::wstring targetPath = displayPath;
+                if (const auto arrow = targetPath.find(L" -> "); arrow != std::wstring::npos)
+                    targetPath = targetPath.substr(arrow + 4);
+                const auto fullPath = (std::filesystem::path(info.root) / targetPath).lexically_normal();
+                const GitStatus statusKind = GitStatusFromCode(line.substr(0, 2));
+                auto parent = fullPath;
+                for (;;) {
+                    const auto key = NormalizeGitPath(parent.wstring());
+                    if (key.empty()) break;
+                    auto& value = info.statuses[key];
+                    value = MergeGitStatus(value, statusKind);
+                    if (key == rootKey) break;
+                    const auto next = parent.parent_path();
+                    if (next == parent || next.empty()) break;
+                    parent = next;
+                }
+                if (info.changes.size() < 8)
+                    info.changes.emplace_back(std::move(code), std::move(displayPath));
             }
             const auto log = RunGit(path, L"log -5 --pretty=format:\"%h %s\"");
             info.commits = SplitLines(log.text);
@@ -573,7 +664,51 @@ void Workbench::SyncGit() {
     }
     if (!have) return;
     git_ = std::move(info);
+    ApplyGitToViews();
     layoutDirty_ = true;
+}
+
+void Workbench::ApplyGitToViews() {
+    for (auto& tab : fileTabs_)
+        tab->view->SetGitStatus(git_.root, git_.statuses);
+}
+
+GitStatus Workbench::GitStatusForPath(const std::wstring& path) const {
+    if (!settings_.gitDecorations || !git_.repo || git_.root.empty()) return GitStatus::None;
+    const auto key = NormalizeGitPath(path);
+    const auto root = NormalizeGitPath(git_.root);
+    if (key != root && !key.starts_with(root + L"\\")) return GitStatus::None;
+    return GitStatusAt(git_.statuses, path);
+}
+
+void Workbench::LoadSettings() {
+    if (settingsPath_.empty()) return;
+    std::ifstream file(std::filesystem::path(settingsPath_), std::ios::binary);
+    if (!file) return;
+    const std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const std::wstring text = Wide(bytes);
+    if (text.find(L"\"theme\": \"light\"") != std::wstring::npos)
+        settings_.theme = ThemePreference::Light;
+    else if (text.find(L"\"theme\": \"dark\"") != std::wstring::npos)
+        settings_.theme = ThemePreference::Dark;
+    else if (text.find(L"\"theme\": \"system\"") != std::wstring::npos)
+        settings_.theme = ThemePreference::System;
+    if (text.find(L"\"gitDecorations\": false") != std::wstring::npos)
+        settings_.gitDecorations = false;
+}
+
+void Workbench::SaveSettings() const {
+    if (settingsPath_.empty()) return;
+    std::error_code error;
+    std::filesystem::create_directories(std::filesystem::path(settingsPath_).parent_path(), error);
+    const wchar_t* theme = settings_.theme == ThemePreference::Light ? L"light" :
+                           settings_.theme == ThemePreference::Dark ? L"dark" : L"system";
+    const std::wstring text = L"{\n  \"theme\": \"" + std::wstring(theme) +
+                              L"\",\n  \"gitDecorations\": " +
+                              (settings_.gitDecorations ? L"true" : L"false") + L"\n}\n";
+    const std::string bytes = Utf8(text);
+    std::ofstream file(std::filesystem::path(settingsPath_), std::ios::binary | std::ios::trunc);
+    if (file) file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
 
 void Workbench::LoadLayout() {
@@ -727,7 +862,7 @@ void Workbench::SaveLayout() const {
 void Workbench::FillOpMenu(Menu& menu) {
     static const char* const ids[] = {"file.open", "file.copy", "file.cut", "file.paste", "", "file.rename",
                                       "file.delete", "", "folder.new", "folder.refresh", "folder.up", "folder.address",
-                                      "folder.filter", "favorite.add", "", "file.selectAll"};
+                                      "folder.filter", "favorite.add", "", "app.settings", "file.selectAll"};
     menu.SetCheckGlyph(iconFamily_.empty() ? 0 : 0xE73E);
     std::vector<std::string> picks;
     for (const char* id : ids) {
@@ -819,6 +954,8 @@ void Workbench::FillMoreMenu(Menu& menu) {
     picks.push_back([this] { NewFileTab(); });
     const size_t newTerm = menu.AddItem(L"新建终端标签页", ShortcutLabel(shortcut::Ctrl | shortcut::Shift | 'T'));
     picks.push_back([this] { NewTerminalTab(); });
+    menu.AddItem(L"设置", ShortcutLabel(shortcut::Ctrl | VK_OEM_COMMA));
+    picks.push_back([this] { OpenSettings(); });
     (void)palette;
     (void)newFile;
     (void)newTerm;
@@ -999,6 +1136,24 @@ void Workbench::Layout(Renderer& renderer) {
         arrange(remoteTarget_, remoteTargetRect_);
         arrange(remotePassword_, remotePasswordRect_);
     }
+    if (settingsOpen_) {
+        const float sw = std::min(560.f, std::max(420.f, w - 80.f));
+        const float sh = 356.f;
+        settingsRect_ = {client.x + (w - sw) * .5f, client.y + (h - sh) * .5f, sw, sh};
+        const float sx = settingsRect_.x + 24.f;
+        const float sy = settingsRect_.y + 108.f;
+        arrange(settingsSystem_, {sx, sy, 142.f, 34.f});
+        arrange(settingsLight_, {sx + 150.f, sy, 92.f, 34.f});
+        arrange(settingsDark_, {sx + 250.f, sy, 92.f, 34.f});
+        arrange(settingsGit_, {sx, settingsRect_.y + 186.f, sw - 48.f, 28.f});
+        arrange(settingsClose_, {settingsRect_.R() - 116.f, settingsRect_.B() - 48.f, 92.f, 32.f});
+    } else {
+        settingsRect_ = {};
+        for (Control* control : {static_cast<Control*>(&settingsSystem_), static_cast<Control*>(&settingsLight_),
+                                 static_cast<Control*>(&settingsDark_), static_cast<Control*>(&settingsGit_),
+                                 static_cast<Control*>(&settingsClose_)})
+            control->Arrange({});
+    }
     ActiveView().SetFrame(viewFrame_, topRect_);
     BuildPanels();
     layoutDirty_ = false;
@@ -1102,6 +1257,12 @@ void Workbench::BuildPanels() {
                     PanelRow row;
                     row.type = PanelRow::Info;
                     row.text = change.first + L"  " + change.second;
+                    if (!git_.root.empty()) {
+                        std::wstring path = change.second;
+                        if (const auto arrow = path.find(L" -> "); arrow != std::wstring::npos)
+                            path = path.substr(arrow + 4);
+                        row.git = GitStatusForPath((std::filesystem::path(git_.root) / path).wstring());
+                    }
                     if (!addRow(y, x, w, bottom, row)) break;
                 }
                 if (git_.changes.empty()) {
@@ -1134,6 +1295,7 @@ void Workbench::BuildPanels() {
                 row.path = path;
                 row.text = LeafName(path);
                 row.strong = path == lastPath_;
+                row.git = GitStatusForPath(path);
                 if (!addRow(y, x, w, bottom, row)) break;
             }
             gap(y);
@@ -1144,6 +1306,7 @@ void Workbench::BuildPanels() {
                 row.type = PanelRow::Path;
                 row.path = path;
                 row.text = name;
+                row.git = GitStatusForPath(path);
                 if (!addRow(y, x, w, bottom, row)) break;
             }
             gap(y);
@@ -1164,6 +1327,7 @@ void Workbench::BuildPanels() {
                     GetFileAttributesW(favorites_[i].c_str()) == INVALID_FILE_ATTRIBUTES)
                     row.text += L"（路径不可用）";
                 row.trailing = L"×";
+                row.git = GitStatusForPath(row.path);
                 if (!addRow(y, x, w, bottom, row)) break;
             }
             gap(y);
@@ -1212,6 +1376,13 @@ void Workbench::BuildPanels() {
 }
 
 xgui::Control* Workbench::HitControl(xgui::Point point) {
+    if (settingsOpen_) {
+        for (Control* control : {static_cast<Control*>(&settingsSystem_), static_cast<Control*>(&settingsLight_),
+                                 static_cast<Control*>(&settingsDark_), static_cast<Control*>(&settingsGit_),
+                                 static_cast<Control*>(&settingsClose_)})
+            if (control->Bounds().Contains(point) && control->AcceptsPointer()) return control;
+        return nullptr;
+    }
     if (remoteOpen_) {
         if (remoteTargetRect_.Contains(point)) return &remoteTarget_;
         if (remotePasswordRect_.Contains(point)) return &remotePassword_;
@@ -1406,6 +1577,40 @@ void Workbench::ClosePalette() {
     layoutDirty_ = true;
 }
 
+void Workbench::OpenSettings() {
+    if (settingsOpen_) return;
+    if (paletteOpen_) ClosePalette();
+    if (remoteOpen_) CloseRemoteDialog();
+    settingsOpen_ = true;
+    ClearKeyboardFocus();
+    UpdateSettingsControls();
+    layoutDirty_ = true;
+}
+
+void Workbench::CloseSettings() {
+    if (!settingsOpen_) return;
+    settingsOpen_ = false;
+    ClearKeyboardFocus();
+    settingsRect_ = {};
+    layoutDirty_ = true;
+}
+
+void Workbench::FocusNextSettingsControl(bool reverse) {
+    std::vector<Control*> candidates = {static_cast<Control*>(&settingsSystem_), static_cast<Control*>(&settingsLight_),
+                                        static_cast<Control*>(&settingsDark_), static_cast<Control*>(&settingsGit_),
+                                        static_cast<Control*>(&settingsClose_)};
+    int current = -1;
+    for (int i = 0; i < static_cast<int>(candidates.size()); ++i)
+        if (candidates[i] == keyboardFocus_) { current = i; break; }
+    const int step = reverse ? -1 : 1;
+    const int index = (current + step + static_cast<int>(candidates.size()) * 2) %
+                      static_cast<int>(candidates.size());
+    ClearKeyboardFocus();
+    keyboardFocus_ = candidates[index];
+    keyboardFocus_->SetStateBit(ControlState::Focused, true);
+    layoutDirty_ = true;
+}
+
 void Workbench::RefreshPalette() {
     paletteItems_.clear();
     std::wstring query = paletteQuery_;
@@ -1472,6 +1677,21 @@ void Workbench::Move(xgui::Point point) {
     if (viewPressed_) {
         ClearTooltip();
         ActiveView().Move(point);
+        return;
+    }
+    if (settingsOpen_) {
+        ClearTooltip();
+        Control* target = HitControl(point);
+        if (hoverCtl_ != target) {
+            if (hoverCtl_) {
+                hoverCtl_->SetStateBit(ControlState::Hovered, false);
+                hoverCtl_->OnPointerLeave();
+            }
+            hoverCtl_ = target;
+            if (hoverCtl_) hoverCtl_->SetStateBit(ControlState::Hovered, true);
+            layoutDirty_ = true;
+        }
+        if (target) target->OnPointerMove(point);
         return;
     }
     if (remoteOpen_) {
@@ -1621,6 +1841,14 @@ void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
     mouse_ = point;
     ClearTooltip();
     ClearKeyboardFocus();
+    if (settingsOpen_) {
+        if (auto* control = HitControl(point)) {
+            pressedCtl_ = control;
+            control->SetStateBit(ControlState::Pressed, true);
+            control->OnPointerDown(point);
+        }
+        return;
+    }
     if (remoteOpen_) {
         if (!remoteDialogRect_.Contains(point)) {
             CloseRemoteDialog();
@@ -1811,7 +2039,7 @@ void Workbench::CancelPointer() {
 }
 
 bool Workbench::ContextMenu(std::optional<xgui::Point> point) {
-    if (paletteOpen_) return true;
+    if (settingsOpen_ || paletteOpen_ || remoteOpen_) return true;
     if (point && bottomShown_ && terminalRect_.Contains(*point)) {
         termFocused_ = true;
         ActiveTerm().SetFocused(true);
@@ -1837,13 +2065,14 @@ void Workbench::Blur() {
     }
     if (paletteOpen_) ClosePalette();
     if (remoteOpen_) CloseRemoteDialog();
+    if (settingsOpen_) CloseSettings();
     termFocused_ = false;
     ActiveTerm().SetFocused(false);
     ActiveView().Blur();
 }
 
 bool Workbench::Wheel(xgui::Point point, float steps) {
-    if (remoteOpen_ || paletteOpen_) return true;
+    if (settingsOpen_ || remoteOpen_ || paletteOpen_) return true;
     if (bottomShown_ && terminalRect_.Contains(point)) return ActiveTerm().Wheel(steps);
     if (leftRect_.Contains(point) || rightRect_.Contains(point) || bottomRect_.Contains(point)) return true;
     return ActiveView().Wheel(point, steps);
@@ -1853,6 +2082,15 @@ int Workbench::Cursor() const {
     if (dragKind_ || hotSplit_) return 0;
     if (remoteOpen_) return remoteTargetRect_.Contains(mouse_) || remotePasswordRect_.Contains(mouse_) ? 2 : 0;
     if (paletteOpen_) return paletteInputRect_.Contains(mouse_) ? 2 : 0;
+    if (settingsOpen_) {
+        for (const Control* control : {static_cast<const Control*>(&settingsSystem_),
+                                       static_cast<const Control*>(&settingsLight_),
+                                       static_cast<const Control*>(&settingsDark_),
+                                       static_cast<const Control*>(&settingsGit_),
+                                       static_cast<const Control*>(&settingsClose_)})
+            if (control->Bounds().Contains(mouse_) && control->AcceptsPointer()) return 1;
+        return 0;
+    }
     if (hoverCtl_) return hoverCtl_->CursorKind();
     if (viewFrame_.Contains(mouse_) || topRect_.Contains(mouse_)) return ActiveView().Cursor();
     if (bottomShown_ && terminalRect_.Contains(mouse_)) return 2;
@@ -1860,6 +2098,21 @@ int Workbench::Cursor() const {
 }
 
 bool Workbench::KeyDown(int key, int modifiers) {
+    if (settingsOpen_) {
+        if (key == VK_ESCAPE) {
+            CloseSettings();
+            return true;
+        }
+        if (key == VK_TAB) {
+            FocusNextSettingsControl((modifiers & shortcut::Shift) != 0);
+            return true;
+        }
+        if (keyboardFocus_ && (key == VK_RETURN || key == VK_SPACE)) {
+            keyboardFocus_->OnActivate();
+            return true;
+        }
+        return true;
+    }
     if (remoteOpen_) {
         if (key == VK_ESCAPE) {
             CloseRemoteDialog();
@@ -1952,6 +2205,7 @@ bool Workbench::KeyDown(int key, int modifiers) {
 }
 
 void Workbench::Char(wchar_t ch) {
+    if (settingsOpen_) return;
     if (remoteOpen_) {
         (remoteFocus_ == 0 ? remoteTarget_ : remotePassword_).OnChar(ch);
         layoutDirty_ = true;
@@ -1984,6 +2238,7 @@ void Workbench::PasteClipboardToTerminal() {
 }
 
 xgui::Input* Workbench::FocusedInput() {
+    if (settingsOpen_) return nullptr;
     if (remoteOpen_) return remoteFocus_ == 0 ? &remoteTarget_ : &remotePassword_;
     if (paletteOpen_) return &paletteInput_;
     return ActiveView().FocusedInput();
@@ -2054,6 +2309,7 @@ void Workbench::Paint(Renderer& renderer) {
     PaintSplitter(renderer, 3, bottomSplit_);
     if (paletteOpen_) PaintPalette(renderer);
     if (remoteOpen_) PaintRemoteDialog(renderer);
+    if (settingsOpen_) PaintSettings(renderer);
     PaintTooltip(renderer);
 }
 
@@ -2196,6 +2452,7 @@ void Workbench::PaintFileTabs(Renderer& renderer) {
         const auto& tab = *fileTabs_[i];
         const auto& cur = tab.view->Current();
         const std::wstring title = FolderTabTitle(cur ? cur->path : tab.requested);
+        const GitStatus git = GitStatusForPath(cur ? cur->path : tab.requested);
         TextSpec spec;
         spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
         spec.size = 12;
@@ -2203,7 +2460,9 @@ void Workbench::PaintFileTabs(Renderer& renderer) {
         spec.weight = active ? 600 : 400;
         const float textW = std::max(12.f, r.w - 54.f);
         draw_.Text(renderer.AddText(title, spec, textW), {r.x + 30.f, r.y + 4.f, textW, 18},
-                   theme_.ColorOf(active ? "text.primary" : "text.secondary", Color{}));
+                   GitStatusColor(git, dark_, theme_.ColorOf(active ? "text.primary" : "text.secondary", Color{})));
+        if (git != GitStatus::None)
+            draw_.FillRound({r.x + 25.f, r.CY() - 3.f, 3.f, 6.f}, 1.5f, GitStatusColor(git, dark_, accent));
         TextSpec closeSpec;
         closeSpec.family = spec.family;
         closeSpec.size = 13;
@@ -2341,6 +2600,7 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
     if (hot) draw_.FillRound({row.rect.x, row.rect.y + 1, row.rect.w, row.rect.h - 2}, 4, pressed ? line : hover);
     if (row.strong) draw_.FillRound({row.rect.x, row.rect.y + 1, row.rect.w, row.rect.h - 2}, 4, accent.WithAlpha(.12f));
     Color fg = row.type == PanelRow::Info ? secondary : primary;
+    if (row.git != GitStatus::None) fg = GitStatusColor(row.git, dark_, fg);
     if (row.accent) fg = accent;
     if (!row.enabled) fg = disabled;
     const bool action = row.type == PanelRow::Action;
@@ -2348,7 +2608,8 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
     float indent = 8.f;
     if (folder) {
         const float x = row.rect.x + 9, y = row.rect.y + 7;
-        const auto ink = row.strong ? accent : secondary;
+        const auto ink = row.git != GitStatus::None ? GitStatusColor(row.git, dark_, secondary) :
+                         row.strong ? accent : secondary;
         draw_.StrokeRound({x + .5f, y + 2.5f, 13, 9}, 1, 1, ink);
         draw_.FillRect({x + 1, y, 6, 2}, ink);
         indent = 30;
@@ -2480,6 +2741,53 @@ void Workbench::PaintPalette(Renderer& renderer) {
     foot.size = 11;
     const auto hint = renderer.AddText(L"↑↓ 选择   Enter 执行   Esc 关闭", foot, paletteRect_.w - 24);
     draw_.Text(hint, {paletteRect_.x + 12, paletteRect_.B() - 22, paletteRect_.w - 24, 16}, tertiary);
+}
+
+void Workbench::PaintSettings(Renderer& renderer) {
+    const auto overlay = theme_.ColorOf("surface.overlay", Color{});
+    const auto line = theme_.ColorOf("stroke.subtle", Color{});
+    const auto primary = theme_.ColorOf("text.primary", Color{});
+    const auto secondary = theme_.ColorOf("text.secondary", Color{});
+    const auto tertiary = theme_.ColorOf("text.tertiary", Color{});
+    draw_.FillRect(bounds_, Color::Black(.30f));
+    draw_.FillRound({settingsRect_.x, settingsRect_.y + 2, settingsRect_.w, settingsRect_.h},
+                    8, Color::Black(.14f));
+    draw_.FillRound(settingsRect_, 8, overlay);
+    draw_.StrokeRound(settingsRect_, 8, 1, line);
+
+    const std::wstring family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+    TextSpec title;
+    title.family = family;
+    title.size = 16;
+    title.weight = 600;
+    const auto titleId = renderer.AddText(L"设置", title, settingsRect_.w - 48);
+    draw_.Text(titleId, {settingsRect_.x + 24, settingsRect_.y + 20, settingsRect_.w - 48, 24}, primary);
+
+    TextSpec label;
+    label.family = family;
+    label.size = 12;
+    label.weight = 600;
+    const auto appearanceId = renderer.AddText(L"外观", label, settingsRect_.w - 48);
+    draw_.Text(appearanceId, {settingsRect_.x + 24, settingsRect_.y + 66, settingsRect_.w - 48, 18}, primary);
+
+    TextSpec hint;
+    hint.family = family;
+    hint.size = 11;
+    hint.wrap = true;
+    const auto hintId = renderer.AddText(L"主题设置会立即生效，并保存到本地配置。", hint, settingsRect_.w - 48);
+    draw_.Text(hintId, {settingsRect_.x + 24, settingsRect_.y + 84, settingsRect_.w - 48, 18}, tertiary);
+
+    const auto gitId = renderer.AddText(L"Git", label, settingsRect_.w - 48);
+    draw_.Text(gitId, {settingsRect_.x + 24, settingsRect_.y + 150, settingsRect_.w - 48, 18}, primary);
+    settingsSystem_.Paint(renderer, draw_, settingsSystem_.Style());
+    settingsLight_.Paint(renderer, draw_, settingsLight_.Style());
+    settingsDark_.Paint(renderer, draw_, settingsDark_.Style());
+    settingsGit_.Paint(renderer, draw_, settingsGit_.Style());
+    draw_.FillRect({settingsRect_.x + 24, settingsRect_.B() - 72, settingsRect_.w - 48, 1}, line);
+    settingsClose_.Paint(renderer, draw_, settingsClose_.Style());
+    const auto footId = renderer.AddText(L"文件名和导航路径会使用 Git 状态颜色：新增/未跟踪、修改、重命名、删除或冲突。",
+                                         hint, settingsRect_.w - 48);
+    draw_.Text(footId, {settingsRect_.x + 24, settingsRect_.B() - 58, settingsRect_.w - 152, 34}, secondary);
 }
 
 }

@@ -4,6 +4,7 @@
 #include "main/FileOperations.h"
 #include "main/ShellIcons.h"
 #include "ui/FileMenu.h"
+#include "ui/GitStatus.h"
 
 #include <xgui/components/BreadcrumbBar.h>
 #include <xgui/components/Button.h>
@@ -62,7 +63,11 @@ public:
                       std::shared_ptr<FileIconCache> cache = {});
     void SetDark(bool dark);
     void SetFrame(xgui::Rect frame, xgui::Rect toolbar = {});
-    void SetWorkbenchActions(std::function<void(xgui::Menu&)> operations, std::function<void(bool)> changeTheme);
+    void SetWorkbenchActions(std::function<void(xgui::Menu&)> operations, std::function<void(bool)> changeTheme,
+                             std::function<void()> openSettings = {});
+    void SetGitStatus(std::wstring root, GitStatusMap statuses);
+    void SetGitDecorations(bool enabled) { gitDecorations_ = enabled; layoutDirty_ = true; }
+    GitStatus GitStatusForPath(const std::wstring& path) const;
     void Show(Snapshot snapshot);
     void SetFilter(std::wstring filter);
     void SetSort(SortColumn column);
@@ -185,6 +190,7 @@ private:
     std::shared_ptr<FileIconCache> iconCache_;
     std::unordered_map<ShellIconKey, uint32_t, ShellIconKey::Hash> iconTextures_;
     std::function<void(bool)> changeTheme_;
+    std::function<void()> settingsOpen_;
     std::function<bool(std::string_view)> panelVisible_;
     std::function<void(std::string_view)> panelToggle_;
     std::function<void()> panelRestore_;
@@ -250,6 +256,9 @@ private:
     float cellWidth_ = 1;
     xgui::Point pointer_{-1, -1};
     bool dark_ = false;
+    bool gitDecorations_ = true;
+    std::wstring gitRoot_;
+    GitStatusMap gitStatuses_;
     bool layoutDirty_ = true;
 };
 

@@ -5,6 +5,7 @@
 #include "ui/TerminalPanel.h"
 
 #include <xgui/components/Button.h>
+#include <xgui/components/Checkbox.h>
 #include <xgui/components/Input.h>
 #include <xgui/components/Menu.h>
 #include <xgui/components/MenuBar.h>
@@ -14,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace filedeck {
@@ -21,6 +23,8 @@ namespace filedeck {
 // IDE 样式工作台：顶栏 + 左右底面板 + 中央 FileView。面板显隐和尺寸写 JSON 持久化。
 class Workbench {
 public:
+    enum class ThemePreference { System, Light, Dark };
+
     explicit Workbench(std::function<void(std::wstring)> open, std::function<void()> close = {},
                        std::function<void(FileOperationRequest)> operation = {}, std::wstring layoutPath = {},
                        ShellIcons* icons = nullptr, std::function<void()> terminalNotify = {},
@@ -29,6 +33,12 @@ public:
     ~Workbench();
 
     void SetDark(bool dark);
+    void SetSystemDark(bool dark);
+    bool Dark() const { return dark_; }
+    void SetThemeNotification(std::function<void(bool)> notify) { themeNotify_ = std::move(notify); }
+    void SetThemePreference(ThemePreference preference);
+    ThemePreference Theme() const { return settings_.theme; }
+    bool GitDecorations() const { return settings_.gitDecorations; }
     void Show(Snapshot snapshot);
     void Draw(xgui::Renderer& renderer, xgui::Rect dirty);
     xgui::Rect Tick(float seconds);
@@ -60,6 +70,9 @@ public:
     void TogglePanel(std::string_view id);
     void OpenPalette();
     void ClosePalette();
+    void OpenSettings();
+    void CloseSettings();
+    bool SettingsOpen() const { return settingsOpen_; }
     TerminalPanel& Terminal() { return ActiveTerm(); }
     bool TerminalFocused() const { return termFocused_; }
     const xgui::Rect& TerminalRect() const { return terminalRect_; }
@@ -134,10 +147,12 @@ private:
 
     struct GitInfo {
         std::wstring key;
+        std::wstring root;
         bool repo = false;
         std::wstring branch;
         std::vector<std::pair<std::wstring, std::wstring>> changes;
         std::vector<std::wstring> commits;
+        GitStatusMap statuses;
     };
     struct GitState {
         std::mutex mutex;
@@ -158,6 +173,7 @@ private:
         bool enabled = true;
         bool accent = false;
         bool strong = false;
+        GitStatus git = GitStatus::None;
     };
     struct PanelSection {
         xgui::Rect header;
@@ -175,6 +191,7 @@ private:
     void PaintTooltip(xgui::Renderer& renderer);
     void PaintSplitter(xgui::Renderer& renderer, int kind, const xgui::Rect& rect);
     void PaintPalette(xgui::Renderer& renderer);
+    void PaintSettings(xgui::Renderer& renderer);
     void PaintRemoteDialog(xgui::Renderer& renderer);
     void PaintTerminal(xgui::Renderer& renderer);
     void SubmitRemoteDialog();
@@ -186,7 +203,9 @@ private:
     void ExecutePaletteActive();
     void UpdatePath();
     void SyncGit();
-    void QueryGit(const std::wstring& path);
+    void QueryGit(const std::wstring& path, bool force = false);
+    void ApplyGitToViews();
+    GitStatus GitStatusForPath(const std::wstring& path) const;
     void ActivateRow(const PanelRow& row, float pointX);
     void RemoveFavorite(int index);
     bool AddFavoriteCurrent();
@@ -202,6 +221,11 @@ private:
     void ClearControlHover();
     void LoadLayout();
     void SaveLayout() const;
+    void LoadSettings();
+    void SaveSettings() const;
+    void UpdateSettingsControls();
+    void SetGitDecorations(bool enabled);
+    void FocusNextSettingsControl(bool reverse);
 
     std::function<void(std::wstring)> open_;
     std::function<void(std::wstring, int, std::wstring, std::wstring)> remoteConnect_;
@@ -220,10 +244,13 @@ private:
     std::shared_ptr<FileIconCache> iconCache_ = std::make_shared<FileIconCache>();
     std::function<void(ShellRequest)> shellMenuSend_;
     bool dark_ = false;
+    std::function<void(bool)> themeNotify_;
     xgui::Theme theme_;
     xgui::DrawList draw_;
     std::wstring iconFamily_;
     xgui::Button paletteButton_, moreButton_, restorePanelsButton_, btnNew_, btnRefresh_, btnRename_, btnDelete_;
+    xgui::Button settingsSystem_, settingsLight_, settingsDark_, settingsClose_;
+    xgui::Checkbox settingsGit_;
     xgui::Input paletteInput_;
     xgui::Input remoteTarget_, remotePassword_;
     std::unique_ptr<xgui::Menu> moreMenu_;
@@ -267,6 +294,8 @@ private:
     std::vector<const Action*> paletteItems_;
     int paletteActive_ = 0;
     xgui::Rect paletteRect_, paletteInputRect_;
+    xgui::Rect settingsRect_;
+    bool settingsOpen_ = false;
 
     bool remoteOpen_ = false;
     int remoteFocus_ = 0;
@@ -275,6 +304,12 @@ private:
     xgui::Rect remoteDialogRect_, remoteTargetRect_, remotePasswordRect_;
 
     std::wstring layoutPath_;
+    std::wstring settingsPath_;
+    struct AppSettings {
+        ThemePreference theme = ThemePreference::System;
+        bool gitDecorations = true;
+    } settings_;
+    bool systemDark_ = false;
     std::map<std::string, bool> panels_;
     std::vector<std::wstring> favorites_;
     std::vector<std::wstring> tabs_;

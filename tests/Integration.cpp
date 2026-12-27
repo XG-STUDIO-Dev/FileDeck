@@ -1225,8 +1225,10 @@ void TestWorkbench() {
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(1320, 800), "workbench renderer");
     const auto layout = std::filesystem::temp_directory_path() / L"filedeck-workbench-test" / L"layout.json";
+    const auto settings = layout.parent_path() / L"settings.json";
     std::error_code ignored;
     std::filesystem::remove(layout, ignored);
+    std::filesystem::remove(settings, ignored);
     std::wstring opened;
     Workbench workbench([&](std::wstring path) { opened = std::move(path); }, {}, {}, layout.wstring());
     auto listing = std::make_shared<Listing>();
@@ -1246,6 +1248,14 @@ void TestWorkbench() {
     Check(workbench.VisibleRows() == 4 && workbench.LiveRows() > 0, "workbench rows");
     Check(workbench.Terminal().Started() && workbench.Terminal().Cols() > 20, "workbench terminal started");
     Check(renderer.SavePng(L"workbench-light.png"), "save workbench light");
+    workbench.OpenSettings();
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(workbench.SettingsOpen() && renderer.SavePng(L"workbench-settings.png"), "settings dialog");
+    Check(workbench.KeyDown(VK_ESCAPE) && !workbench.SettingsOpen(), "close settings dialog");
+    workbench.SetThemePreference(Workbench::ThemePreference::Dark);
+    Check(workbench.Theme() == Workbench::ThemePreference::Dark && std::filesystem::exists(settings),
+          "settings persisted");
+    workbench.SetThemePreference(Workbench::ThemePreference::System);
 
     const float headerY = workbench.FileTabBarRect().B() + 60;
     workbench.Press({820, headerY}, false);

@@ -20,6 +20,7 @@ std::wstring ShortcutLabel(int key) {
     case VK_DELETE: return label + L"Delete";
     case VK_RETURN: return label + L"Enter";
     case VK_BACK: return label + L"Backspace";
+    case VK_OEM_COMMA: return label + L",";
     case VK_LEFT: return label + L"←";
     case VK_RIGHT: return label + L"→";
     default: return label + static_cast<wchar_t>(vk);

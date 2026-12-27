@@ -88,10 +88,11 @@ public:
                     operations_.Enqueue(std::move(request));
                 },
                 {}, &icons_, [hwnd] { PostMessageW(hwnd, terminalReady, 0, 0); },
-                [this](std::wstring host, int port, std::wstring user, std::wstring password) {
-                    remote_.Connect(host, port, user, password);
-                },
-                [this](uint32_t connId) { remote_.Disconnect(connId); }) {
+                     [this](std::wstring host, int port, std::wstring user, std::wstring password) {
+                         remote_.Connect(host, port, user, password);
+                     },
+                     [this](uint32_t connId) { remote_.Disconnect(connId); }) {
+        view_.SetThemeNotification([hwnd](bool dark) { xgwindow::SetDarkTitleBar(hwnd, dark); });
         view_.SetShellMenu([this](filedeck::ShellRequest request) {
             request.shift = GetKeyState(VK_SHIFT) < 0;
             request.ctrl = GetKeyState(VK_CONTROL) < 0;
@@ -437,8 +438,8 @@ private:
 
     void Theme() {
         const bool dark = xgsystem::AppsMode() == xgsystem::Mode::Dark;
-        view_.SetDark(dark);
-        xgwindow::SetDarkTitleBar(hwnd_, dark);
+        view_.SetSystemDark(dark);
+        xgwindow::SetDarkTitleBar(hwnd_, view_.Dark());
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 

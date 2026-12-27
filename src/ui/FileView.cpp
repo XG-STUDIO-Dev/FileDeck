@@ -189,6 +189,23 @@ bool ContainsInsensitive(std::wstring_view text, std::wstring_view query) {
     return false;
 }
 
+Color GitStatusColor(GitStatus status, bool dark, const Color& fallback) {
+    switch (status) {
+    case GitStatus::Untracked:
+    case GitStatus::Added:
+        return Color::Hex(dark ? 0xFF8AD88A : 0xFF107C10);
+    case GitStatus::Modified:
+        return Color::Hex(dark ? 0xFFFFD36A : 0xFF9B6B00);
+    case GitStatus::Renamed:
+        return Color::Hex(dark ? 0xFF7CC7FF : 0xFF166AC6);
+    case GitStatus::Deleted:
+    case GitStatus::Conflict:
+        return Color::Hex(dark ? 0xFFFF8C86 : 0xFFC42B1C);
+    default:
+        return fallback;
+    }
+}
+
 int CompareNames(std::wstring_view a, std::wstring_view b) {
     const int order = CompareStringOrdinal(a.data(), static_cast<int>(a.size()),
                                            b.data(), static_cast<int>(b.size()), TRUE);
@@ -281,6 +298,8 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
             [] { return true; }, [this] { menuBar_.OpenItem(3); }},
         {"view.dark", L"深色主题", 0, -1,
             [] { return true; }, [this] { if (changeTheme_) changeTheme_(!dark_); else SetDark(!dark_); }},
+        {"app.settings", L"设置", 0xE713, shortcut::Ctrl | VK_OEM_COMMA,
+            [] { return true; }, [this] { if (settingsOpen_) settingsOpen_(); }},
         {"sort.name", L"名称", 0, -1,
             [this] { return current_ != nullptr; }, [this] { SetSort(SortColumn::Name); }},
         {"sort.size", L"大小", 0, -1,
@@ -326,7 +345,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
                            "", "panel.toolbox", "panel.remote", "panel.git", "panel.tabs", "panel.quick",
                            "panel.favorites", "panel.pc", "panel.network", "panel.terminal", "", "panel.restore"});
     AddMenu("menu.tools", {"folder.refresh", "folder.address", "folder.filter", "", "file.selectAll",
-                           "file.copy", "file.cut", "file.paste", "file.rename", "file.delete"});
+                           "file.copy", "file.cut", "file.paste", "file.rename", "file.delete", "", "app.settings"});
     AddMenu("menu.window", {"app.close"});
     crumbs_.SetOnItemClick([this](int i) { Navigate(paths_.at(i)); });
     address_.SetPlaceholder(L"输入文件夹路径");
@@ -1177,9 +1196,24 @@ void FileView::Show(Snapshot snapshot) {
     SelectResult();
 }
 
-void FileView::SetWorkbenchActions(std::function<void(Menu&)> operations, std::function<void(bool)> changeTheme) {
+void FileView::SetWorkbenchActions(std::function<void(Menu&)> operations, std::function<void(bool)> changeTheme,
+                                   std::function<void()> openSettings) {
     menuBar_.AddItem(L"操作", std::move(operations));
     changeTheme_ = std::move(changeTheme);
+    settingsOpen_ = std::move(openSettings);
+}
+
+void FileView::SetGitStatus(std::wstring root, GitStatusMap statuses) {
+    gitRoot_ = NormalizeGitPath(std::move(root));
+    gitStatuses_ = std::move(statuses);
+    layoutDirty_ = true;
+}
+
+GitStatus FileView::GitStatusForPath(const std::wstring& path) const {
+    if (!gitDecorations_ || gitRoot_.empty() || path.empty()) return GitStatus::None;
+    const auto key = NormalizeGitPath(path);
+    if (key != gitRoot_ && !key.starts_with(gitRoot_ + L"\\")) return GitStatus::None;
+    return GitStatusAt(gitStatuses_, path);
 }
 
 void FileView::SetFrame(Rect frame, Rect toolbar) {
@@ -1370,8 +1404,16 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
             else dl.FillRound({box.x + 5, rowY + 8, 3, box.h - 16}, 1.5f, accent);
         } else if (i == hot && !marquee_) dl.FillRound(highlight, 4, theme_.ColorOf("item.hover", Color{}));
         const auto& row = *visible_[i];
+        const GitStatus git = current_ && !computer
+            ? GitStatusForPath((std::filesystem::path(current_->path) / row.name).wstring())
+            : GitStatus::None;
+        const Color nameColor = GitStatusColor(git, dark_, primary);
         const Rect iconBox{x, y, iconSize, iconSize};
         if (!DrawShellIcon(renderer, dl, row, iconBox)) DrawIconPlaceholder(dl, row.directory, iconBox, dark_);
+        if (git != GitStatus::None && !grid) {
+            const float markerX = details ? bounds_.x + cols.nameX - 8.f : viewport.x + 7.f;
+            dl.FillRound({markerX, rowY + 11.f, 3.f, 14.f}, 1.5f, GitStatusColor(git, dark_, primary));
+        }
         if (computer) {
             const auto& drive = current_->drives.at(row.name);
             const auto meter = [&](Rect track) {
@@ -1402,13 +1444,13 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
         if (details) {
             const float ty = std::round(rowY + 8);
             const float bx = bounds_.x;
-            cell(row.name, bx + cols.nameX, ty, cols.nameW, primary, nameSpec);
+            cell(row.name, bx + cols.nameX, ty, cols.nameW, nameColor, nameSpec);
             if (cols.typeW) cell(TypeLabel(row), bx + cols.typeX, ty, cols.typeW - 8, secondary, detailSpec);
             if (cols.timeW) cell(ModifiedLabel(row.modified), bx + cols.timeX, ty, cols.timeW - 8, secondary, detailSpec);
             if (cols.sizeW && !row.directory) cell(SizeLabel(row.size), bx + cols.sizeX, ty, cols.sizeW, secondary, rightSpec);
         } else if (grid)
-            cell(row.name, box.x + 9, box.B() - 28, box.w - 18, primary, nameSpec);
-        else cell(row.name, box.x + 40, rowY + 5, box.w - 56, primary, nameSpec);
+            cell(row.name, box.x + 9, box.B() - 28, box.w - 18, nameColor, nameSpec);
+        else cell(row.name, box.x + 40, rowY + 5, box.w - 56, nameColor, nameSpec);
     }
     if (marquee_ && marquee_->active) {
         const auto& drag = *marquee_;
