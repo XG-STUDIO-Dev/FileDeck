@@ -29,7 +29,7 @@
 
 1. 在仓库根目录检查 `git status --short --branch` 和 `git log -5 --oneline`，确认本次交接后是否又有改动。
 2. 复核本轮功能时使用 `.build/Release` 或 `.build/package`。本轮已经重新安装，`.build/package` 包含 `8cb10e6` 的 `FileDeck.exe`、`filedeck-sidecar.exe` 和 app-local VC 运行库。
-3. 若没有新的功能指令，建议先补验“此电脑”在未就绪设备、窄窗口和高 DPI 下的表现，再按计划推进 P1 的操作反馈和错误恢复。
+3. 若没有新的功能指令，建议先补验“此电脑”在未就绪设备、窄窗口和高 DPI 下的表现，并在隔离会话运行 `ui.terminal-ui`；之后按 [PLAN.md](PLAN.md) 的 P2 手动验收和性能测量清单推进。
 
 ## 本轮行为与代码入口
 
