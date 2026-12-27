@@ -129,7 +129,19 @@ void TestOperations() {
     std::string data;
     const auto copyDir = xgfs::Join(dir, L"复制目标");
     const auto moveDir = xgfs::Join(dir, L"移动目标");
-    Check(xgfs::EnsureDir(copyDir) && xgfs::EnsureDir(moveDir), "create transfer directories");
+    const auto sourceFolder = xgfs::Join(dir, L"源目录");
+    const auto batchDir = xgfs::Join(dir, L"批量目标");
+    Check(xgfs::EnsureDir(copyDir) && xgfs::EnsureDir(moveDir) &&
+          xgfs::EnsureDir(xgfs::Join(sourceFolder, L"子目录")) && xgfs::EnsureDir(batchDir) &&
+          xgfs::WriteFile(xgfs::Join(sourceFolder, L"子目录\\nested.txt"), "nested"),
+          "create transfer directories");
+    FileOperationRequest batch{Copy, batchDir};
+    batch.sources = {source, sourceFolder};
+    const auto batchResult = runRequest(std::move(batch));
+    Check(batchResult.error.empty() &&
+          xgfs::ReadFile(xgfs::Join(batchDir, L"source.txt"), data) && data == "content" &&
+          xgfs::ReadFile(xgfs::Join(batchDir, L"源目录\\子目录\\nested.txt"), data) && data == "nested",
+          "copy multiple files and directory");
     FileOperationRequest copy{Copy, copyDir};
     copy.sources = {source};
     Check(runRequest(std::move(copy)).error.empty() &&

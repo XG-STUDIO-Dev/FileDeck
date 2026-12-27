@@ -26,7 +26,7 @@
 - `src/ui/Workbench.cpp`
   - “操作”菜单增加复制、剪切、粘贴入口。
 - `tests/Integration.cpp`
-  - `core.operations` 增加复制文件和移动文件的后台队列测试。
+  - `core.operations` 增加多源文件、目录及嵌套文件的后台复制测试，以及移动文件测试。
   - `ui.operations` 增加离屏验证：多选复制、剪切、粘贴请求和输入框焦点下的文件操作禁用。
 - `PLAN.md`
   - 当前状态增加本地复制、剪切、粘贴功能。
