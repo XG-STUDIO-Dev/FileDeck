@@ -75,6 +75,15 @@ void TestLocal() {
     waitFor([](const Listing& list) { return list.rows.size() == 1; });
     provider.Open(source);
     waitFor([](const Listing& list) { return list.error != 0; });
+    provider.Open(kComputerPath);
+    waitFor([](const Listing& list) {
+        if (list.path != kComputerPath || list.error || list.watching || list.rows.empty()) return false;
+        for (const auto& row : list.rows) {
+            if (!row->directory || !row->name.ends_with(L":\\") || !list.drives.contains(row->name) ||
+                list.drives.at(row->name).title.empty()) return false;
+        }
+        return true;
+    });
     provider.Open(dir);
     provider.Open(xgfs::Join(dir, L"dumps"));
     waitFor([](const Listing& list) { return !list.error && list.rows.empty() && list.path.ends_with(L"\\dumps"); });
@@ -258,7 +267,8 @@ void TestNavigation() {
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(840, 520), "navigation renderer");
     std::wstring opened;
-    FileView view([&](std::wstring path) { opened = std::move(path); });
+    FileView view([&](std::wstring path) { opened = std::move(path); }, {},
+                  [](FileOperationRequest) { Check(false, "unexpected file operation while navigating"); });
     auto show = [&](std::wstring path, bool complete = true) {
         auto snapshot = std::make_shared<Listing>();
         snapshot->path = std::move(path);
@@ -338,7 +348,10 @@ void TestNavigation() {
     Check(view.KeyDown(VK_RETURN) && opened == L"D:\\Work Files", "quoted absolute path");
     show(opened);
     Check(!view.KeyDown(VK_RIGHT, shortcut::Alt), "new branch discards forward history");
-    click(186);
+    const auto* crumbs = dynamic_cast<xgui::BreadcrumbBar*>(view.HitTest({186, 50}));
+    Check(crumbs && crumbs->Items() == std::vector<std::wstring>{L"此电脑", L"D:\\", L"Work Files"},
+          "computer, drive and directory breadcrumbs");
+    click(crumbs->VisibleRectAt(1).CX());
     Check(opened == L"D:\\" && !view.FocusedInput(), "ancestor breadcrumb");
     show(opened);
     edit();
@@ -367,6 +380,65 @@ void TestNavigation() {
           "return to path end");
     view.Blur();
     Check(!view.FocusedInput() && opened.empty(), "blur cancels address");
+
+    show(L"D:\\dev");
+    Check(crumbs->Items() == std::vector<std::wstring>{L"此电脑", L"D:\\", L"dev"}, "local breadcrumb labels");
+    Check(renderer.SavePng(L"computer-breadcrumb.png"), "computer breadcrumb preview");
+    click(crumbs->VisibleRectAt(0).CX());
+    Check(opened == kComputerPath && !view.FocusedInput(), "computer breadcrumb opens drive list");
+    auto computer = std::make_shared<Listing>();
+    computer->path = kComputerPath;
+    computer->complete = true;
+    constexpr uint64_t gb = 1ull << 30;
+    computer->rows.push_back(std::make_shared<Entry>(L"C:\\", 256 * gb, true));
+    computer->rows.push_back(std::make_shared<Entry>(L"D:\\", 1024 * gb, true));
+    computer->drives.emplace(L"C:\\", DriveInfo{L"系统 (C:)", L"本地磁盘 · NTFS", 12 * gb});
+    computer->drives.emplace(L"D:\\", DriveInfo{L"数据 (D:)", L"本地磁盘 · NTFS", 420 * gb});
+    auto showComputer = [&] {
+        view.Show(computer);
+        view.Draw(renderer, renderer.ClientRect());
+        opened.clear();
+    };
+    showComputer();
+    Check(crumbs->Items() == std::vector<std::wstring>{L"此电脑"} && !view.KeyDown(VK_BACK),
+          "computer is the top of the local hierarchy");
+    Check(renderer.SavePng(L"computer.png"), "computer page preview");
+    Check(view.KeyDown(VK_DOWN) && view.ActionEnabled("file.open") && !view.ActionEnabled("folder.new") &&
+          !view.ActionEnabled("file.rename") && !view.ActionEnabled("file.delete") && !view.ActionEnabled("file.cut"),
+          "drive entries allow navigation only");
+    edit();
+    Check(view.FocusedInput()->Text() == L"此电脑", "virtual address has a readable label");
+    view.KeyDown(VK_ESCAPE);
+    Check(view.KeyDown(VK_LEFT, shortcut::Alt) && opened == L"D:\\dev", "back from computer");
+    show(opened);
+    Check(view.KeyDown(VK_RIGHT, shortcut::Alt) && opened == kComputerPath, "forward to computer");
+    showComputer();
+    Check(view.KeyDown(VK_F5) && opened == kComputerPath, "refresh computer");
+    showComputer();
+    view.SetFilter(L"数据");
+    Check(view.VisibleRows() == 1 && view.VisibleRow(0)->name == L"D:\\", "filter drives by label");
+    view.SetFilter({});
+    view.Draw(renderer, renderer.ClientRect());
+    view.Press({80, 185}, true);
+    view.Release({80, 185});
+    Check(opened == L"D:\\", "double click opens the actual drive root");
+    show(opened);
+    Check(view.KeyDown(VK_BACK) && opened == kComputerPath, "go up from drive root");
+    showComputer();
+    edit();
+    type(L"C:\\Projects");
+    Check(view.KeyDown(VK_RETURN) && opened == L"C:\\Projects", "absolute address from computer");
+    show(opened);
+    edit();
+    type(L"此电脑");
+    Check(view.KeyDown(VK_RETURN) && opened == kComputerPath, "typed computer address");
+    for (const float width : {252.f, 420.f}) {
+        view.SetFrame({0, 0, width, 520});
+        show(L"D:\\dev\\projects\\work\\filedeck\\src");
+        Check(crumbs->Folded() && crumbs->VisibleIndexAt(0) == 0, "narrow address keeps computer crumb");
+        click(crumbs->VisibleRectAt(0).CX());
+        Check(opened == kComputerPath, "folded computer crumb opens drive list");
+    }
 }
 
 void TestEditing() {
@@ -947,7 +1019,7 @@ void TestOffscreen() {
     empty->complete = true;
     view.Show(empty);
     view.Draw(renderer, renderer.ClientRect());
-    Check(!view.KeyDown(VK_BACK) && !view.KeyDown(VK_RETURN), "root and empty selection");
+    Check(view.KeyDown(VK_BACK) && opened == kComputerPath && !view.KeyDown(VK_RETURN), "drive root and empty selection");
 
     renderer.SetBackdrop(renderer.AddMaterial(xgui::MicaSpec(false)));
     renderer.Draw({}, renderer.ClientRect());

@@ -8,9 +8,18 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace filedeck {
+
+inline constexpr wchar_t kComputerPath[] = L"filedeck://computer";
+
+struct DriveInfo {
+    std::wstring title;
+    std::wstring type;
+    uint64_t freeBytes = 0;
+};
 
 struct Entry {
     std::wstring name;
@@ -24,6 +33,8 @@ using Row = std::shared_ptr<const Entry>;
 struct Listing {
     std::wstring path;
     std::vector<Row> rows;
+    // 仅“此电脑”按盘符根路径附加卷信息，普通目录不增加每行开销。
+    std::unordered_map<std::wstring, DriveInfo> drives;
     uint32_t error = 0;
     std::wstring detail;   // 错误说明或远程只读提示
     bool complete = false;
@@ -40,6 +51,7 @@ public:
 
 private:
     void Run();
+    void BrowseComputer(uint64_t generation);
     void Browse(const std::wstring& path, uint64_t generation);
     void Publish(const Listing& listing, uint64_t generation);
 

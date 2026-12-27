@@ -51,6 +51,7 @@ std::wstring PathCompareKey(std::wstring p) {
 
 std::wstring FolderTabTitle(const std::wstring& path) {
     if (path.empty() || path == L".") return L"文件夹";
+    if (path == kComputerPath) return L"此电脑";
     if (path.starts_with(L"sftp://")) {
         const size_t slash = path.find_last_of(L'/');
         return slash != std::wstring::npos && slash + 1 < path.size() ? path.substr(slash + 1) : path;
@@ -324,7 +325,7 @@ std::unique_ptr<Workbench::TermTab> Workbench::MakeTermTab() {
     tab->term = std::make_unique<TerminalPanel>(terminalNotify_);
     tab->term->SetDark(dark_);
     const auto& cur = ActiveView().Current();
-    if (cur && !cur->path.starts_with(L"sftp://")) tab->term->SetCwd(cur->path);
+    if (cur && cur->path != kComputerPath && !cur->path.starts_with(L"sftp://")) tab->term->SetCwd(cur->path);
     if (!terminalRect_.Empty()) tab->term->SetRect(terminalRect_);
     return tab;
 }
@@ -502,20 +503,21 @@ void Workbench::UpdatePath() {
     if (path == lastPath_) return;
     lastPath_ = path;
     const bool remote = path.starts_with(L"sftp://");
-    if (remote) {
+    if (remote || path == kComputerPath) {
         git_ = GitInfo{};
         ++gitGeneration_;
         gitRequested_.clear();
-        remoteNotice_.clear();
+        if (remote) remoteNotice_.clear();
     } else {
         ActiveTerm().SetCwd(path);
         QueryGit(path);
     }
+    layoutDirty_ = true;
+    if (path == kComputerPath) return;
     const auto it = std::find(tabs_.begin(), tabs_.end(), path);
     if (it != tabs_.end()) tabs_.erase(it);
     tabs_.insert(tabs_.begin(), path);
     if (tabs_.size() > kMaxTabs) tabs_.resize(kMaxTabs);
-    layoutDirty_ = true;
 }
 
 void Workbench::QueryGit(const std::wstring& path) {
@@ -1150,7 +1152,7 @@ void Workbench::BuildPanels() {
             PanelRow add;
             add.type = PanelRow::FavAdd;
             add.text = L"＋ 收藏当前文件夹";
-            add.enabled = !lastPath_.empty();
+            add.enabled = !lastPath_.empty() && lastPath_ != kComputerPath;
             addRow(y, x, w, bottom, add);
             for (int i = 0; i < static_cast<int>(favorites_.size()); ++i) {
                 PanelRow row;
@@ -1275,7 +1277,7 @@ void Workbench::ActivateRow(const PanelRow& row, float pointX) {
 }
 
 bool Workbench::AddFavoriteCurrent() {
-    if (lastPath_.empty()) return false;
+    if (lastPath_.empty() || lastPath_ == kComputerPath) return false;
     const std::wstring key = PathCompareKey(lastPath_);
     if (std::any_of(favorites_.begin(), favorites_.end(),
                     [&](const std::wstring& path) { return PathCompareKey(path) == key; }))

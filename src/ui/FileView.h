@@ -154,6 +154,7 @@ private:
     void ConfirmDelete();
     void CopySelection(bool move);
     void PasteClipboard();
+    bool AtComputer() const { return current_ && current_->path == kComputerPath; }
     bool CanOperate() const;
     void StartOperation(FileOperationRequest request, std::wstring status);
     void SelectResult();
@@ -163,6 +164,7 @@ private:
     void RevealSelection();
     void FocusInput(xgui::Input& input, bool selectAll);
     bool IsVisible(const xgui::Control* control) const;
+    void UpdateRowHeight();
     void RebuildRows();
     void Layout(xgui::Renderer& renderer);
     void DrawIcons(xgui::Renderer& renderer, xgui::DrawList& dl);

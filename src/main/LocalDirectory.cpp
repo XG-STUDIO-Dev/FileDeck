@@ -95,6 +95,7 @@ void LocalDirectory::Publish(const Listing& list, uint64_t generation) {
 }
 
 void LocalDirectory::Run() {
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, nullptr);
     uint64_t current = 0;
     for (;;) {
         std::unique_lock lock(mutex_);
@@ -103,8 +104,48 @@ void LocalDirectory::Run() {
         current = generation_;
         auto path = request_;
         lock.unlock();
-        Browse(xgfs::Normalize(path), current);
+        if (path == kComputerPath) BrowseComputer(current);
+        else Browse(xgfs::Normalize(path), current);
     }
+}
+
+void LocalDirectory::BrowseComputer(uint64_t generation) {
+    Listing list;
+    list.path = kComputerPath;
+    const DWORD mask = GetLogicalDrives();
+    if (!mask) list.error = GetLastError();
+    for (int i = 0; i < 26; ++i) {
+        if (!(mask & (1u << i))) continue;
+        if (generation != generation_) return;
+        const std::wstring root{static_cast<wchar_t>(L'A' + i), L':', L'\\'};
+        const auto type = GetDriveTypeW(root.c_str());
+        if (type == DRIVE_NO_ROOT_DIR) continue;
+        DriveInfo info;
+        switch (type) {
+        case DRIVE_FIXED: info.type = L"本地磁盘"; break;
+        case DRIVE_REMOVABLE: info.type = L"可移动磁盘"; break;
+        case DRIVE_CDROM: info.type = L"光驱"; break;
+        case DRIVE_REMOTE: info.type = L"网络驱动器"; break;
+        case DRIVE_RAMDISK: info.type = L"内存磁盘"; break;
+        default: info.type = L"驱动器"; break;
+        }
+        std::wstring label = info.type;
+        uint64_t total = 0;
+        // 列出映射盘时不主动连接共享；空读卡器和光驱也保留入口。
+        if (type != DRIVE_REMOTE && type != DRIVE_UNKNOWN) {
+            wchar_t volume[MAX_PATH + 1]{}, fs[64]{};
+            if (GetVolumeInformationW(root.c_str(), volume, MAX_PATH + 1, nullptr, nullptr, nullptr, fs, 64)) {
+                if (*volume) label = volume;
+                if (*fs) info.type += std::wstring(L" · ") + fs;
+                xgfs::DiskSpace(root, info.freeBytes, total);
+            }
+        }
+        info.title = label + L" (" + root.substr(0, 2) + L")";
+        list.drives.emplace(root, std::move(info));
+        list.rows.push_back(std::make_shared<Entry>(root, total, true, 0, FILE_ATTRIBUTE_DIRECTORY));
+    }
+    list.complete = true;
+    Publish(list, generation);
 }
 
 void LocalDirectory::Browse(const std::wstring& path, uint64_t generation) {
