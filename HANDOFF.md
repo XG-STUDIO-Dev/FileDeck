@@ -1,8 +1,14 @@
 # XG STUDIO Anvil FileDeck 会话交接
 
-交接日期：2026-12-27 · 本地分支：`main` · 最新功能提交：`c41d185`
+交接日期：2026-12-27 · 本地分支：`main` · 最新功能提交：`2cc338e`
 
-当前已完成本地地址栏的“此电脑”导航、Shell 关联图标和目录监听状态文案。后续优先级见 [PLAN.md](PLAN.md)，开发与验收约束见 [AGENTS.md](AGENTS.md)。
+当前已完成基础设置页、Git 工作区状态装饰、本地地址栏的“此电脑”导航、Shell 关联图标和目录监听状态文案。后续优先级见 [PLAN.md](PLAN.md)，开发与验收约束见 [AGENTS.md](AGENTS.md)。
+
+### `2cc338e` · 基础设置与 Git 工作区状态装饰
+
+- “设置”可从“工具”菜单、更多操作和命令面板打开，也支持 `Ctrl+,`。当前设置包括跟随系统/浅色/深色主题，以及 Git 状态颜色开关，写入 `settings.json`。
+- Git 后台查询解析完整 `git status --porcelain=v1` 状态。文件名、文件夹名、文件夹标签和路径面板会按新增/未跟踪、修改、重命名、删除或冲突显示不同颜色；目录继承子项状态。
+- Git 状态装饰可在设置中关闭，主题切换会同步自绘标题栏。
 
 ## 从哪里继续
 
@@ -35,7 +41,7 @@
 
 ## 验证记录
 
-Release 构建通过。2026-12-27 在 `c41d185` 上复跑了下列筛选命令，**18/18 通过**，包括 `core.remote` 和 `remote.sidecar`。
+Release 构建通过。2026-12-27 在 `2cc338e` 上复跑了下列筛选命令，**18/18 通过**，包括设置页离屏检查、`core.remote` 和 `remote.sidecar`。
 
 ```powershell
 cmake --build .build --config Release --parallel 2
@@ -52,7 +58,7 @@ ctest --test-dir .build -C Release -R '^(core\.|ui\.|remote\.)' -E '^ui\.termina
 | `ui.offscreen`、`ui.views`、`ui.tabs` | 10 万行虚拟化功能、视图切换、标签隔离 |
 | `core.operations`、`ui.operations` | 多源文件和嵌套目录复制、单文件移动、剪贴板替身及输入框焦点 |
 
-离屏预览在 `.build/`：`computer-breadcrumb.png`、`computer.png`、`icons.png`、`icons-large.png`、`light.png`、`dark.png`。`computer.png` 使用模拟卷信息，实际磁盘容量不能从该图推断。
+离屏预览在 `.build/`：`computer-breadcrumb.png`、`computer.png`、`icons.png`、`icons-large.png`、`light.png`、`dark.png`、`workbench-settings.png`。`computer.png` 使用模拟卷信息，实际磁盘容量不能从该图推断。
 
 ## 未验证项与已知限制
 
