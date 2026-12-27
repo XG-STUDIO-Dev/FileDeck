@@ -61,12 +61,12 @@ void Bind(Button& button, const Action& action) {
     button.SetOnPress([&action] { ActionRegistry::Invoke(action); });
 }
 
-void DrawGenericIcon(DrawList& dl, const Entry& entry, Rect box, bool dark) {
+void DrawIconPlaceholder(DrawList& dl, bool directory, Rect box, bool dark) {
     const float unit = box.w / 16;
     auto fill = [&](float x, float y, float w, float h, Color color) {
         dl.FillRect({box.x + x * unit, box.y + y * unit, w * unit, h * unit}, color);
     };
-    if (entry.directory) {
+    if (directory) {
         const auto back = Color::Hex(0xFFCF8219);
         fill(0, 2, 6, 3, back);
         fill(0, 3.5f, 16, 10.5f, back);
@@ -75,48 +75,18 @@ void DrawGenericIcon(DrawList& dl, const Entry& entry, Rect box, bool dark) {
         fill(0, 5.5f, 16, 1, Color::Hex(0xFFFFD878));
         return;
     }
-    const auto dot = entry.name.rfind(L'.');
-    const auto ext = dot == std::wstring::npos ? std::wstring_view{} : std::wstring_view(entry.name).substr(dot);
-    auto is = [&](std::wstring_view suffix) {
-        return ext.size() == suffix.size() && CompareStringOrdinal(ext.data(), int(ext.size()),
-                suffix.data(), int(suffix.size()), TRUE) == CSTR_EQUAL;
-    };
-    const bool code = is(L".cpp") || is(L".h") || is(L".go") || is(L".js") || is(L".json") || is(L".xml");
-    const bool image = is(L".png") || is(L".jpg") || is(L".jpeg") || is(L".svg") || is(L".webp");
-    const bool app = is(L".bat") || is(L".exe") || is(L".ps1") || is(L".cmd");
     const auto ink = Color::Hex(dark ? 0xFFB7C6D7 : 0xFF566D83);
-    const auto mark = Color::Hex(code ? (dark ? 0xFF80C5FF : 0xFF116CB4) :
-                                 image ? (dark ? 0xFF64DCC1 : 0xFF057965) :
-                                 app ? (dark ? 0xFFC7A3FF : 0xFF7546AF) :
-                                       (dark ? 0xFFB7C6D7 : 0xFF566D83));
-    auto line = [&](float x, float y, float x1, float y1, Color color, float weight = .55f) {
+    auto line = [&](float x, float y, float x1, float y1) {
         dl.Line({box.x + x * unit, box.y + y * unit}, {box.x + x1 * unit, box.y + y1 * unit},
-                std::max(1.f, weight * unit), color);
+                std::max(1.f, .55f * unit), ink);
     };
-    line(2.5f, 1.5f, 9.5f, 1.5f, ink);
-    line(9.5f, 1.5f, 13.5f, 5.5f, ink);
-    line(13.5f, 5.5f, 13.5f, 14.5f, ink);
-    line(13.5f, 14.5f, 2.5f, 14.5f, ink);
-    line(2.5f, 14.5f, 2.5f, 1.5f, ink);
-    line(9.5f, 1.5f, 9.5f, 5.5f, ink);
-    line(9.5f, 5.5f, 13.5f, 5.5f, ink);
-    if (code || app) {
-        const float dx = app ? -1.f : 1.f;
-        line(5.5f + dx, 8, 5.5f - dx, 10, mark, .85f);
-        line(5.5f - dx, 10, 5.5f + dx, 12, mark, .85f);
-        if (app) line(8, 12, 11, 12, mark, .85f);
-        else {
-            line(9.5f, 8, 11.5f, 10, mark, .85f);
-            line(11.5f, 10, 9.5f, 12, mark, .85f);
-        }
-    } else if (image) {
-        dl.Circle({box.x + 5.5f * unit, box.y + 7 * unit}, unit, mark);
-        line(4.5f, 12, 8.5f, 8, mark, .9f);
-        line(8.5f, 8, 11.5f, 11, mark, .9f);
-    } else {
-        fill(5, 8, 6, 1, mark);
-        fill(5, 11, 4, 1, mark);
-    }
+    line(2.5f, 1.5f, 9.5f, 1.5f);
+    line(9.5f, 1.5f, 13.5f, 5.5f);
+    line(13.5f, 5.5f, 13.5f, 14.5f);
+    line(13.5f, 14.5f, 2.5f, 14.5f);
+    line(2.5f, 14.5f, 2.5f, 1.5f);
+    line(9.5f, 1.5f, 9.5f, 5.5f);
+    line(9.5f, 5.5f, 13.5f, 5.5f);
 }
 
 void DrawViewModeIcon(DrawList& dl, Rect button, FileView::ViewMode mode, const Color& color) {
@@ -1368,7 +1338,7 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
         } else if (i == hot && !marquee_) dl.FillRound(highlight, 4, theme_.ColorOf("item.hover", Color{}));
         const auto& row = *visible_[i];
         const Rect iconBox{x, y, iconSize, iconSize};
-        if (!DrawShellIcon(renderer, dl, visible_[i], iconBox)) DrawGenericIcon(dl, row, iconBox, dark_);
+        if (!DrawShellIcon(renderer, dl, row, iconBox)) DrawIconPlaceholder(dl, row.directory, iconBox, dark_);
         if (details) {
             const float ty = std::round(rowY + 8);
             const float bx = bounds_.x;
@@ -1401,12 +1371,10 @@ uint32_t FileIconCache::Upload(Renderer& renderer, const Image& image) {
     return handle;
 }
 
-bool FileView::DrawShellIcon(Renderer& renderer, DrawList& dl, const Row& row, Rect box) {
-    if (!shellIcons_ || !current_ || IsRemotePath(current_->path)) return false;
-    std::wstring key = current_->path;
-    if (key.empty() || key.back() != L'\\') key.push_back(L'\\');
-    key += row->name;
-    for (auto& ch : key) ch = static_cast<wchar_t>(towlower(ch));
+bool FileView::DrawShellIcon(Renderer& renderer, DrawList& dl, const Entry& row, Rect box) {
+    if (!shellIcons_ || !current_) return false;
+    const std::wstring_view parent = IsRemotePath(current_->path) ? std::wstring_view{} : current_->path;
+    auto key = ShellIconKey::ForEntry(parent, row.name, row.directory, !IconGrid());
     auto it = iconTextures_.find(key);
     if (it == iconTextures_.end()) {
         const auto image = shellIcons_->Get(key);

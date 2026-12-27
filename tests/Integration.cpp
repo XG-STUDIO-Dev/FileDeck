@@ -1065,14 +1065,26 @@ void TestIcons() {
     }
     std::atomic<int> notified{0};
     ShellIcons icons([&] { ++notified; });
-    const std::wstring filePath = (dir / L"note.txt").wstring();
-    std::shared_ptr<const ShellIconImage> image;
-    const auto deadline = GetTickCount64() + 5000;
-    while (GetTickCount64() < deadline) {
-        image = icons.Get(filePath);
-        if (image) break;
-        Sleep(20);
+    const auto text = ShellIconKey::ForEntry(dir.native(), L"note.txt", false, true);
+    const auto otherText = ShellIconKey::ForEntry(L"C:\\elsewhere", L"report.v2.TXT", false, true);
+    Check(text.source == ShellIconKey::Source::FileType && text.name == L".txt" && text == otherText,
+          "type cache ignores path and extension case");
+    Check(ShellIconKey::ForEntry({}, L"remote.txt", false, true) == text, "remote uses local type association");
+    Check(ShellIconKey::ForEntry({}, L"remote.exe", false, true).source == ShellIconKey::Source::FileType,
+          "no remote item lookup");
+    for (const auto* name : {L"app.EXE", L"link.lnk", L"custom.ico"}) {
+        const auto key = ShellIconKey::ForEntry(dir.native(), name, false, true);
+        Check(key.source == ShellIconKey::Source::Item && key.name == (dir / name).native(), "per-item icon");
     }
+    auto request = [&](const ShellIconKey& key) {
+        const int before = notified.load();
+        Check(!icons.Get(key), "uncached icon pending");
+        const auto deadline = GetTickCount64() + 5000;
+        while (notified.load() == before && GetTickCount64() < deadline) Sleep(10);
+        Check(notified.load() > before, "icon notify");
+        return icons.Get(key);
+    };
+    const auto image = request(text);
     Check(image && image->width > 0 && image->height > 0 &&
               image->bgra.size() == static_cast<size_t>(image->width) * image->height * 4,
           "shell icon loaded");
@@ -1085,16 +1097,10 @@ void TestIcons() {
         }
     }
     Check(premultiplied, "shell icon premultiplied");
-    Check(icons.Get(filePath) == image, "icon cache hit");
-    Check(notified.load() > 0, "icon notify");
+    Check(icons.Get(otherText) == image, "same extension reuses image");
 
-    const int beforeMissing = notified.load();
-    const std::wstring missing = L"Z:\\filedeck-no-such-drive\\ghost.bin";
-    Check(icons.Get(missing) == nullptr, "missing icon pending");
-    const auto missingDeadline = GetTickCount64() + 5000;
-    while (notified.load() == beforeMissing && GetTickCount64() < missingDeadline) Sleep(10);
-    Check(notified.load() > beforeMissing, "missing icon processed");
-    Check(icons.Get(missing) == nullptr && icons.Get(missing) == nullptr, "missing icon negative cache");
+    const auto missing = ShellIconKey::ForEntry(dir.native(), L"missing.exe", false, false);
+    Check(!request(missing) && !icons.Get(missing), "missing item negative cache");
 
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(840, 520), "icons renderer");
@@ -1103,17 +1109,43 @@ void TestIcons() {
     listing->complete = listing->watching = true;
     listing->rows.push_back(std::make_shared<Entry>(L"sub", 0, true, 0, FILE_ATTRIBUTE_DIRECTORY));
     listing->rows.push_back(std::make_shared<Entry>(L"note.txt", 5, false, 0, FILE_ATTRIBUTE_NORMAL));
-    FileView view([](std::wstring) {}, {}, {}, &icons);
+    listing->rows.push_back(std::make_shared<Entry>(L"second.TXT", 0, false));
+    listing->rows.push_back(std::make_shared<Entry>(L"test.png", 0, false));
+    listing->rows.push_back(std::make_shared<Entry>(L"untitled", 0, false));
+    auto cache = std::make_shared<FileIconCache>();
+    FileView view([](std::wstring) {}, {}, {}, &icons, cache);
     view.Show(listing);
-    for (int i = 0; i < 150; ++i) {
-        view.Draw(renderer, renderer.ClientRect());
-        Sleep(15);
-    }
-    view.Draw(renderer, renderer.ClientRect());
+    auto drawIcons = [&](FileView::ViewMode mode, bool smallIcon) {
+        view.SetViewMode(mode);
+        xgui::DrawList draw;
+        std::vector<uint32_t> handles;
+        const auto deadline = GetTickCount64() + 5000;
+        do {
+            draw.Reset();
+            handles.clear();
+            view.Paint(renderer, draw, renderer.ClientRect());
+            for (const auto& cmd : draw.cmds)
+                if (cmd.op == xgui::Op::Bitmap) handles.push_back(cmd.a);
+            if (handles.size() == listing->rows.size()) break;
+            Sleep(10);
+        } while (GetTickCount64() < deadline);
+        Check(handles.size() == listing->rows.size(), "every row draws a Shell bitmap");
+        const auto expected = icons.Get(ShellIconKey::ForEntry({}, L"sample.txt", false, smallIcon));
+        Check(expected && handles[1] == handles[2] && handles[1] == cache->Upload(renderer, expected),
+              "both text rows use the Shell association at the requested size");
+        renderer.Draw(draw, renderer.ClientRect());
+    };
+    drawIcons(FileView::ViewMode::Details, true);
     Check(renderer.SavePng(L"icons.png"), "save icons preview");
-    view.SetViewMode(FileView::ViewMode::LargeIcons);
-    view.Draw(renderer, renderer.ClientRect());
+    drawIcons(FileView::ViewMode::List, true);
+    drawIcons(FileView::ViewMode::MediumIcons, false);
+    drawIcons(FileView::ViewMode::LargeIcons, false);
     Check(renderer.SavePng(L"icons-large.png"), "large shell icon preview");
+    auto remote = std::make_shared<Listing>(*listing);
+    remote->path = L"sftp://42/files";
+    remote->watching = false;
+    view.Show(remote);
+    drawIcons(FileView::ViewMode::Details, true);
     std::filesystem::remove_all(dir, ignored);
 }
 

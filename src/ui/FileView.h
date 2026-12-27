@@ -171,7 +171,7 @@ private:
     void ClearTooltip();
     void FocusNextControl(bool reverse);
     void ClearKeyboardFocus();
-    bool DrawShellIcon(xgui::Renderer& renderer, xgui::DrawList& dl, const Row& row, xgui::Rect box);
+    bool DrawShellIcon(xgui::Renderer& renderer, xgui::DrawList& dl, const Entry& row, xgui::Rect box);
     bool IsSortControl(const xgui::Control* control) const;
     xgui::Control* Hit(xgui::Point point);
     Row Selected() const;
@@ -181,7 +181,7 @@ private:
     std::function<void(FileOperationRequest)> operation_;
     ShellIcons* shellIcons_ = nullptr;
     std::shared_ptr<FileIconCache> iconCache_;
-    std::unordered_map<std::wstring, uint32_t> iconTextures_;
+    std::unordered_map<ShellIconKey, uint32_t, ShellIconKey::Hash> iconTextures_;
     std::function<void(bool)> changeTheme_;
     std::function<bool(std::string_view)> panelVisible_;
     std::function<void(std::string_view)> panelToggle_;
