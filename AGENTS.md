@@ -106,7 +106,7 @@ cmake --install .build --config Release --prefix .build/package
 - 程序为 `.build/Release/FileDeck.exe`，可传入一个目录参数，默认浏览当前工作目录。安装目录包含程序、`filedeck-sidecar.exe` 和 app-local VC 运行库；sidecar 由 CMake 调用 Go 工具链构建（找不到 `go` 时警告并跳过；也可用环境变量 `FILEDECK_SIDECAR` 覆盖 sidecar 路径）。
 - `core.local` 使用临时目录验证枚举和监听；`ui.navigation` 离屏验证地址栏、面包屑、导航历史和筛选焦点；`ui.offscreen` 在构建目录生成 `light.png`、`dark.png`；`ui.composition` 用隐藏窗口验证 DirectComposition；`ui.dirty` 离屏模拟局部 `rcPaint` 与 `WM_TIMER` 先后顺序，差分比对场景纹理像素，验证切换/关闭下拉菜单与关闭终端面板无残影且菜单关闭后不残留悬停项；`ui.terminal-ui` 不依赖 ConPTY 直接注入 libvterm 滚屏历史，离屏验证小数滚轮平滑滚动与即时脏区重绘、滚动条滑块拖动、鼠标拖拽选区高亮、`Ctrl+C`/右键复制到剪贴板；`ui.tabs` 离屏验证文件夹多标签切换与后台快照隔离路由、终端多标签会话缓冲独立与标签栏鼠标切换；`ui.titlebar` 离屏验证自绘标题栏几何、关闭按钮悬停红底和最大化/还原图标切换；`core.remote` 启动真实 sidecar 验证握手和连接失败事件；`remote.sidecar` 在 `src/sidecar/` 运行 Go 端到端测试（内置 ssh+sftp 测试服务器）。
 
-- 代码落地后按改动范围完成编译和相关验证；涉及 UI/窗口时优先离屏渲染验证，不在用户主桌面随意弹出可见 GUI 窗口。
+- 代码落地后按改动范围完成编译和相关验证；所有测试（包括人工验收）均使用离屏渲染。若底层 API 必须提供 HWND，只能创建隐藏窗口；禁止在用户主桌面创建或弹出可见 GUI 窗口。
 - 用无头 Edge/Chrome 做界面测试时，只清理本次启动的进程树，禁止按进程名批量关闭浏览器。
 - 未实测的性能、内存或兼容性结论必须标注“未验证”，不要把目标写成结果。
 
