@@ -1028,6 +1028,7 @@ void FileView::UpdateGrid(float width) {
 int FileView::ItemAt(Point p) const {
     const auto viewport = scroll_.Bounds();
     if (!viewport.Contains(p)) return -1;
+    if (scroll_.MaxOffset() > 0.f && p.x >= viewport.R() - 16.f) return -1;
     const int col = int((p.x - viewport.x) / cellWidth_);
     const int row = int((p.y - viewport.y + scroll_.Offset()) / list_->RowHeight());
     const int index = row * columns_ + col;
@@ -1155,7 +1156,9 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
         const auto id = renderer.AddText(value, spec, w);
         dl.Text(id, {x, y, w, 20}, color);
     };
-    dl.PushClip(viewport);
+    Rect contentViewport = viewport;
+    if (scroll_.MaxOffset() > 0.f) contentViewport.w = std::max(1.f, contentViewport.w - 16.f);
+    dl.PushClip(contentViewport);
     const int end = std::min(VisibleRows(), list_->LastLast() * columns_);
     const int hot = ItemAt(pointer_);
     for (int i = list_->LastFirst() * columns_; i < end; ++i) {
@@ -1262,7 +1265,7 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
     for (const float y : {navY + 44, area.B() - 30}) out.FillRect({x0, y, w, 1}, line);
     if (viewMode_ == ViewMode::Details) out.FillRect({x0, navY + 75, w, 1}, line);
     for (auto* control : controls_) {
-        if (IsVisible(control)) control->Paint(renderer, out, control->Style());
+        if (control != &scroll_ && IsVisible(control)) control->Paint(renderer, out, control->Style());
     }
     if (IsVisible(&viewDetails_)) {
         const auto accent = theme_.ColorOf("surface.accent", Color{});
@@ -1279,6 +1282,7 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
         drawMode(viewLarge_, ViewMode::LargeIcons);
     }
     DrawIcons(renderer, out);
+    if (IsVisible(&scroll_)) scroll_.Paint(renderer, out, scroll_.Style());
     if (IsVisible(&rename_)) rename_.Paint(renderer, out, rename_.Style());
 
     TextSpec label;

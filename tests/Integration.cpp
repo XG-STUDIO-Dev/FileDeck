@@ -947,6 +947,10 @@ void TestViews() {
     checkFocus(8);
     view.SetFrame({0, 0, 364, 520});
     draw();
+    const int beforeScrollbarClick = view.SelectedCount();
+    view.Press({348, 300}, false);
+    view.Release({348, 300});
+    Check(view.SelectedCount() == beforeScrollbarClick, "scrollbar does not select a file");
     Check(checkFocus(8).Contains({294, 314}), "reflow to three columns");
     Check(view.KeyDown('F', shortcut::Ctrl), "narrow filter");
     draw();
