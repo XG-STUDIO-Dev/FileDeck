@@ -1850,6 +1850,18 @@ struct TerminalTestAccess {
 
 namespace {
 
+bool IsolateTerminalClipboard() {
+    // 剪贴板属于窗口站。仅为此测试进程创建非交互窗口站，在 COM 初始化前切换。
+    const auto name = L"FileDeckClipboard-" + std::to_wstring(GetCurrentProcessId());
+    const auto station = CreateWindowStationW(name.c_str(), CWF_CREATE_ONLY, GENERIC_ALL, nullptr);
+    if (!station || !SetProcessWindowStation(station)) return false;
+    const auto desktop = CreateDesktopW(L"Test", nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    if (!desktop || !SetThreadDesktop(desktop)) return false;
+    USEROBJECTFLAGS flags{};
+    return GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &flags, sizeof(flags), nullptr) &&
+           !(flags.dwFlags & WSF_VISIBLE);
+}
+
 std::wstring ReadClipboardText() {
     std::wstring out;
     if (!OpenClipboard(nullptr)) return out;
@@ -1871,7 +1883,6 @@ void TestTerminalUi() {
     Check(renderer.InitOffscreen(1320, 800), "terminal ui offscreen renderer");
     popups.Attach(&renderer, renderer.ClientRect());
 
-    const std::wstring prevClipboard = ReadClipboardText();
     const auto layout = std::filesystem::temp_directory_path() / L"filedeck-termui-test" / L"layout.json";
     std::error_code ignored;
     std::filesystem::remove(layout, ignored);
@@ -1950,18 +1961,16 @@ void TestTerminalUi() {
     // 右键有选区时复制
     TerminalTestAccess::SetRunning(term, true);
     workbench.Press(selA, false);
-    workbench.Move(selB);
-    workbench.Release(selB);
+    const xgui::Point selC{selB.x, selA.y};
+    workbench.Move(selC);
+    workbench.Release(selC);
     Check(term.HasSelection(), "second drag selection");
     const std::wstring selected2 = term.SelectedText();
-    Check(workbench.ContextMenu(selB), "right click handled by terminal");
-    Check(ReadClipboardText() == selected2, "right click copies selection");
+    Check(!selected2.empty() && selected2 != selected, "second selection differs from first");
+    Check(workbench.ContextMenu(selC), "right click handled by terminal");
+    Check(!term.HasSelection() && ReadClipboardText() == selected2, "right click copies selection");
 
     std::filesystem::remove_all(layout.parent_path(), ignored);
-    if (!prevClipboard.empty() && OpenClipboard(nullptr)) {
-        EmptyClipboard();
-        CloseClipboard();
-    }
     popups.CloseAll();
 }
 
@@ -2037,6 +2046,8 @@ void TestTabs() {
     workbench.Press({stripX, stripY}, false);
     workbench.Release({stripX, stripY});
     Check(workbench.ActiveTerminalTab() == 0, "mouse click terminal tab strip selects session");
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(renderer.SavePng(L"workbench-attached-tabs.png"), "save attached tabs preview");
     Check(workbench.KeyDown('T', shortcut::Ctrl | shortcut::Shift) && workbench.TerminalTabCount() == 3,
           "Ctrl+Shift+T creates another terminal tab");
     workbench.CloseTerminalTab(2);
@@ -2125,7 +2136,12 @@ void TestTitleBar() {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2 || FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+    if (argc != 2) return 1;
+    if (std::string_view(argv[1]) == "terminal-ui" && !IsolateTerminalClipboard()) {
+        std::fprintf(stderr, "Cannot isolate terminal clipboard (Windows error %lu)\n", GetLastError());
+        return 1;
+    }
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
     int result = 0;
     try {
         if (std::string_view(argv[1]) == "local") TestLocal();

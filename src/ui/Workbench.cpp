@@ -26,6 +26,11 @@ using namespace xgui;
 constexpr float kSideBand = 6.f;
 constexpr float kRowH = 25.f;
 constexpr float kSectionH = 28.f;
+
+void FillTopRoundTab(xgui::DrawList& dl, const xgui::Rect& r, float radius, const xgui::Color& c) {
+    dl.FillRound({r.x, r.y, r.w, std::max(0.f, r.h - radius)}, radius, c);
+    dl.FillRect({r.x, r.y + r.h - radius, r.w, radius}, c);
+}
 constexpr float kCaptionH = 30.f;
 constexpr float kFileTabH = 32.f;
 constexpr size_t kMaxTermTabs = 16;
@@ -2442,19 +2447,19 @@ Workbench::FileTabsGeom Workbench::ComputeFileTabs() const {
     FileTabsGeom g;
     if (fileTabBarRect_.Empty()) return g;
     const float y = fileTabBarRect_.y + 3.f, h = kFileTabH - 6.f;
-    const float x0 = fileTabBarRect_.x + 6.f;
+    const float x0 = fileTabBarRect_.x + 2.f;
     const float rightLimit = fileTabBarRect_.R() - 36.f;
     const size_t n = std::max<size_t>(1, fileTabs_.size());
     const float avail = std::max(120.f, rightLimit - x0 - 30.f);
     const float tw = std::clamp(avail / static_cast<float>(n), 88.f, 196.f);
     float x = x0;
     for (size_t i = 0; i < fileTabs_.size() && x + tw <= rightLimit + 1.f; ++i) {
-        g.tabs.push_back({x, y, tw, h});
-        g.closes.push_back({x + tw - 22.f, y + 4.f, 18.f, 18.f});
-        x += tw + 2.f;
+        g.tabs.push_back({x, fileTabBarRect_.y, tw, kFileTabH});
+        g.closes.push_back({x + tw - 24.f, y + 4.f, 18.f, 18.f});
+        x += tw;
     }
     const float endX = g.tabs.empty() ? x0 : g.tabs.back().R();
-    g.plus = {endX + 4.f, y + 2.f, 24.f, 22.f};
+    g.plus = {endX + 4.f, fileTabBarRect_.y + 5.f, 24.f, 22.f};
     return g;
 }
 
@@ -2469,9 +2474,9 @@ Workbench::TermTabsGeom Workbench::ComputeTermTabs() const {
     const float tw = std::clamp(avail / static_cast<float>(n), 64.f, 124.f);
     float x = x0;
     for (size_t i = 0; i < termTabs_.size() && x + tw <= rightLimit + 1.f; ++i) {
-        g.tabs.push_back({x, y, tw, h});
-        g.closes.push_back({x + tw - 21.f, y + 2.f, 17.f, 18.f});
-        x += tw + 2.f;
+        g.tabs.push_back({x, bottomRect_.y, tw, kSectionH});
+        g.closes.push_back({x + tw - 22.f, y + 2.f, 17.f, 18.f});
+        x += tw;
     }
     g.tabsEnd = g.tabs.empty() ? x0 : g.tabs.back().R();
     g.plus = {g.tabsEnd + 4.f, y, 24.f, h};
@@ -2481,28 +2486,33 @@ Workbench::TermTabsGeom Workbench::ComputeTermTabs() const {
 }
 
 void Workbench::PaintFileTabs(Renderer& renderer) {
-    const auto stripBg = Color::Hex(dark_ ? 0xFF18191C : 0xFFE7EBF2);
-    const auto activeBg = theme_.ColorOf("surface.card", Color{});
+    const auto stripBg = Color::Hex(dark_ ? 0xFF17181C : 0xFFE5E9F1);
+    const auto activeBg = theme_.ColorOf("surface.base", Color{});
     const auto hoverBg = theme_.ColorOf("item.hover", Color{});
     const auto line = theme_.ColorOf("stroke.subtle", Color{});
     draw_.FillRect(fileTabBarRect_, stripBg);
     draw_.FillRect({fileTabBarRect_.x, fileTabBarRect_.B() - 1.f, fileTabBarRect_.w, 1.f}, line);
     const auto geom = ComputeFileTabs();
-    const auto accent = Color::Hex(dark_ ? 0xFF63B5FF : 0xFF166AC6);
+    for (size_t i = 0; i + 1 < geom.tabs.size(); ++i) {
+        if (static_cast<int>(i) == static_cast<int>(activeFile_) ||
+            static_cast<int>(i + 1) == static_cast<int>(activeFile_)) continue;
+        draw_.FillRect({geom.tabs[i].R(), fileTabBarRect_.y + 8.f, 1.f, kFileTabH - 16.f}, line);
+    }
     for (size_t i = 0; i < geom.tabs.size(); ++i) {
         const auto& r = geom.tabs[i];
         const bool active = static_cast<int>(i) == static_cast<int>(activeFile_);
-        const Rect tabFace{r.x, fileTabBarRect_.y, r.w, fileTabBarRect_.h};
         if (active) {
-            draw_.FillRound({r.x, r.y, r.w, r.h}, 6.f, activeBg);
-            draw_.FillRound({r.x + 1.f, r.y, r.w - 2.f, 2.f}, 1.f, accent);
+            FillTopRoundTab(draw_, r, 6.f, activeBg);
+            draw_.FillRect({r.x + 1.f, fileTabBarRect_.B() - 1.f, r.w - 2.f, 2.f}, activeBg);
+            draw_.FillRect({r.x, r.y + 5.f, 1.f, r.h - 5.f}, line);
+            draw_.FillRect({r.R() - 1.f, r.y + 5.f, 1.f, r.h - 5.f}, line);
         } else if (hotFileTab_ == static_cast<int>(i)) {
-            draw_.FillRound({r.x, r.y, r.w, r.h}, 6.f, hoverBg);
+            draw_.FillRound({r.x + 2.f, r.y + 4.f, r.w - 4.f, r.h - 8.f}, 5.f, hoverBg);
         }
-        draw_.FillRect({r.R(), tabFace.y + 5.f, 1, tabFace.h - 10.f}, line);
         const auto folder = Color::Hex(dark_ ? 0xFFFFCB68 : 0xFFD68B17);
-        draw_.FillRect({r.x + 10, r.CY() - 5, 6, 3}, folder);
-        draw_.FillRect({r.x + 10, r.CY() - 3, 14, 9}, folder);
+        const float cy = fileTabBarRect_.CY();
+        draw_.FillRect({r.x + 10, cy - 5, 6, 3}, folder);
+        draw_.FillRect({r.x + 10, cy - 3, 14, 9}, folder);
         const auto& tab = *fileTabs_[i];
         const auto& cur = tab.view->Current();
         const std::wstring title = FolderTabTitle(cur ? cur->path : tab.requested);
@@ -2512,20 +2522,18 @@ void Workbench::PaintFileTabs(Renderer& renderer) {
         spec.size = 12;
         spec.ellipsis = true;
         spec.weight = active ? 600 : 400;
-        const float textW = std::max(12.f, r.w - 54.f);
-        draw_.Text(renderer.AddText(title, spec, textW), {r.x + 30.f, r.y + 4.f, textW, 18},
+        const float textW = std::max(12.f, r.w - 56.f);
+        draw_.Text(renderer.AddText(title, spec, textW), {r.x + 30.f, cy - 9.f, textW, 18},
                    GitStatusColor(git, dark_, theme_.ColorOf(active ? "text.primary" : "text.secondary", Color{})));
         if (git != GitStatus::None)
-            draw_.FillRound({r.x + 25.f, r.CY() - 3.f, 3.f, 6.f}, 1.5f, GitStatusColor(git, dark_, accent));
-        TextSpec closeSpec;
-        closeSpec.family = spec.family;
-        closeSpec.size = 13;
-        closeSpec.align = 1;
+            draw_.FillRound({r.x + 25.f, cy - 3.f, 3.f, 6.f}, 1.5f, GitStatusColor(git, dark_, Color::Hex(dark_ ? 0xFF63B5FF : 0xFF166AC6)));
+        const auto& cr = geom.closes[i];
+        const Color closeCol = hotFileTab_ == static_cast<int>(i) ? theme_.ColorOf("text.primary", Color{})
+                                                                : theme_.ColorOf("text.tertiary", Color{});
         if (hotFileTab_ == static_cast<int>(i))
-            draw_.FillRound(geom.closes[i], 4.f, hoverBg);
-        draw_.Text(renderer.AddText(L"\u00d7", closeSpec, 18), geom.closes[i],
-                   hotFileTab_ == static_cast<int>(i) ? theme_.ColorOf("text.primary", Color{})
-                                                      : theme_.ColorOf("text.tertiary", Color{}));
+            draw_.FillRound(cr, 4.f, hoverBg);
+        draw_.Line({cr.CX() - 3.5f, cr.CY() - 3.5f}, {cr.CX() + 3.5f, cr.CY() + 3.5f}, 1.2f, closeCol);
+        draw_.Line({cr.CX() + 3.5f, cr.CY() - 3.5f}, {cr.CX() - 3.5f, cr.CY() + 3.5f}, 1.2f, closeCol);
     }
     TextSpec plusSpec;
     plusSpec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
@@ -2539,30 +2547,40 @@ void Workbench::PaintTerminal(Renderer& renderer) {
     ActiveTerm().Paint(renderer, draw_);
     draw_.StrokeRound(terminalRect_, 4.f, 1.f, theme_.ColorOf("stroke.subtle", Color{}).WithAlpha(.8f));
     const auto geom = ComputeTermTabs();
-    const auto activeBg = theme_.ColorOf("surface.base", Color{});
+    const auto termBg = Color::Hex(dark_ ? 0xFF141414 : 0xFFFFFFFF);
     const auto hoverBg = theme_.ColorOf("item.hover", Color{});
+    const auto line = theme_.ColorOf("stroke.subtle", Color{});
+    for (size_t i = 0; i + 1 < geom.tabs.size(); ++i) {
+        if (static_cast<int>(i) == static_cast<int>(activeTerm_) ||
+            static_cast<int>(i + 1) == static_cast<int>(activeTerm_)) continue;
+        draw_.FillRect({geom.tabs[i].R(), bottomRect_.y + 8.f, 1.f, kSectionH - 16.f}, line);
+    }
     for (size_t i = 0; i < geom.tabs.size(); ++i) {
         const auto& r = geom.tabs[i];
         const bool active = static_cast<int>(i) == static_cast<int>(activeTerm_);
-        if (active) draw_.FillRound(r, 5, activeBg);
-        else if (hotTermTab_ == static_cast<int>(i)) draw_.FillRound(r, 5, hoverBg);
-        if (active) draw_.FillRect({r.x, r.B() + 1, r.w, 2}, Color::Hex(dark_ ? 0xFF63B5FF : 0xFF166AC6));
+        if (active) {
+            FillTopRoundTab(draw_, r, 5.f, termBg);
+            draw_.FillRect({r.x + 1.f, terminalRect_.y - 1.f, r.w - 2.f, 3.f}, termBg);
+            draw_.FillRect({r.x, r.y + 4.f, 1.f, kSectionH - 3.f}, line);
+            draw_.FillRect({r.R() - 1.f, r.y + 4.f, 1.f, kSectionH - 3.f}, line);
+        } else if (hotTermTab_ == static_cast<int>(i)) {
+            draw_.FillRound({r.x + 2.f, r.y + 4.f, r.w - 4.f, r.h - 8.f}, 5.f, hoverBg);
+        }
         TextSpec spec;
         spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
         spec.size = 11.5f;
+        spec.weight = active ? 600 : 400;
         spec.ellipsis = true;
-        const float tw = std::max(10.f, r.w - 28.f);
-        draw_.Text(renderer.AddText(termTabs_[i]->title, spec, tw), {r.x + 8.f, r.y + 2.f, tw, 18},
+        const float tw = std::max(10.f, r.w - 30.f);
+        draw_.Text(renderer.AddText(termTabs_[i]->title, spec, tw), {r.x + 8.f, r.CY() - 9.f, tw, 18},
                    theme_.ColorOf(active ? "text.primary" : "text.secondary", Color{}));
-        TextSpec closeSpec;
-        closeSpec.family = spec.family;
-        closeSpec.size = 12;
-        closeSpec.align = 1;
+        const auto& cr = geom.closes[i];
+        const Color closeCol = hotTermTab_ == static_cast<int>(i) ? theme_.ColorOf("text.primary", Color{})
+                                                                : theme_.ColorOf("text.tertiary", Color{});
         if (hotTermTab_ == static_cast<int>(i))
-            draw_.FillRound(geom.closes[i], 4.f, hoverBg);
-        draw_.Text(renderer.AddText(L"\u00d7", closeSpec, 17), geom.closes[i],
-                   hotTermTab_ == static_cast<int>(i) ? theme_.ColorOf("text.primary", Color{})
-                                                      : theme_.ColorOf("text.tertiary", Color{}));
+            draw_.FillRound(cr, 4.f, hoverBg);
+        draw_.Line({cr.CX() - 3.2f, cr.CY() - 3.2f}, {cr.CX() + 3.2f, cr.CY() + 3.2f}, 1.1f, closeCol);
+        draw_.Line({cr.CX() + 3.2f, cr.CY() - 3.2f}, {cr.CX() - 3.2f, cr.CY() + 3.2f}, 1.1f, closeCol);
     }
     if (!geom.plus.Empty()) {
         TextSpec plusSpec;
