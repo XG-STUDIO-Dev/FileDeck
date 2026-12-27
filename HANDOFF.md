@@ -1,8 +1,15 @@
 # XG STUDIO Anvil FileDeck 会话交接
 
-交接日期：2026-12-27 · 本地分支：`main` · 最新功能提交：`2cc338e`
+交接日期：2026-12-27 · 本地分支：`main` · 最新功能提交：`b3f72db`
 
-当前已完成基础设置页、Git 工作区状态装饰、本地地址栏的“此电脑”导航、Shell 关联图标和目录监听状态文案。后续优先级见 [PLAN.md](PLAN.md)，开发与验收约束见 [AGENTS.md](AGENTS.md)。
+当前已完成基础设置页、Git 工作区状态装饰、本地地址栏的“此电脑”导航、Shell 关联图标、目录监听状态文案，以及文件列表和 SFTP 的加载/空状态/错误恢复入口。后续优先级见 [PLAN.md](PLAN.md)，开发与验收约束见 [AGENTS.md](AGENTS.md)。
+
+### `b3f72db` · 文件列表状态和远程连接错误恢复
+
+- `FileView` 在内容区显示正在读取、空目录、筛选无结果和读取失败状态。
+- 读取失败通过 ActionRegistry 提供“重试”，筛选无结果提供“清除筛选”，空目录提供“新建文件夹”；三个入口支持鼠标、键盘焦点和 Tooltip。
+- SFTP 连接失败在远程文件面板显示连接目标、错误原因和“重试”入口。重试会重新打开连接对话框并预填目标，密码仍需重新输入。
+- `tests/Integration.cpp` 新增上述状态和远程重连入口的离屏覆盖。
 
 ### `2cc338e` · 基础设置与 Git 工作区状态装饰
 
@@ -13,7 +20,7 @@
 ## 从哪里继续
 
 1. 在仓库根目录检查 `git status --short --branch` 和 `git log -5 --oneline`，确认本次交接后是否又有改动。
-2. 复核本轮功能时使用 `.build/Release`。现有 `.build/package/FileDeck.exe` 早于 `c41d185`，打包验收前先重新执行安装命令。
+2. 复核本轮功能时使用 `.build/Release` 或 `.build/package`。本轮已经重新安装，`.build/package` 包含 `b3f72db` 的 `FileDeck.exe`、`filedeck-sidecar.exe` 和 app-local VC 运行库。
 3. 若没有新的功能指令，建议先补验“此电脑”在未就绪设备、窄窗口和高 DPI 下的表现，再按计划推进 P1 的操作反馈和错误恢复。
 
 ## 本轮行为与代码入口
@@ -56,13 +63,15 @@ ctest --test-dir .build -C Release -R '^(core\.|ui\.|remote\.)' -E '^ui\.termina
 | `ui.navigation` | 模拟卷信息、面包屑点击、前进后退、根目录返回、按卷标筛选、操作禁用、宽度 252 和 420 下的首项点击 |
 | `ui.icons` | 同后缀复用、按路径取图、失败缓存、四种视图的 Shell 位图及远程条目 |
 | `ui.offscreen`、`ui.views`、`ui.tabs` | 10 万行虚拟化功能、视图切换、标签隔离 |
-| `core.operations`、`ui.operations` | 多源文件和嵌套目录复制、单文件移动、剪贴板替身及输入框焦点 |
+| `ui.workbench` | 设置页离屏打开/关闭、主题设置持久化、工作台布局和 Git 面板 |
+| `core.operations`、`ui.operations` | 多源文件和嵌套目录复制、单文件移动、剪贴板替身及输入框焦点；空目录、筛选无结果和读取失败恢复入口 |
+| `core.remote` | sidecar 握手、连接失败事件，以及远程面板重新连接入口 |
 
 离屏预览在 `.build/`：`computer-breadcrumb.png`、`computer.png`、`icons.png`、`icons-large.png`、`light.png`、`dark.png`、`workbench-settings.png`。`computer.png` 使用模拟卷信息，实际磁盘容量不能从该图推断。
 
 ## 未验证项与已知限制
 
-- **安装包**：本轮未重新安装。下次执行 `cmake --install .build --config Release --prefix .build/package` 后，核对主程序、`filedeck-sidecar.exe` 和 app-local VC 运行库，再做干净环境验收。
+- **安装包**：本轮已执行 `cmake --install .build --config Release --prefix .build/package`，并核对主程序、`filedeck-sidecar.exe` 和 app-local VC 运行库；全新环境启动和完整手动流程仍未验证。
 - **兼容性与性能**：高 DPI、Windows Server 2025 上的 Mica、DirectComposition 和字体回落未验证。首屏耗时、真实 10 万项目目录的滚动帧率和内存占用未测量。
 - **磁盘与文件操作**：空读卡器、无介质光驱、断开的映射盘，以及复制、移动的同名冲突和系统撤销仍需专项验收。
 - **SFTP**：首版只读。`src/sidecar/server.go` 使用 `ssh.InsecureIgnoreHostKey()`，尚未校验服务器主机指纹，存在连接到冒充服务器的风险。
