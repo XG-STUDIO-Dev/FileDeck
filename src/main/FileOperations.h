@@ -20,6 +20,8 @@ enum class FileOperationKind {
     Rename,
     Recycle,
     NewFolder,
+    Copy,
+    Move,
 };
 
 struct FileOperationRequest {
@@ -27,6 +29,7 @@ struct FileOperationRequest {
     std::wstring directory;
     std::vector<std::wstring> names;
     std::wstring newName;
+    std::vector<std::wstring> sources;
 };
 
 struct FileOperationResult {
@@ -57,5 +60,14 @@ private:
     bool closing_ = false;
     std::thread worker_;
 };
+
+struct ClipboardFiles {
+    std::vector<std::wstring> paths;
+    bool move = false;
+};
+
+bool SetClipboardFiles(const std::vector<std::wstring>& paths, bool move);
+bool ReadClipboardFiles(ClipboardFiles& files);
+bool HasClipboardFiles();
 
 } // namespace filedeck

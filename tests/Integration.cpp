@@ -101,8 +101,9 @@ void TestOperations() {
         worker = std::this_thread::get_id();
         ready.notify_one();
     });
-    auto run = [&](FileOperationKind kind, std::vector<std::wstring> names = {}, std::wstring target = {}) {
-        queue.Enqueue({kind, dir, std::move(names), std::move(target)});
+    auto runRequest = [&](FileOperationRequest request) {
+        const auto kind = request.kind;
+        queue.Enqueue(std::move(request));
         std::unique_lock lock(mutex);
         Check(ready.wait_for(lock, 5s, [&] { return worker != std::thread::id{}; }), "operation timeout");
         Check(worker != std::this_thread::get_id(), "operation must run in background");
@@ -110,6 +111,9 @@ void TestOperations() {
         auto results = queue.Take();
         Check(results.size() == 1 && results.front().request.kind == kind && queue.Take().empty(), "take once");
         return std::move(results.front());
+    };
+    auto run = [&](FileOperationKind kind, std::vector<std::wstring> names = {}, std::wstring target = {}) {
+        return runRequest({kind, dir, std::move(names), std::move(target)});
     };
     using enum FileOperationKind;
     Check(xgfs::WriteFile(xgfs::Join(dir, L"新建文件夹"), "existing"), "occupy folder name");
@@ -122,13 +126,24 @@ void TestOperations() {
           xgfs::IsDir(xgfs::Join(dir, L"项目")), "shell rename directory");
     const auto source = xgfs::Join(dir, L"source.txt");
     Check(xgfs::WriteFile(source, "content"), "create rename source");
+    std::string data;
+    const auto copyDir = xgfs::Join(dir, L"复制目标");
+    const auto moveDir = xgfs::Join(dir, L"移动目标");
+    Check(xgfs::EnsureDir(copyDir) && xgfs::EnsureDir(moveDir), "create transfer directories");
+    FileOperationRequest copy{Copy, copyDir};
+    copy.sources = {source};
+    Check(runRequest(std::move(copy)).error.empty() &&
+          xgfs::ReadFile(xgfs::Join(copyDir, L"source.txt"), data) && data == "content", "copy file");
+    FileOperationRequest move{Move, moveDir};
+    move.sources = {xgfs::Join(copyDir, L"source.txt")};
+    Check(runRequest(std::move(move)).error.empty() && !xgfs::Exists(xgfs::Join(copyDir, L"source.txt")) &&
+          xgfs::ReadFile(xgfs::Join(moveDir, L"source.txt"), data) && data == "content", "move file");
     Check(!run(Rename, {L"source.txt"}, L"..\\escape.txt").error.empty(), "reject path as name");
     Check(!run(Rename, {L"source.txt"}, L"新建文件夹").error.empty(), "reject collision");
     Check(!run(Rename, {L"source.txt", L"项目"}, L"merged").error.empty(), "reject multi rename");
     Check(!run(Recycle, {L"source.txt", L".."}).error.empty() && xgfs::Exists(source), "validate whole batch first");
     Check(!run(Recycle, {L"source.txt", L"missing.txt"}).error.empty() && xgfs::Exists(source),
           "do not perform partially prepared recycle");
-    std::string data;
     Check(xgfs::ReadFile(xgfs::Join(dir, L"新建文件夹"), data) && data == "existing", "preserve collision");
     Check(run(Rename, {L"source.txt"}, L"笔记.txt").error.empty() && !xgfs::Exists(source) &&
           xgfs::ReadFile(xgfs::Join(dir, L"笔记.txt"), data) && data == "content", "shell rename file");

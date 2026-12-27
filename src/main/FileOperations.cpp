@@ -8,6 +8,8 @@
 #include <xgshell/xgshell.h>
 
 #include <algorithm>
+#include <cstring>
+#include <limits>
 #include <utility>
 
 namespace filedeck {
@@ -42,9 +44,15 @@ public:
     IFACEMETHODIMP FinishOperations(HRESULT) override { return S_OK; }
     IFACEMETHODIMP PreRenameItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
     IFACEMETHODIMP PreMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return S_OK; }
-    IFACEMETHODIMP PostMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+    IFACEMETHODIMP PostMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT hr, IShellItem*) override {
+        result = hr;
+        return S_OK;
+    }
     IFACEMETHODIMP PreCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return S_OK; }
-    IFACEMETHODIMP PostCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+    IFACEMETHODIMP PostCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT hr, IShellItem*) override {
+        result = hr;
+        return S_OK;
+    }
     IFACEMETHODIMP PreNewItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
     IFACEMETHODIMP PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD, HRESULT, IShellItem*) override { return S_OK; }
     IFACEMETHODIMP UpdateProgress(UINT, UINT) override { return S_OK; }
@@ -67,13 +75,26 @@ HRESULT ShellOperation(HWND owner, const FileOperationRequest& request) {
     if (FAILED(hr)) return hr;
     auto sink = Make<OperationSink>();
     if (!sink) return E_OUTOFMEMORY;
-    for (const auto& name : request.names) {
+    ComPtr<IShellItem> destination;
+    const bool transfer = request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move;
+    if (transfer) {
+        hr = SHCreateItemFromParsingName(request.directory.c_str(), nullptr, IID_PPV_ARGS(&destination));
+        if (FAILED(hr)) return hr;
+    }
+    const auto& items = transfer ? request.sources : request.names;
+    for (const auto& source : items) {
         ComPtr<IShellItem> item;
-        const auto path = xgfs::Join(request.directory, name);
+        const auto path = transfer ? source : xgfs::Join(request.directory, source);
         hr = SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item));
         if (FAILED(hr)) return hr;
-        hr = recycle ? op->DeleteItem(item.Get(), sink.Get())
-                     : op->RenameItem(item.Get(), request.newName.c_str(), sink.Get());
+        if (transfer) {
+            hr = request.kind == FileOperationKind::Copy ?
+                op->CopyItem(item.Get(), destination.Get(), nullptr, sink.Get()) :
+                op->MoveItem(item.Get(), destination.Get(), nullptr, sink.Get());
+        } else {
+            hr = recycle ? op->DeleteItem(item.Get(), sink.Get())
+                         : op->RenameItem(item.Get(), request.newName.c_str(), sink.Get());
+        }
         if (FAILED(hr)) return hr;
     }
     hr = op->PerformOperations();
@@ -101,6 +122,13 @@ HRESULT Execute(HWND owner, FileOperationRequest& request) {
             if (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS) return HRESULT_FROM_WIN32(error);
         }
         return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+    }
+    if (request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move) {
+        if (request.directory.empty() || request.sources.empty()) return HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);
+        if (std::any_of(request.sources.begin(), request.sources.end(),
+                        [](const auto& path) { return path.empty(); }))
+            return HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);
+        return ShellOperation(owner, request);
     }
     if (request.names.empty() || (request.kind != FileOperationKind::Recycle && request.names.size() != 1) ||
         !std::all_of(request.names.begin(), request.names.end(), IsValidFileName))
@@ -207,6 +235,107 @@ void FileOperationQueue::Run() {
         if (notify) notify_();
     }
     if (SUCCEEDED(com)) CoUninitialize();
+}
+
+namespace {
+
+constexpr wchar_t kPreferredDropEffect[] = L"Preferred DropEffect";
+
+HGLOBAL MakeDropFiles(const std::vector<std::wstring>& paths) {
+    size_t chars = 1;
+    for (const auto& path : paths) chars += path.size() + 1;
+    if (chars > (std::numeric_limits<SIZE_T>::max() - sizeof(DROPFILES)) / sizeof(wchar_t))
+        return nullptr;
+    const SIZE_T bytes = sizeof(DROPFILES) + chars * sizeof(wchar_t);
+    HGLOBAL memory = GlobalAlloc(GHND, bytes);
+    if (!memory) return nullptr;
+    auto* drop = static_cast<DROPFILES*>(GlobalLock(memory));
+    if (!drop) {
+        GlobalFree(memory);
+        return nullptr;
+    }
+    drop->pFiles = sizeof(DROPFILES);
+    drop->fWide = TRUE;
+    auto* text = reinterpret_cast<wchar_t*>(reinterpret_cast<BYTE*>(drop) + sizeof(DROPFILES));
+    for (const auto& path : paths) {
+        std::memcpy(text, path.c_str(), (path.size() + 1) * sizeof(wchar_t));
+        text += path.size() + 1;
+    }
+    *text = L'\0';
+    GlobalUnlock(memory);
+    return memory;
+}
+
+bool ReadClipboardData(ClipboardFiles& files) {
+    files = {};
+    if (!OpenClipboard(nullptr)) return false;
+    const auto drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
+    if (!drop) {
+        CloseClipboard();
+        return false;
+    }
+    const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+    files.paths.reserve(count);
+    for (UINT i = 0; i < count; ++i) {
+        const UINT length = DragQueryFileW(drop, i, nullptr, 0);
+        std::wstring path(length + 1, L'\0');
+        if (DragQueryFileW(drop, i, path.data(), length + 1) != length) {
+            files = {};
+            CloseClipboard();
+            return false;
+        }
+        path.resize(length);
+        files.paths.push_back(std::move(path));
+    }
+    const UINT effectFormat = RegisterClipboardFormatW(kPreferredDropEffect);
+    if (effectFormat) {
+        if (const auto effect = static_cast<const DWORD*>(GetClipboardData(effectFormat)))
+            files.move = (*effect & DROPEFFECT_MOVE) != 0;
+    }
+    CloseClipboard();
+    return !files.paths.empty();
+}
+
+}
+
+bool SetClipboardFiles(const std::vector<std::wstring>& paths, bool move) {
+    if (paths.empty() || !OpenClipboard(nullptr)) return false;
+    if (!EmptyClipboard()) {
+        CloseClipboard();
+        return false;
+    }
+    HGLOBAL drop = MakeDropFiles(paths);
+    if (!drop || !SetClipboardData(CF_HDROP, drop)) {
+        if (drop) GlobalFree(drop);
+        CloseClipboard();
+        return false;
+    }
+    const UINT effectFormat = RegisterClipboardFormatW(kPreferredDropEffect);
+    if (effectFormat) {
+        HGLOBAL effect = GlobalAlloc(GHND, sizeof(DWORD));
+        if (effect) {
+            if (auto* value = static_cast<DWORD*>(GlobalLock(effect))) {
+                *value = move ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+                GlobalUnlock(effect);
+                if (!SetClipboardData(effectFormat, effect)) GlobalFree(effect);
+            } else {
+                GlobalFree(effect);
+            }
+        }
+    }
+    CloseClipboard();
+    return true;
+}
+
+bool ReadClipboardFiles(ClipboardFiles& files) {
+    return ReadClipboardData(files);
+}
+
+bool HasClipboardFiles() {
+    if (!OpenClipboard(nullptr)) return false;
+    const bool available = IsClipboardFormatAvailable(CF_HDROP) != FALSE;
+    CloseClipboard();
+    return available;
 }
 
 } // namespace filedeck

@@ -723,8 +723,9 @@ void Workbench::SaveLayout() const {
 }
 
 void Workbench::FillOpMenu(Menu& menu) {
-    static const char* const ids[] = {"file.open", "file.rename", "file.delete", "", "folder.new", "folder.refresh",
-                                      "folder.up", "folder.address", "folder.filter", "favorite.add", "", "file.selectAll"};
+    static const char* const ids[] = {"file.open", "file.copy", "file.cut", "file.paste", "", "file.rename",
+                                      "file.delete", "", "folder.new", "folder.refresh", "folder.up", "folder.address",
+                                      "folder.filter", "favorite.add", "", "file.selectAll"};
     menu.SetCheckGlyph(iconFamily_.empty() ? 0 : 0xE73E);
     std::vector<std::string> picks;
     for (const char* id : ids) {

@@ -146,6 +146,8 @@ private:
     void BeginRename();
     void SubmitRename();
     void ConfirmDelete();
+    void CopySelection(bool move);
+    void PasteClipboard();
     bool CanOperate() const;
     void StartOperation(FileOperationRequest request, std::wstring status);
     void SelectResult();

@@ -266,6 +266,12 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
                     StartOperation({FileOperationKind::Open, current_->path, {row->name}, {}}, L"正在打开…");
                 }
             }},
+        {"file.copy", L"复制", 0xE8C8, shortcut::Ctrl | 'C',
+            [this] { return CanOperate() && !focused_ && !selection_.empty(); }, [this] { CopySelection(false); }},
+        {"file.cut", L"剪切", 0xE8C6, shortcut::Ctrl | 'X',
+            [this] { return CanOperate() && !focused_ && !selection_.empty(); }, [this] { CopySelection(true); }},
+        {"file.paste", L"粘贴", 0xE77F, shortcut::Ctrl | 'V',
+            [this] { return CanOperate() && !focused_ && HasClipboardFiles(); }, [this] { PasteClipboard(); }},
         {"file.rename", L"重命名", 0xE70F, VK_F2,
             [this] { return selection_.size() == 1 && CanOperate(); }, [this] { BeginRename(); }},
         {"file.delete", L"删除", 0xE74D, VK_DELETE,
@@ -340,12 +346,14 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
         button->SetVariant("transparent");
     }
     AddMenu("menu.file", {"folder.address", "folder.refresh", "folder.up", "", "file.open",
-                          "folder.new", "file.rename", "file.delete", "", "favorite.add", "app.close"});
+                          "file.copy", "file.cut", "file.paste", "", "folder.new", "file.rename", "file.delete",
+                          "", "favorite.add", "app.close"});
     AddMenu("menu.view", {"view.details", "view.list", "view.medium", "view.large", "",
                           "folder.filter", "sort.name", "sort.type", "sort.time", "sort.size", "", "view.dark",
                            "", "panel.toolbox", "panel.remote", "panel.git", "panel.tabs", "panel.quick",
                            "panel.favorites", "panel.pc", "panel.network", "panel.terminal", "", "panel.restore"});
-    AddMenu("menu.tools", {"folder.refresh", "folder.address", "folder.filter", "", "file.selectAll", "file.rename", "file.delete"});
+    AddMenu("menu.tools", {"folder.refresh", "folder.address", "folder.filter", "", "file.selectAll",
+                           "file.copy", "file.cut", "file.paste", "file.rename", "file.delete"});
     AddMenu("menu.window", {"app.close"});
     crumbs_.SetOnItemClick([this](int i) { Navigate(paths_.at(i)); });
     address_.SetPlaceholder(L"输入文件夹路径");
@@ -792,6 +800,35 @@ void FileView::ConfirmDelete() {
     deleteDialog_.Open();
 }
 
+void FileView::CopySelection(bool move) {
+    if (!CanOperate() || selection_.empty()) return;
+    std::vector<std::wstring> paths;
+    paths.reserve(selection_.size());
+    for (const auto& row : SelectedRows())
+        paths.push_back((std::filesystem::path(current_->path) / row->name).lexically_normal().native());
+    if (!SetClipboardFiles(paths, move)) {
+        operationStatus_ = move ? L"无法剪切所选项目" : L"无法复制所选项目";
+    } else {
+        operationStatus_ = (move ? L"已剪切 " : L"已复制 ") + std::to_wstring(paths.size()) + L" 个项目";
+    }
+    layoutDirty_ = true;
+}
+
+void FileView::PasteClipboard() {
+    if (!CanOperate()) return;
+    ClipboardFiles clipboard;
+    if (!ReadClipboardFiles(clipboard)) {
+        operationStatus_ = L"剪贴板中没有文件";
+        layoutDirty_ = true;
+        return;
+    }
+    FileOperationRequest request;
+    request.kind = clipboard.move ? FileOperationKind::Move : FileOperationKind::Copy;
+    request.directory = current_->path;
+    request.sources = std::move(clipboard.paths);
+    StartOperation(std::move(request), clipboard.move ? L"正在移动…" : L"正在复制…");
+}
+
 bool FileView::CanOperate() const {
     return operation_ && current_ && current_->complete && !current_->error && !navigating_ && !operationPending_ &&
            !IsRemotePath(current_->path);
@@ -818,7 +855,7 @@ void FileView::OperationFinished(const FileOperationResult& result) {
         operationStatus_ = result.error;
         followUp_ = FollowUp::None;
         // Shell 批量操作可能在部分成功后中断；没有监听时需要重新核对目录。
-        if (request.names.size() > 1 && !navigating_ && !current_->watching) {
+        if ((request.names.size() > 1 || request.sources.size() > 1) && !navigating_ && !current_->watching) {
             navigating_ = true;
             open_(current_->path);
         }
@@ -832,6 +869,21 @@ void FileView::OperationFinished(const FileOperationResult& result) {
             L"已将 " + std::to_wstring(request.names.size()) + L" 个项目移到回收站" : L"已移到回收站";
         break;
     case FileOperationKind::NewFolder: operationStatus_ = L"已创建文件夹"; break;
+    case FileOperationKind::Copy:
+        operationStatus_ = request.sources.size() > 1 ?
+            L"已复制 " + std::to_wstring(request.sources.size()) + L" 个项目" : L"已复制";
+        break;
+    case FileOperationKind::Move:
+        operationStatus_ = request.sources.size() > 1 ?
+            L"已移动 " + std::to_wstring(request.sources.size()) + L" 个项目" : L"已移动";
+        break;
+    }
+    if (request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move) {
+        if (!current_->watching && !navigating_) {
+            navigating_ = true;
+            open_(current_->path);
+        }
+        return;
     }
     if (navigating_) return;
     if (!request.names.empty() && !selection_.empty()) {
