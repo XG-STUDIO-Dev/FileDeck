@@ -161,7 +161,7 @@ public:
             return 0;
         case remoteReady: {
             for (const auto& event : remote_.TakeEvents())
-                if (!event.error.empty()) view_.SetRemoteNotice(event.target + L" 连接失败：" + event.error);
+                if (!event.error.empty()) view_.SetRemoteFailure(event.target, event.error);
             view_.SetRemoteConnections(remote_.Connections());
             for (auto& result : remote_.TakeListings()) {
                 if (result.ticket != remoteTicket_) continue;

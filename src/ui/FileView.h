@@ -117,6 +117,9 @@ public:
     Row VisibleRow(int index) const;
     const std::wstring& OperationStatus() const { return operationStatus_; }
     bool TooltipVisible() const { return tooltipVisible_; }
+    const xgui::Rect& RetryRect() const { return retry_.Bounds(); }
+    const xgui::Rect& ClearFilterRect() const { return clearFilter_.Bounds(); }
+    const xgui::Rect& EmptyActionRect() const { return emptyAction_.Bounds(); }
 
 private:
     class ToolbarInput final : public xgui::Input {
@@ -212,7 +215,8 @@ private:
     ActionRegistry actions_;
     xgui::Theme theme_;
     xgui::DrawList draw_;
-    xgui::Button back_, forward_, up_, refresh_, sortName_, sortType_, sortTime_, sortSize_;
+    xgui::Button back_, forward_, up_, refresh_, retry_, clearFilter_, emptyAction_;
+    xgui::Button sortName_, sortType_, sortTime_, sortSize_;
     xgui::Button viewDetails_, viewList_, viewMedium_, viewLarge_;
     xgui::MenuBar menuBar_;
     FileMenu contextMenu_;
@@ -231,8 +235,9 @@ private:
     bool revealSelection_ = false;
     bool icons_ = false;
     xgui::VirtualList* list_;
-    std::array<xgui::Control*, 17> controls_{
+    std::array<xgui::Control*, 20> controls_{
         &menuBar_, &back_, &forward_, &up_, &refresh_, &crumbs_, &address_, &filter_,
+        &retry_, &clearFilter_, &emptyAction_,
         &sortName_, &sortType_, &sortTime_, &sortSize_,
         &viewDetails_, &viewList_, &viewMedium_, &viewLarge_, &scroll_};
     xgui::Control* hover_ = nullptr;

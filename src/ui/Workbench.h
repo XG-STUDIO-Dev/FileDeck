@@ -103,10 +103,12 @@ public:
 
     void SetRemoteConnections(std::vector<RemoteConnection> connections);
     void SetRemoteNotice(std::wstring text);
-    void OpenRemoteDialog();
+    void SetRemoteFailure(std::wstring target, std::wstring error);
+    void OpenRemoteDialog(std::wstring target = {});
     void CloseRemoteDialog();
     bool RemoteDialogOpen() const { return remoteOpen_; }
     const std::vector<RemoteConnection>& RemoteConnections() const { return remoteConns_; }
+    const xgui::Rect& RemoteRetryRect() const { return remoteRetryRect_; }
 
 private:
     struct FileTab {
@@ -162,7 +164,7 @@ private:
         GitInfo info;
     };
     struct PanelRow {
-        enum Type { Action, Path, Favorite, FavAdd, Info, Close, RemoteNew, RemoteConn } type = Info;
+        enum Type { Action, Path, Favorite, FavAdd, Info, Close, RemoteNew, RemoteRetry, RemoteConn } type = Info;
         xgui::Rect rect;
         std::wstring text;
         std::wstring trailing;
@@ -300,8 +302,10 @@ private:
     bool remoteOpen_ = false;
     int remoteFocus_ = 0;
     std::wstring remoteError_, remotePending_, remoteNotice_;
+    std::wstring remoteFailureTarget_, remoteFailureReason_;
     std::vector<RemoteConnection> remoteConns_;
     xgui::Rect remoteDialogRect_, remoteTargetRect_, remotePasswordRect_;
+    xgui::Rect remoteRetryRect_;
 
     std::wstring layoutPath_;
     std::wstring settingsPath_;

@@ -606,6 +606,44 @@ void TestEditing() {
     finish({}, L"操作已取消");
     Check(opened == std::vector<std::wstring>{path}, "reconcile possible partial success without watcher");
 
+    auto stateListing = std::make_shared<Listing>();
+    stateListing->path = path;
+    stateListing->complete = stateListing->watching = true;
+    stateListing->rows.push_back(std::make_shared<Entry>(L"notes.txt", 7, false));
+    view.Show(stateListing);
+    view.SetFilter(L"missing");
+    view.Draw(renderer, renderer.ClientRect());
+    Check(view.VisibleRows() == 0 && view.ActionEnabled("folder.clearFilter") &&
+              !view.ClearFilterRect().Empty(), "filtered empty state offers clear action");
+    const auto clearFilter = view.ClearFilterRect();
+    view.Press({clearFilter.CX(), clearFilter.CY()}, false);
+    view.Release({clearFilter.CX(), clearFilter.CY()});
+    Check(view.VisibleRows() == 1, "clear filter action restores rows");
+
+    auto failedListing = std::make_shared<Listing>(*stateListing);
+    failedListing->error = ERROR_ACCESS_DENIED;
+    failedListing->detail = L"没有访问权限";
+    view.Show(failedListing);
+    view.Draw(renderer, renderer.ClientRect());
+    Check(view.ActionEnabled("folder.retry") && !view.RetryRect().Empty(), "read error offers retry action");
+    opened.clear();
+    const auto retry = view.RetryRect();
+    view.Press({retry.CX(), retry.CY()}, false);
+    view.Release({retry.CX(), retry.CY()});
+    Check(opened == std::vector<std::wstring>{path}, "retry action reopens failed path");
+
+    auto emptyListing = std::make_shared<Listing>();
+    emptyListing->path = path;
+    emptyListing->complete = emptyListing->watching = true;
+    view.Show(emptyListing);
+    view.Draw(renderer, renderer.ClientRect());
+    Check(!view.EmptyActionRect().Empty(), "empty state offers new folder action");
+    const auto emptyAction = view.EmptyActionRect();
+    view.Press({emptyAction.CX(), emptyAction.CY()}, false);
+    view.Release({emptyAction.CX(), emptyAction.CY()});
+    Check(requests.size() == 1 && requests.front().kind == NewFolder, "empty state new folder action");
+    finish(L"新建文件夹");
+
     ClipboardFiles clipboard;
     bool clipboardAvailable = false;
     std::vector<FileOperationRequest> transferRequests;
@@ -1515,6 +1553,16 @@ void TestRemote() {
     workbench.Draw(renderer, renderer.ClientRect());
     Check(renderer.SavePng(L"remote-panel.png"), "save remote panel");
     Check(workbench.RemoteConnections().size() == 1, "remote connections stored");
+    workbench.SetRemoteFailure(L"alice@example.com:2222", L"连接被拒绝");
+    workbench.Draw(renderer, renderer.ClientRect());
+    Check(!workbench.RemoteRetryRect().Empty(), "remote failure exposes retry row");
+    const auto remoteRetry = workbench.RemoteRetryRect();
+    workbench.Press({remoteRetry.CX(), remoteRetry.CY()}, false);
+    workbench.Release({remoteRetry.CX(), remoteRetry.CY()});
+    Check(workbench.RemoteDialogOpen() && workbench.FocusedInput() &&
+              workbench.FocusedInput()->Text() == L"alice@example.com:2222",
+          "remote failure retry reopens target");
+    workbench.KeyDown(VK_ESCAPE);
 
     // 左栏远程文件：新建行在 y≈285-305，连接行在 y≈310-330。
     opened.clear();

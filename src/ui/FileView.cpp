@@ -238,6 +238,9 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
             [this] { return paths_.size() > 1; }, [this] { Navigate(paths_[paths_.size() - 2]); }},
         {"folder.refresh", L"刷新", 0xE72C, VK_F5,
             [this] { return current_ != nullptr; }, [this] { Navigate(current_->path); }},
+        {"folder.retry", L"重试读取", 0xE72C, -1,
+            [this] { return current_ && current_->complete && current_->error; },
+            [this] { Navigate(current_->path); }},
         {"file.open", L"打开", 0xE8E5, VK_RETURN,
             [this] { return selection_.size() == 1 && (Selected()->directory || CanOperate() || IsRemotePath(current_->path)); },
             [this] {
@@ -279,6 +282,12 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
             [this] { return current_ != nullptr; }, [this] { EditAddress(); }},
         {"folder.filter", L"筛选当前文件夹", 0xE71C, shortcut::Ctrl | 'F',
             [] { return true; }, [this] { FocusInput(filter_, true); }},
+        {"folder.clearFilter", L"清除筛选", 0xE10C, -1,
+            [this] { return current_ && !filter_.Text().empty(); },
+            [this] {
+                SetFilter({});
+                Blur();
+            }},
         {"favorite.add", L"添加到收藏夹", 0xE734, -1,
             [this] { return static_cast<bool>(favoriteAdd_) && current_ && !AtComputer(); },
             [this] {
@@ -324,6 +333,9 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
     Bind(forward_, actions_.Get("folder.forward"));
     Bind(up_, actions_.Get("folder.up"));
     Bind(refresh_, actions_.Get("folder.refresh"));
+    Bind(retry_, actions_.Get("folder.retry"));
+    Bind(clearFilter_, actions_.Get("folder.clearFilter"));
+    Bind(emptyAction_, actions_.Get("folder.new"));
     Bind(sortName_, actions_.Get("sort.name"));
     Bind(sortType_, actions_.Get("sort.type"));
     Bind(sortTime_, actions_.Get("sort.time"));
@@ -337,6 +349,10 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
         button->SetGlyph(0);
         button->SetVariant("transparent");
     }
+    retry_.SetText(L"重试");
+    clearFilter_.SetText(L"清除筛选");
+    emptyAction_.SetText(L"新建文件夹");
+    for (auto* button : {&retry_, &clearFilter_, &emptyAction_}) button->SetVariant("secondary");
     AddMenu("menu.file", {"folder.address", "folder.refresh", "folder.up", "", "file.open",
                           "file.copy", "file.cut", "file.paste", "", "folder.new", "file.rename", "file.delete",
                           "", "favorite.add", "app.close"});
@@ -595,8 +611,9 @@ void FileView::ClearKeyboardFocus() {
 }
 
 void FileView::FocusNextControl(bool reverse) {
-    std::array<Control*, 15> candidates{
+    std::array<Control*, 18> candidates{
         &menuBar_, &back_, &forward_, &up_, &refresh_, &address_, &filter_,
+        &retry_, &clearFilter_, &emptyAction_,
         &sortName_, &sortType_, &sortTime_, &sortSize_,
         &viewDetails_, &viewList_, &viewMedium_, &viewLarge_};
     int current = -1;
@@ -632,6 +649,9 @@ void FileView::UpdateTooltip(Control* target) {
     else if (target == &forward_) text = actions_.Get("folder.forward").title;
     else if (target == &up_) text = actions_.Get("folder.up").title;
     else if (target == &refresh_) text = actions_.Get("folder.refresh").title;
+    else if (target == &retry_) text = actions_.Get("folder.retry").title;
+    else if (target == &clearFilter_) text = actions_.Get("folder.clearFilter").title;
+    else if (target == &emptyAction_) text = actions_.Get("folder.new").title;
     else if (target == &sortName_) text = L"按名称排序";
     else if (target == &sortType_) text = L"按类型排序";
     else if (target == &sortTime_) text = L"按修改时间排序";
@@ -1294,6 +1314,9 @@ void FileView::Layout(Renderer& renderer) {
     button(forward_, actions_.Get("folder.forward"), 1, L"→");
     button(up_, actions_.Get("folder.up"), 2, L"↑");
     button(refresh_, actions_.Get("folder.refresh"), 3, L"↻");
+    retry_.SetStateBit(ControlState::Disabled, !actions_.Get("folder.retry").enabled());
+    clearFilter_.SetStateBit(ControlState::Disabled, !actions_.Get("folder.clearFilter").enabled());
+    emptyAction_.SetStateBit(ControlState::Disabled, !actions_.Get("folder.new").enabled());
     const float filterWidth = client.w >= 420 ? std::clamp(client.w * .24f, 132.f, 230.f) : 0.f;
     const float filterX = client.w - filterWidth - 12;
     // 窄窗口折叠中间路径时，仍给首项“此电脑”留出点击空间。
@@ -1331,6 +1354,24 @@ void FileView::Layout(Renderer& renderer) {
     const float width = std::max(1.f, client.w - 18);
     UpdateGrid(width);
     arrange(scroll_, {client.x + 6, top, width, std::max(1.f, client.B() - top - 32)});
+    const bool showRetry = current_ && current_->complete && current_->error;
+    const bool showClearFilter = current_ && current_->complete && !current_->error &&
+                                 visible_.empty() && !filter_.Text().empty();
+    const bool showEmptyAction = current_ && current_->complete && !current_->error &&
+                                 visible_.empty() && filter_.Text().empty();
+    const float actionY = scroll_.Bounds().y + 102.f;
+    if (showRetry)
+        arrange(retry_, {client.CX() - 56.f, actionY, 112.f, 32.f});
+    else
+        retry_.Arrange({});
+    if (showClearFilter)
+        arrange(clearFilter_, {client.CX() - 56.f, actionY, 112.f, 32.f});
+    else
+        clearFilter_.Arrange({});
+    if (showEmptyAction)
+        arrange(emptyAction_, {client.CX() - 68.f, actionY, 136.f, 32.f});
+    else
+        emptyAction_.Arrange({});
     if (revealSelection_ || focused_ == &rename_) RevealSelection();
     revealSelection_ = false;
     if (focused_ == &rename_) {
@@ -1351,6 +1392,11 @@ bool FileView::IsVisible(const Control* control) const {
     }
     if (control == &address_) return focused_ == &address_;
     if (control == &crumbs_) return focused_ != &address_;
+    if (control == &retry_) return current_ && current_->complete && current_->error;
+    if (control == &clearFilter_)
+        return current_ && current_->complete && !current_->error && visible_.empty() && !filter_.Text().empty();
+    if (control == &emptyAction_)
+        return current_ && current_->complete && !current_->error && visible_.empty() && filter_.Text().empty();
     if (control == &rename_) return focused_ == &rename_;
     if (IsSortControl(control)) return viewMode_ == ViewMode::Details && control->Bounds().w > 0;
     return true;
@@ -1548,6 +1594,45 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
     }
     DrawIcons(renderer, out);
     if (IsVisible(&scroll_)) scroll_.Paint(renderer, out, scroll_.Style());
+    const bool error = current_ && current_->complete && current_->error;
+    const bool noRows = !list_->ItemCount();
+    if (error || noRows) {
+        TextSpec title;
+        title.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+        title.size = 15;
+        title.weight = 600;
+        title.align = 1;
+        TextSpec detail = title;
+        detail.size = 12;
+        detail.weight = 400;
+        detail.ellipsis = true;
+        const float titleY = scroll_.Bounds().y + 42.f;
+        std::wstring titleText;
+        std::wstring detailText;
+        if (!current_) {
+            titleText = L"正在打开文件夹…";
+            detailText = L"正在读取目录内容，请稍候。";
+        } else if (!current_->complete) {
+            titleText = L"正在读取…";
+            detailText = visible_.empty() ? L"正在准备文件列表，请稍候。" : L"已显示部分结果，仍在读取目录。";
+        } else if (error) {
+            titleText = L"无法读取此位置";
+            detailText = current_->detail.empty()
+                ? L"Windows 错误 " + std::to_wstring(current_->error)
+                : current_->detail;
+        } else if (!filter_.Text().empty()) {
+            titleText = L"没有匹配项";
+            detailText = L"筛选条件：“" + filter_.Text() + L"”";
+        } else {
+            titleText = AtComputer() ? L"未找到驱动器" : L"此文件夹为空";
+            detailText = AtComputer() ? L"当前没有可用的驱动器。" : L"可以使用“新建文件夹”开始整理此目录。";
+        }
+        const auto titleId = renderer.AddText(titleText, title, std::max(1.f, scroll_.Bounds().w - 48.f));
+        const auto detailId = renderer.AddText(detailText, detail, std::max(1.f, scroll_.Bounds().w - 48.f));
+        out.Text(titleId, {scroll_.Bounds().x + 24.f, titleY, scroll_.Bounds().w - 48.f, 24}, text);
+        out.Text(detailId, {scroll_.Bounds().x + 24.f, titleY + 27.f, scroll_.Bounds().w - 48.f, 20},
+                theme_.ColorOf("text.tertiary", text));
+    }
     if (IsVisible(&rename_)) rename_.Paint(renderer, out, rename_.Style());
 
     TextSpec label;
@@ -1686,6 +1771,9 @@ Control* FileView::Hit(Point p) {
         }
         return &address_;
     }
+    for (auto* control : {static_cast<Control*>(&retry_), static_cast<Control*>(&clearFilter_),
+                          static_cast<Control*>(&emptyAction_)})
+        if (IsVisible(control) && control->AcceptsPointer() && control->HitBounds().Contains(p)) return control;
     for (auto* control : controls_) {
         if (IsVisible(control) && control->AcceptsPointer() && control->HitBounds().Contains(p)) return control;
     }

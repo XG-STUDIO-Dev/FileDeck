@@ -1162,6 +1162,7 @@ void Workbench::Layout(Renderer& renderer) {
 void Workbench::BuildPanels() {
     rows_.clear();
     sections_.clear();
+    remoteRetryRect_ = {};
     auto addSection = [&](float& y, float x, float w, float bottom, std::string panel, std::wstring title, bool closable) {
         if (y + kSectionH > bottom) return false;
         PanelSection section;
@@ -1236,7 +1237,17 @@ void Workbench::BuildPanels() {
                 row.text = remoteNotice_;
                 addRow(y, x, w, bottom, row);
             }
-            if (remoteConns_.empty() && remotePending_.empty() && remoteNotice_.empty()) {
+            if (!remoteFailureTarget_.empty()) {
+                PanelRow row;
+                row.type = PanelRow::RemoteRetry;
+                row.text = remoteFailureTarget_ + L" 连接失败：" + remoteFailureReason_;
+                row.trailing = L"重试";
+                row.accent = true;
+                const Rect retryRect{x, y, w, kRowH};
+                if (addRow(y, x, w, bottom, row)) remoteRetryRect_ = retryRect;
+            }
+            if (remoteConns_.empty() && remotePending_.empty() && remoteNotice_.empty() &&
+                remoteFailureTarget_.empty()) {
                 PanelRow row;
                 row.type = PanelRow::Info;
                 row.text = L"尚未连接 SFTP";
@@ -1432,6 +1443,9 @@ void Workbench::ActivateRow(const PanelRow& row, float pointX) {
     case PanelRow::RemoteNew:
         OpenRemoteDialog();
         break;
+    case PanelRow::RemoteRetry:
+        OpenRemoteDialog(remoteFailureTarget_);
+        break;
     case PanelRow::RemoteConn:
         if (pointX >= row.rect.R() - 24) {
             if (remoteDisconnect_) remoteDisconnect_(static_cast<uint32_t>(row.index));
@@ -1474,21 +1488,39 @@ void Workbench::SetRemoteConnections(std::vector<RemoteConnection> connections) 
                                          [this](const RemoteConnection& c) { return c.target == remotePending_; });
         if (arrived) remotePending_.clear();
     }
+    if (!remoteFailureTarget_.empty()) {
+        const bool arrived = std::any_of(remoteConns_.begin(), remoteConns_.end(),
+                                         [this](const RemoteConnection& c) { return c.target == remoteFailureTarget_; });
+        if (arrived) {
+            remoteFailureTarget_.clear();
+            remoteFailureReason_.clear();
+        }
+    }
     layoutDirty_ = true;
 }
 
 void Workbench::SetRemoteNotice(std::wstring text) {
     remoteNotice_ = std::move(text);
     remotePending_.clear();
+    remoteFailureTarget_.clear();
+    remoteFailureReason_.clear();
     layoutDirty_ = true;
 }
 
-void Workbench::OpenRemoteDialog() {
+void Workbench::SetRemoteFailure(std::wstring target, std::wstring error) {
+    remoteFailureTarget_ = std::move(target);
+    remoteFailureReason_ = std::move(error);
+    remoteNotice_.clear();
+    remotePending_.clear();
+    layoutDirty_ = true;
+}
+
+void Workbench::OpenRemoteDialog(std::wstring target) {
     if (remoteOpen_) return;
     if (paletteOpen_) ClosePalette();
     remoteOpen_ = true;
     remoteError_.clear();
-    remoteTarget_.SetText(L"");
+    remoteTarget_.SetText(std::move(target));
     remotePassword_.SetText(L"");
     FocusRemoteInput(0);
     layoutDirty_ = true;
@@ -1551,6 +1583,8 @@ void Workbench::SubmitRemoteDialog() {
     const std::wstring password = remotePassword_.Text();
     remotePending_ = target;
     remoteNotice_.clear();
+    remoteFailureTarget_.clear();
+    remoteFailureReason_.clear();
     CloseRemoteDialog();
     remoteConnect_(hostPort, port, user, password);
 }
@@ -1826,6 +1860,7 @@ void Workbench::Move(xgui::Point point) {
         else if (row->type == PanelRow::Path) text = row->path;
         else if (row->type == PanelRow::FavAdd) text = L"将当前文件夹添加到收藏夹";
         else if (row->type == PanelRow::RemoteNew) text = L"新建 SFTP 连接";
+        else if (row->type == PanelRow::RemoteRetry) text = row->text + L"；点击重新连接";
         UpdateTooltip(L"panel-row-" + key, row->rect, std::move(text), row->rect.x < bounds_.w * .5f ? 2 : 3);
     } else if (!split) {
         ClearTooltip();
@@ -2602,6 +2637,8 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
     Color fg = row.type == PanelRow::Info ? secondary : primary;
     if (row.git != GitStatus::None) fg = GitStatusColor(row.git, dark_, fg);
     if (row.accent) fg = accent;
+    if (row.type == PanelRow::RemoteRetry)
+        fg = Color::Hex(dark_ ? 0xFFFF9B94 : 0xFFC42B1C);
     if (!row.enabled) fg = disabled;
     const bool action = row.type == PanelRow::Action;
     const bool folder = row.type == PanelRow::Path || row.type == PanelRow::Favorite;
