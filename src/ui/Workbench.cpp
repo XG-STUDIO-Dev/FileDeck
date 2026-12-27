@@ -2319,8 +2319,14 @@ void Workbench::Paint(Renderer& renderer) {
     PaintCaption(renderer);
     PaintTopBar(renderer);
     const auto rail = Color::Hex(dark_ ? 0xFF202124 : 0xFFF4F5F8);
-    if (leftShown_) draw_.FillRect(leftRect_, rail);
-    if (rightShown_) draw_.FillRect(rightRect_, rail);
+    if (leftShown_) {
+        draw_.FillRect(leftRect_, rail);
+        draw_.FillRect({leftRect_.R() - 1.f, leftRect_.y, 1.f, leftRect_.h}, line);
+    }
+    if (rightShown_) {
+        draw_.FillRect(rightRect_, rail);
+        draw_.FillRect({rightRect_.x, rightRect_.y, 1.f, rightRect_.h}, line);
+    }
     if (bottomShown_) {
         draw_.FillRect(bottomRect_, card);
         draw_.FillRect({bottomRect_.x, bottomRect_.y, bottomRect_.w, kSectionH}, rail);
@@ -2370,6 +2376,10 @@ void Workbench::PaintCaption(Renderer& renderer) {
     const auto hoverBg = theme_.ColorOf("item.hover", Color{});
     const auto fg = theme_.ColorOf("text.secondary", Color{});
     draw_.FillRect(captionRect_, bg);
+    draw_.FillRect({captionRect_.x, captionRect_.B() - 1.f, captionRect_.w, 1.f},
+                   theme_.ColorOf("stroke.subtle", Color{}));
+    draw_.FillRect({captionRect_.R() - 138.f, captionRect_.y + 5.f, 1.f, captionRect_.h - 10.f},
+                   theme_.ColorOf("stroke.subtle", Color{}).WithAlpha(.72f));
 
     if (logoBmpRenderer_ != &renderer) {
         logoBmp_ = renderer.AddImagePixels(filedeck::kLogoBgra, 64, 64);
@@ -2414,10 +2424,17 @@ void Workbench::PaintCaption(Renderer& renderer) {
 
 void Workbench::PaintTopBar(Renderer& renderer) {
     const auto card = theme_.ColorOf("surface.card", Color{});
+    const auto base = theme_.ColorOf("surface.base", Color{});
     const auto line = theme_.ColorOf("stroke.subtle", Color{});
     draw_.FillRect(topRect_, card);
     draw_.FillRect({topRect_.x, topRect_.B() - 1, topRect_.w, 1}, line);
     draw_.FillRect({topRect_.x + 265, topRect_.y + 10, 1, 20}, line);
+    if (!btnNew_.Bounds().Empty()) {
+        const Rect actions{btnNew_.Bounds().x - 6.f, topRect_.y + 4.f,
+                           btnDelete_.Bounds().R() - btnNew_.Bounds().x + 12.f, 32.f};
+        draw_.FillRound(actions, 7.f, base);
+        draw_.StrokeRound(actions, 7.f, 1.f, line.WithAlpha(.7f));
+    }
     for (auto* control : topButtons_) control->Paint(renderer, draw_, control->Style());
 }
 
@@ -2477,10 +2494,12 @@ void Workbench::PaintFileTabs(Renderer& renderer) {
         const bool active = static_cast<int>(i) == static_cast<int>(activeFile_);
         const Rect tabFace{r.x, fileTabBarRect_.y, r.w, fileTabBarRect_.h};
         if (active) {
-            draw_.FillRect(tabFace, activeBg);
-            draw_.FillRect({r.x, tabFace.y, r.w, 2}, accent);
-        } else if (hotFileTab_ == static_cast<int>(i)) draw_.FillRect(tabFace, hoverBg);
-        draw_.FillRect({r.R(), tabFace.y, 1, tabFace.h}, line);
+            draw_.FillRound({r.x, r.y, r.w, r.h}, 6.f, activeBg);
+            draw_.FillRound({r.x + 1.f, r.y, r.w - 2.f, 2.f}, 1.f, accent);
+        } else if (hotFileTab_ == static_cast<int>(i)) {
+            draw_.FillRound({r.x, r.y, r.w, r.h}, 6.f, hoverBg);
+        }
+        draw_.FillRect({r.R(), tabFace.y + 5.f, 1, tabFace.h - 10.f}, line);
         const auto folder = Color::Hex(dark_ ? 0xFFFFCB68 : 0xFFD68B17);
         draw_.FillRect({r.x + 10, r.CY() - 5, 6, 3}, folder);
         draw_.FillRect({r.x + 10, r.CY() - 3, 14, 9}, folder);
@@ -2502,8 +2521,11 @@ void Workbench::PaintFileTabs(Renderer& renderer) {
         closeSpec.family = spec.family;
         closeSpec.size = 13;
         closeSpec.align = 1;
+        if (hotFileTab_ == static_cast<int>(i))
+            draw_.FillRound(geom.closes[i], 4.f, hoverBg);
         draw_.Text(renderer.AddText(L"\u00d7", closeSpec, 18), geom.closes[i],
-                   theme_.ColorOf("text.tertiary", Color{}));
+                   hotFileTab_ == static_cast<int>(i) ? theme_.ColorOf("text.primary", Color{})
+                                                      : theme_.ColorOf("text.tertiary", Color{}));
     }
     TextSpec plusSpec;
     plusSpec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
@@ -2515,14 +2537,15 @@ void Workbench::PaintFileTabs(Renderer& renderer) {
 void Workbench::PaintTerminal(Renderer& renderer) {
     if (terminalRect_.Empty()) return;
     ActiveTerm().Paint(renderer, draw_);
+    draw_.StrokeRound(terminalRect_, 4.f, 1.f, theme_.ColorOf("stroke.subtle", Color{}).WithAlpha(.8f));
     const auto geom = ComputeTermTabs();
     const auto activeBg = theme_.ColorOf("surface.base", Color{});
     const auto hoverBg = theme_.ColorOf("item.hover", Color{});
     for (size_t i = 0; i < geom.tabs.size(); ++i) {
         const auto& r = geom.tabs[i];
         const bool active = static_cast<int>(i) == static_cast<int>(activeTerm_);
-        if (active) draw_.FillRound(r, 4, activeBg);
-        else if (hotTermTab_ == static_cast<int>(i)) draw_.FillRound(r, 4, hoverBg);
+        if (active) draw_.FillRound(r, 5, activeBg);
+        else if (hotTermTab_ == static_cast<int>(i)) draw_.FillRound(r, 5, hoverBg);
         if (active) draw_.FillRect({r.x, r.B() + 1, r.w, 2}, Color::Hex(dark_ ? 0xFF63B5FF : 0xFF166AC6));
         TextSpec spec;
         spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
@@ -2535,8 +2558,11 @@ void Workbench::PaintTerminal(Renderer& renderer) {
         closeSpec.family = spec.family;
         closeSpec.size = 12;
         closeSpec.align = 1;
+        if (hotTermTab_ == static_cast<int>(i))
+            draw_.FillRound(geom.closes[i], 4.f, hoverBg);
         draw_.Text(renderer.AddText(L"\u00d7", closeSpec, 17), geom.closes[i],
-                   theme_.ColorOf("text.tertiary", Color{}));
+                   hotTermTab_ == static_cast<int>(i) ? theme_.ColorOf("text.primary", Color{})
+                                                      : theme_.ColorOf("text.tertiary", Color{}));
     }
     if (!geom.plus.Empty()) {
         TextSpec plusSpec;
@@ -2604,7 +2630,11 @@ void Workbench::PaintSectionTitle(Renderer& renderer, const PanelSection& sectio
     const auto color = theme_.ColorOf("text.primary", Color{});
     const auto& header = section.header;
     draw_.FillRect({header.x - 6, header.y, header.w + 12, header.h},
-                   Color::Hex(dark_ ? 0xFF2B2D31 : 0xFFE8EBF1));
+                   Color::Hex(dark_ ? 0xFF292B2F : 0xFFE9ECF2));
+    draw_.FillRect({header.x - 6, header.y, 3.f, header.h},
+                   theme_.ColorOf("surface.accent", Color{}).WithAlpha(.72f));
+    draw_.FillRect({header.x - 6, header.B() - 1.f, header.w + 12, 1.f},
+                   theme_.ColorOf("stroke.subtle", Color{}).WithAlpha(.65f));
     const auto id = renderer.AddText(section.title, spec, std::max(1.f, section.header.w - 38));
     draw_.Text(id, {header.x + 8, header.y + 5, std::max(1.f, header.w - 38), 18}, color);
 }
@@ -2632,8 +2662,11 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
         draw_.Line({x - 4, y + 4}, {x + 4, y - 4}, 1.2f, hot ? primary : secondary);
         return;
     }
-    if (hot) draw_.FillRound({row.rect.x, row.rect.y + 1, row.rect.w, row.rect.h - 2}, 4, pressed ? line : hover);
-    if (row.strong) draw_.FillRound({row.rect.x, row.rect.y + 1, row.rect.w, row.rect.h - 2}, 4, accent.WithAlpha(.12f));
+    if (hot) draw_.FillRound({row.rect.x, row.rect.y + 1, row.rect.w, row.rect.h - 2}, 5, pressed ? line : hover);
+    if (row.strong) {
+        draw_.FillRound({row.rect.x, row.rect.y + 1, row.rect.w, row.rect.h - 2}, 5, accent.WithAlpha(.15f));
+        draw_.FillRound({row.rect.x + 3.f, row.rect.y + 6.f, 3.f, row.rect.h - 12.f}, 1.5f, accent);
+    }
     Color fg = row.type == PanelRow::Info ? secondary : primary;
     if (row.git != GitStatus::None) fg = GitStatusColor(row.git, dark_, fg);
     if (row.accent) fg = accent;
@@ -2659,20 +2692,27 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
         indent = 30;
     }
     const bool showShortcut = row.rect.w >= 182;
-    const float trailW = row.trailing.empty() ? 0.f : action ? (showShortcut ? 68.f : 0.f) : 24.f;
+    const bool trailingButton = row.type == PanelRow::Favorite || row.type == PanelRow::RemoteConn ||
+                                row.type == PanelRow::RemoteRetry;
+    const float trailW = row.trailing.empty() ? 0.f :
+                         action ? (showShortcut ? 68.f : 0.f) :
+                         trailingButton ? (row.type == PanelRow::RemoteRetry ? 50.f : 24.f) : 24.f;
     const float textW = std::max(1.f, row.rect.w - indent - 8 - trailW);
     const auto id = renderer.AddText(row.text, spec, textW);
     draw_.Text(id, {row.rect.x + indent, row.rect.y + 3, textW, 19}, fg);
     if (trailW > 0) {
         const bool removeButton = row.type == PanelRow::Favorite || row.type == PanelRow::RemoteConn;
+        const bool trailHot = trailingButton && hot && mouse_.x >= row.rect.R() - trailW;
         Color trailColor = tertiary;
-        if (removeButton && hot && mouse_.x >= row.rect.R() - 24) trailColor = accent;
+        if (trailHot) trailColor = row.type == PanelRow::RemoteRetry
+            ? Color::Hex(dark_ ? 0xFFFF9B94 : 0xFFC42B1C) : accent;
         if (row.type == PanelRow::Action || row.type == PanelRow::Favorite) spec.size = 11;
         spec.align = 2;
-        const float tw = removeButton ? 22.f : 78.f;
+        const float tw = row.type == PanelRow::RemoteRetry ? 42.f : removeButton ? 22.f : 78.f;
         const auto tid = renderer.AddText(row.trailing, spec, tw);
-        if (removeButton && hot && mouse_.x >= row.rect.R() - 24)
-            draw_.FillRound({row.rect.R() - 24, row.rect.y + 2, 22, row.rect.h - 4}, 4, hover);
+        if (trailHot)
+            draw_.FillRound({row.rect.R() - trailW + 2.f, row.rect.y + 2, trailW - 4.f, row.rect.h - 4},
+                            4, hover);
         draw_.Text(tid, {row.rect.R() - 8 - tw, row.rect.y + (removeButton ? 4.f : 5.f), tw, 18}, trailColor);
     }
 }
@@ -2694,6 +2734,7 @@ void Workbench::PaintRemoteDialog(Renderer& renderer) {
     title.weight = 600;
     const auto tid = renderer.AddText(L"新建 SFTP 连接", title, remoteDialogRect_.w - 32);
     draw_.Text(tid, {remoteDialogRect_.x + 16, remoteDialogRect_.y + 14, remoteDialogRect_.w - 32, 22}, primary);
+    draw_.FillRect({remoteDialogRect_.x + 16, remoteDialogRect_.y + 40, remoteDialogRect_.w - 32, 1}, line);
     TextSpec label;
     label.family = family;
     label.size = 11;
@@ -2710,7 +2751,7 @@ void Workbench::PaintRemoteDialog(Renderer& renderer) {
     const std::wstring tip = remoteError_.empty() ? L"Tab 切换字段   Enter 连接   Esc 取消" : remoteError_;
     const auto fid = renderer.AddText(tip, foot, remoteDialogRect_.w - 32);
     draw_.Text(fid, {remoteDialogRect_.x + 16, remoteDialogRect_.B() - 28, remoteDialogRect_.w - 32, 18},
-               remoteError_.empty() ? tertiary : accent);
+               remoteError_.empty() ? tertiary : Color::Hex(dark_ ? 0xFFFF9B94 : 0xFFC42B1C));
 }
 
 void Workbench::PaintSplitter(Renderer&, int kind, const xgui::Rect& rect) {
@@ -2744,6 +2785,7 @@ void Workbench::PaintPalette(Renderer& renderer) {
     draw_.StrokeRound(paletteRect_, 8, 1, line);
     paletteInput_.Paint(renderer, draw_, paletteInput_.Style());
     const float listY = paletteRect_.y + 54.f;
+    draw_.FillRect({paletteRect_.x + 12, paletteRect_.y + 49, paletteRect_.w - 24, 1}, line);
     const int shown = std::clamp(static_cast<int>(paletteItems_.size()), 1, kPaletteRows);
     const int scroll = std::max(0, paletteActive_ - (shown - 1));
     const std::wstring family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
@@ -2773,6 +2815,7 @@ void Workbench::PaintPalette(Renderer& renderer) {
         }
     }
     draw_.PopClip();
+    draw_.FillRect({paletteRect_.x + 12, paletteRect_.B() - 32, paletteRect_.w - 24, 1}, line);
     TextSpec foot;
     foot.family = family;
     foot.size = 11;
@@ -2799,6 +2842,7 @@ void Workbench::PaintSettings(Renderer& renderer) {
     title.weight = 600;
     const auto titleId = renderer.AddText(L"设置", title, settingsRect_.w - 48);
     draw_.Text(titleId, {settingsRect_.x + 24, settingsRect_.y + 20, settingsRect_.w - 48, 24}, primary);
+    draw_.FillRect({settingsRect_.x + 24, settingsRect_.y + 54, settingsRect_.w - 48, 1}, line);
 
     TextSpec label;
     label.family = family;
@@ -2816,6 +2860,7 @@ void Workbench::PaintSettings(Renderer& renderer) {
 
     const auto gitId = renderer.AddText(L"Git", label, settingsRect_.w - 48);
     draw_.Text(gitId, {settingsRect_.x + 24, settingsRect_.y + 150, settingsRect_.w - 48, 18}, primary);
+    draw_.FillRect({settingsRect_.x + 24, settingsRect_.y + 178, settingsRect_.w - 48, 1}, line.WithAlpha(.7f));
     settingsSystem_.Paint(renderer, draw_, settingsSystem_.Style());
     settingsLight_.Paint(renderer, draw_, settingsLight_.Style());
     settingsDark_.Paint(renderer, draw_, settingsDark_.Style());

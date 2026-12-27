@@ -1445,10 +1445,15 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
         const float y = std::round(grid ? rowY + 10.f : box.CY() - iconSize / 2);
         const Rect highlight{box.x + 4, rowY + 2, box.w - 8, box.h - 4};
         if (RowHighlighted(i)) {
-            dl.FillRound(highlight, 4, accent.WithAlpha(dark_ ? .23f : .12f));
-            if (grid) dl.StrokeRound(highlight, 4, 1, accent.WithAlpha(.65f));
+            dl.FillRound(highlight, 5, accent.WithAlpha(dark_ ? .28f : .16f));
+            if (grid) dl.StrokeRound(highlight, 5, 1, accent.WithAlpha(.72f));
             else dl.FillRound({box.x + 5, rowY + 8, 3, box.h - 16}, 1.5f, accent);
-        } else if (i == hot && !marquee_) dl.FillRound(highlight, 4, theme_.ColorOf("item.hover", Color{}));
+        } else if (i == hot && !marquee_) {
+            dl.FillRound(highlight, 5, theme_.ColorOf("item.hover", Color{}));
+        } else if (!grid) {
+            dl.FillRect({box.x + 14, box.B() - 1, box.w - 28, 1},
+                        theme_.ColorOf("stroke.subtle", Color{}).WithAlpha(.42f));
+        }
         const auto& row = *visible_[i];
         const GitStatus git = current_ && !computer
             ? GitStatusForPath((std::filesystem::path(current_->path) / row.name).wstring())
@@ -1575,6 +1580,33 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
     }
     for (const float y : {navY + 44, area.B() - 30}) out.FillRect({x0, y, w, 1}, line);
     if (viewMode_ == ViewMode::Details) out.FillRect({x0, navY + 75, w, 1}, line);
+    const bool error = current_ && current_->complete && current_->error;
+    const bool noRows = !list_->ItemCount();
+    if (error || noRows) {
+        const Rect stateCard{scroll_.Bounds().x + 18.f, scroll_.Bounds().y + 24.f,
+                             std::max(1.f, scroll_.Bounds().w - 36.f), 150.f};
+        out.FillRound(stateCard, 10.f, base);
+        out.StrokeRound(stateCard, 10.f, 1.f, line.WithAlpha(.8f));
+        const auto accent = theme_.ColorOf("surface.accent", Color{});
+        out.FillRound({stateCard.x + 1.f, stateCard.y + 1.f, std::max(1.f, stateCard.w - 2.f), 3.f},
+                      2.f, accent.WithAlpha(.72f));
+    }
+    if (!back_.Bounds().Empty() && !refresh_.Bounds().Empty()) {
+        const Rect navGroup = Rect::LTRB(back_.Bounds().x - 4.f, back_.Bounds().y - 2.f,
+                                         refresh_.Bounds().R() + 4.f, back_.Bounds().B() + 2.f);
+        out.FillRound(navGroup, 8.f, card);
+        out.StrokeRound(navGroup, 8.f, 1.f, line.WithAlpha(.75f));
+    }
+    if (viewMode_ == ViewMode::Details) {
+        const Button* activeSort = sortColumn_ == SortColumn::Name ? &sortName_ :
+                                   sortColumn_ == SortColumn::Type ? &sortType_ :
+                                   sortColumn_ == SortColumn::Modified ? &sortTime_ : &sortSize_;
+        if (!activeSort->Bounds().Empty())
+            out.FillRound(activeSort->Bounds().Inflate(-1.f), 5.f,
+                          theme_.ColorOf("surface.accent", Color{}).WithAlpha(dark_ ? .22f : .11f));
+    }
+    DrawIcons(renderer, out);
+    if (IsVisible(&scroll_)) scroll_.Paint(renderer, out, scroll_.Style());
     for (auto* control : controls_) {
         if (control != &scroll_ && IsVisible(control)) control->Paint(renderer, out, control->Style());
     }
@@ -1583,6 +1615,8 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
         const auto primary = theme_.ColorOf("text.primary", text);
         const auto drawMode = [&](Button& button, ViewMode mode) {
             const bool active = viewMode_ == mode;
+            if (!active && button.HasState(ControlState::Hovered))
+                out.FillRound(button.Bounds().Inflate(-2.f), 5.f, theme_.ColorOf("item.hover", Color{}));
             const Color color = active ? accent :
                 button.HasState(ControlState::Hovered) ? primary : text;
             DrawViewModeIcon(out, button.Bounds(), mode, color);
@@ -1592,11 +1626,9 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
         drawMode(viewMedium_, ViewMode::MediumIcons);
         drawMode(viewLarge_, ViewMode::LargeIcons);
     }
-    DrawIcons(renderer, out);
-    if (IsVisible(&scroll_)) scroll_.Paint(renderer, out, scroll_.Style());
-    const bool error = current_ && current_->complete && current_->error;
-    const bool noRows = !list_->ItemCount();
     if (error || noRows) {
+        const Rect stateCard{scroll_.Bounds().x + 18.f, scroll_.Bounds().y + 24.f,
+                             std::max(1.f, scroll_.Bounds().w - 36.f), 150.f};
         TextSpec title;
         title.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
         title.size = 15;
@@ -1606,7 +1638,7 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
         detail.size = 12;
         detail.weight = 400;
         detail.ellipsis = true;
-        const float titleY = scroll_.Bounds().y + 42.f;
+        const float titleY = stateCard.y + 22.f;
         std::wstring titleText;
         std::wstring detailText;
         if (!current_) {
@@ -1629,8 +1661,9 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
         }
         const auto titleId = renderer.AddText(titleText, title, std::max(1.f, scroll_.Bounds().w - 48.f));
         const auto detailId = renderer.AddText(detailText, detail, std::max(1.f, scroll_.Bounds().w - 48.f));
-        out.Text(titleId, {scroll_.Bounds().x + 24.f, titleY, scroll_.Bounds().w - 48.f, 24}, text);
-        out.Text(detailId, {scroll_.Bounds().x + 24.f, titleY + 27.f, scroll_.Bounds().w - 48.f, 20},
+        out.Text(titleId, {stateCard.x + 18.f, titleY, stateCard.w - 36.f, 24},
+                theme_.ColorOf("text.primary", text));
+        out.Text(detailId, {stateCard.x + 18.f, titleY + 27.f, stateCard.w - 36.f, 20},
                 theme_.ColorOf("text.tertiary", text));
     }
     if (IsVisible(&rename_)) rename_.Paint(renderer, out, rename_.Style());
@@ -1652,9 +1685,6 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
     else {
         if (IsRemotePath(current_->path)) status += L"    SFTP 只读浏览";
         else if (!current_->watching && !AtComputer()) status += L"    Watch 服务不可用";
-        if (!list_->ItemCount())
-            write(!filter_.Text().empty() ? L"没有匹配项" : AtComputer() ? L"未找到驱动器" : L"此文件夹为空",
-                  x0 + 24, scroll_.Bounds().y + 12);
     }
     if (const int count = SelectedCount()) status += L"    已选择 " + std::to_wstring(count) + L" 项";
     if (!operationStatus_.empty()) status += L"    " + operationStatus_;
@@ -1663,9 +1693,11 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
         const auto watchLabel = renderer.AddText(L"Watch 服务已开启", label);
         const float width = renderer.TextBounds(watchLabel).w;
         const float x = area.R() - 18 - width;
+        out.FillRound({x - 22.f, y0 + h - 27.f, width + 30.f, 24.f}, 6.f,
+                      theme_.ColorOf("surface.accent", Color{}).WithAlpha(dark_ ? .18f : .10f));
         out.Circle({x - 10, y0 + h - 15}, 3, theme_.ColorOf("surface.accent", Color{}));
         out.Text(watchLabel, {x, y0 + h - 23, width, 20}, text);
-        statusRight = x - 24;
+        statusRight = x - 30;
     }
     out.PushClip({x0, y0 + h - 30, std::max(0.f, statusRight - x0), 30});
     write(status, x0 + 18, y0 + h - 23);
