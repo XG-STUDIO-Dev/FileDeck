@@ -271,7 +271,8 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
         {"file.cut", L"剪切", 0xE8C6, shortcut::Ctrl | 'X',
             [this] { return CanOperate() && !focused_ && !selection_.empty(); }, [this] { CopySelection(true); }},
         {"file.paste", L"粘贴", 0xE77F, shortcut::Ctrl | 'V',
-            [this] { return CanOperate() && !focused_ && HasClipboardFiles(); }, [this] { PasteClipboard(); }},
+            [this] { return CanOperate() && !focused_ && clipboardHooks_.has && clipboardHooks_.has(); },
+            [this] { PasteClipboard(); }},
         {"file.rename", L"重命名", 0xE70F, VK_F2,
             [this] { return selection_.size() == 1 && CanOperate(); }, [this] { BeginRename(); }},
         {"file.delete", L"删除", 0xE74D, VK_DELETE,
@@ -806,7 +807,7 @@ void FileView::CopySelection(bool move) {
     paths.reserve(selection_.size());
     for (const auto& row : SelectedRows())
         paths.push_back((std::filesystem::path(current_->path) / row->name).lexically_normal().native());
-    if (!SetClipboardFiles(paths, move)) {
+    if (!clipboardHooks_.set || !clipboardHooks_.set(paths, move)) {
         operationStatus_ = move ? L"无法剪切所选项目" : L"无法复制所选项目";
     } else {
         operationStatus_ = (move ? L"已剪切 " : L"已复制 ") + std::to_wstring(paths.size()) + L" 个项目";
@@ -817,7 +818,7 @@ void FileView::CopySelection(bool move) {
 void FileView::PasteClipboard() {
     if (!CanOperate()) return;
     ClipboardFiles clipboard;
-    if (!ReadClipboardFiles(clipboard)) {
+    if (!clipboardHooks_.read || !clipboardHooks_.read(clipboard)) {
         operationStatus_ = L"剪贴板中没有文件";
         layoutDirty_ = true;
         return;
@@ -1058,6 +1059,12 @@ void FileView::SetDark(bool dark) {
     theme_.SetDark(dark);
     dark_ = dark;
     layoutDirty_ = true;
+}
+
+void FileView::SetClipboardHooks(ClipboardHooks hooks) {
+    if (hooks.set) clipboardHooks_.set = std::move(hooks.set);
+    if (hooks.read) clipboardHooks_.read = std::move(hooks.read);
+    if (hooks.has) clipboardHooks_.has = std::move(hooks.has);
 }
 
 Row FileView::Selected() const {

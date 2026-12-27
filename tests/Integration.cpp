@@ -521,6 +521,61 @@ void TestEditing() {
     popups.Key(VK_RETURN);
     finish({}, L"操作已取消");
     Check(opened == std::vector<std::wstring>{path}, "reconcile possible partial success without watcher");
+
+    ClipboardFiles clipboard;
+    bool clipboardAvailable = false;
+    std::vector<FileOperationRequest> transferRequests;
+    FileView transferView([](std::wstring) {}, {}, [&](FileOperationRequest request) {
+        transferRequests.push_back(std::move(request));
+    });
+    transferView.SetClipboardHooks({
+        [&](const std::vector<std::wstring>& paths, bool move) {
+            clipboard = {paths, move};
+            clipboardAvailable = true;
+            return true;
+        },
+        [&](ClipboardFiles& files) {
+            if (!clipboardAvailable) return false;
+            files = clipboard;
+            return true;
+        },
+        [&] { return clipboardAvailable; },
+    });
+    auto transferListing = std::make_shared<Listing>();
+    transferListing->path = path;
+    transferListing->complete = transferListing->watching = true;
+    transferListing->rows.push_back(std::make_shared<Entry>(L"alpha.txt", 7, false));
+    transferListing->rows.push_back(std::make_shared<Entry>(L"beta.txt", 6, false));
+    transferListing->rows.push_back(std::make_shared<Entry>(L"assets", 0, true));
+    transferView.Show(transferListing);
+    transferView.Draw(renderer, renderer.ClientRect());
+    auto transferRow = [](int index) { return xgui::Point{80, 125.f + index * 36}; };
+    transferView.Press(transferRow(1), false);
+    transferView.Release(transferRow(1));
+    transferView.Press(transferRow(2), false, shortcut::Ctrl);
+    transferView.Release(transferRow(2));
+    Check(transferView.SelectedCount() == 2, "select multiple files for transfer");
+    Check(transferView.KeyDown('C', shortcut::Ctrl), "copy shortcut accepted");
+    Check(clipboard.paths == std::vector<std::wstring>{path + L"\\alpha.txt", path + L"\\beta.txt"},
+          "copy shortcut writes multiple file paths");
+    Check(!clipboard.move, "copy shortcut keeps copy effect");
+    Check(transferView.KeyDown('V', shortcut::Ctrl) && transferRequests.size() == 1 &&
+          transferRequests.front().kind == Copy && transferRequests.front().directory == path &&
+          transferRequests.front().sources == clipboard.paths, "paste shortcut creates copy request");
+    auto copied = std::move(transferRequests.front());
+    transferRequests.clear();
+    transferView.OperationFinished({std::move(copied), {}});
+    Check(transferView.KeyDown('X', shortcut::Ctrl) && clipboard.move, "cut shortcut marks clipboard move");
+    Check(transferView.KeyDown('V', shortcut::Ctrl) && transferRequests.size() == 1 &&
+          transferRequests.front().kind == Move && transferRequests.front().sources == clipboard.paths,
+          "paste shortcut creates move request");
+    transferView.OperationFinished({std::move(transferRequests.front()), {}});
+    transferRequests.clear();
+    Check(transferView.KeyDown('F', shortcut::Ctrl) && transferView.FocusedInput() &&
+          !transferView.ActionEnabled("file.copy") && !transferView.ActionEnabled("file.cut") &&
+          !transferView.ActionEnabled("file.paste"), "text input disables file transfer actions");
+    transferView.Blur();
+
     popups.CloseAll();
     popups.Attach(nullptr, {});
 }

@@ -27,6 +27,7 @@
   - “操作”菜单增加复制、剪切、粘贴入口。
 - `tests/Integration.cpp`
   - `core.operations` 增加复制文件和移动文件的后台队列测试。
+  - `ui.operations` 增加离屏验证：多选复制、剪切、粘贴请求和输入框焦点下的文件操作禁用。
 - `PLAN.md`
   - 当前状态增加本地复制、剪切、粘贴功能。
   - 更新本轮测试波动记录。
@@ -40,7 +41,7 @@
 - `cmake --build .build --config Release --parallel 2`
   - 通过，生成 `.build/Release/FileDeck.exe`、`FileDeckTests.exe` 和 `filedeck-sidecar.exe`。
 - `ctest --test-dir .build -C Release --output-on-failure`
-  - 首轮 18/19 通过，`core.remote` 出现一次环境波动失败；当轮 `remote.sidecar` 通过。
+  - 首轮 18/19 通过，`core.remote` 出现一次环境波动失败；单独重跑通过，随后完整相关测试通过。
 - `ctest --test-dir .build -C Release -R "core.remote" --output-on-failure`
   - 通过。
 - `cmake --install .build --config Release --prefix .build/package`
@@ -60,7 +61,7 @@
 
 1. 新会话首条指令执行：`阅读 HANDOFF.md 继续执行`，随后读取 `HANDOFF.md`、`src/main/FileOperations.*`、`src/ui/FileView.*` 和 `tests/Integration.cpp`。
 2. 检查 `git status --short --branch`，确认交接提交后工作区状态。
-3. 运行 `.build/package/FileDeck.exe` 做人工验收，重点验证本地多选复制、剪切、粘贴、同名冲突、目录粘贴、撤销，以及文本输入框中的 Ctrl+C/Ctrl+V。
+3. 继续使用离屏渲染和自动化测试覆盖本地多选复制、剪切、粘贴、同名冲突、目录粘贴、撤销，以及文本输入框焦点行为；禁止启动可见的 `.build/package/FileDeck.exe` 窗口。
 
 ## 5. 关键约束与已排雷结论
 
