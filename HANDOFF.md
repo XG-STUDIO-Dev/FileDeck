@@ -1,76 +1,70 @@
-# FileDeck 会话交接
+# XG STUDIO Anvil FileDeck 会话交接
 
-## 1. 当前总目标与验收标准
+交接日期：2026-12-27 · 本地分支：`main` · 最新功能提交：`c41d185`
 
-继续完善 XG STUDIO Anvil FileDeck，使其成为可在 Windows 上使用的 IDE 样式文件工作台；当前功能轮次的验收标准是：本地文件复制、剪切、粘贴支持多选、后台执行、系统冲突处理和撤销，快捷键与菜单可用，Release 构建、测试和安装包生成通过。
+当前已完成本地地址栏的“此电脑”导航、Shell 关联图标和目录监听状态文案。后续优先级见 [PLAN.md](PLAN.md)，开发与验收约束见 [AGENTS.md](AGENTS.md)。
 
-## 2. 已完成改动清单
+## 从哪里继续
 
-- `src/main/FileOperations.h`
-  - `FileOperationKind` 增加 `Copy`、`Move`。
-  - `FileOperationRequest` 增加绝对源路径列表 `sources`。
-  - 增加 `ClipboardFiles`、`SetClipboardFiles`、`ReadClipboardFiles`、`HasClipboardFiles`。
-- `src/main/FileOperations.cpp`
-  - `ShellOperation` 使用 `IFileOperation::CopyItem` 和 `MoveItem`。
-  - `OperationSink` 接收复制/移动结果。
-  - 加入 `CF_HDROP` 和 `Preferred DropEffect` 剪贴板读写。
-  - 复制/移动仍通过 `FileOperationQueue` 的后台 STA 线程执行。
-- `src/ui/FileView.h`
-  - 增加 `CopySelection`、`PasteClipboard` 私有操作。
-- `src/ui/FileView.cpp`
-  - `ActionRegistry` 增加 `file.copy`、`file.cut`、`file.paste`。
-  - 接入 `Ctrl+C`、`Ctrl+X`、`Ctrl+V`、文件菜单、工具菜单和命令面板。
-  - 文本输入框获得焦点时不拦截复制、剪切、粘贴快捷键。
-  - 粘贴后按监听状态刷新目录；无目录监听时主动重新枚举。
-  - 远程 SFTP 路径保持只读。
-- `src/ui/Workbench.cpp`
-  - “操作”菜单增加复制、剪切、粘贴入口。
-- `tests/Integration.cpp`
-  - `core.operations` 增加多源文件、目录及嵌套文件的后台复制测试，以及移动文件测试。
-  - `ui.operations` 增加离屏验证：多选复制、剪切、粘贴请求和输入框焦点下的文件操作禁用。
-- `PLAN.md`
-  - 当前状态增加本地复制、剪切、粘贴功能。
-  - 更新本轮测试波动记录。
-- 之前的提交 `8e3902e`
-  - 修正 `src/sidecar/server_test.go` 的 SFTP 流测试时序。
-- 当前功能提交 `0d89b9c`
-  - `添加本地文件复制剪切粘贴`。
+1. 在仓库根目录检查 `git status --short --branch` 和 `git log -5 --oneline`，确认本次交接后是否又有改动。
+2. 复核本轮功能时使用 `.build/Release`。现有 `.build/package/FileDeck.exe` 早于 `c41d185`，打包验收前先重新执行安装命令。
+3. 若没有新的功能指令，建议先补验“此电脑”在未就绪设备、窄窗口和高 DPI 下的表现，再按计划推进 P1 的操作反馈和错误恢复。
 
-## 3. 已运行验证与真实结果
+## 本轮行为与代码入口
 
-- `cmake --build .build --config Release --parallel 2`
-  - 通过，生成 `.build/Release/FileDeck.exe`、`FileDeckTests.exe` 和 `filedeck-sidecar.exe`。
-- `ctest --test-dir .build -C Release --output-on-failure`
-  - 首轮 18/19 通过，`core.remote` 出现一次环境波动失败；单独重跑通过，随后完整相关测试通过。
-- `ctest --test-dir .build -C Release -R "core.remote" --output-on-failure`
-  - 通过。
-- `cmake --install .build --config Release --prefix .build/package`
-  - 通过，已更新 `.build/package/`。
-- 包内 10 个文件已逐个与 `.build/Release/` 对比 SHA-256，全部一致：
-  - `FileDeck.exe`
-  - `filedeck-sidecar.exe`
-  - 8 个 VC 运行库 DLL
-- `git diff --check`
-  - 通过。
-- 当前已知限制：
-  - 尚未做全新环境下的人工启动验收。
-  - 尚未实测高 DPI、Windows Server 2025、10 万项目目录性能。
-  - SFTP 仍使用 `ssh.InsecureIgnoreHostKey()`，主机指纹校验尚未接入。
+### `c41d185` · 地址栏与独立的“此电脑”页面
 
-## 4. 未完成事项与下一步第一条指令
+用户确认的入口是本地面包屑：`此电脑 › D:\ › dev`。点击首项，在**当前文件夹标签**中进入驱动器页面；点击 `D:\` 进入盘符根目录。右栏原有的盘符快捷入口保持原样。
 
-1. 新会话首条指令执行：`阅读 HANDOFF.md 继续执行`，随后读取 `HANDOFF.md`、`src/main/FileOperations.*`、`src/ui/FileView.*` 和 `tests/Integration.cpp`。
-2. 检查 `git status --short --branch`，确认交接提交后工作区状态。
-3. 继续使用离屏渲染和自动化测试覆盖本地多选复制、剪切、粘贴、同名冲突、目录粘贴、撤销，以及文本输入框焦点行为；禁止启动可见的 `.build/package/FileDeck.exe` 窗口。
+- `src/main/LocalDirectory.h`、`src/main/LocalDirectory.cpp`：`kComputerPath` 的值是 `filedeck://computer`。`LocalDirectory::Run` 在路径规范化之前分流到 `BrowseComputer`，在 worker 上枚举盘符、读取卷信息并通过 `xgfs::DiskSpace` 查询容量。映射盘跳过容量查询。
+- `Listing` 的驱动器行用真实根路径作为 `Entry::name`，总容量放在 `Entry::size`。`Listing::drives` 用同一根路径索引卷标、类型和剩余空间。构造测试快照时要同时填充这两处。
+- `src/ui/FileView.cpp`：`Visit` 负责面包屑和历史，`SubmitAddress` 处理手输“此电脑”与绝对路径，`DrawIcons` 绘制卷信息和占用条。`CanOperate` 阻止对虚拟位置执行本地文件操作。UNC 共享根和 SFTP 根保留原来的上级导航规则。
+- `src/ui/Workbench.cpp`：标签标题显示“此电脑”。这个虚拟位置不传给 Git、终端工作目录或收藏夹。
 
-## 5. 关键约束与已排雷结论
+**复核路径**：从 `D:\dev` 点击“此电脑” → 后退、前进 → 按卷标筛选 → 双击驱动器 → 在根目录按 `Backspace` 返回 → `F5` 刷新。盘符可替换为当前机器实际存在的驱动器。
 
-- 默认使用中文沟通；修改前先检查目录现状和 `git status`，保留用户已有改动。
-- 继续使用 C++20、现有 XGStudio Core/UI Pro、Win32/Shell 和 Go SFTP sidecar；不要引入 WebView、Electron、Avalonia、.NET UI 壳或 cgo。
-- UI 线程禁止同步目录枚举、Shell 图标查询、文件操作和网络请求；复制/移动必须继续走后台队列。
-- 本地文件操作优先使用 `IFileOperation`，保留系统进度、撤销、冲突处理和提权能力。
-- 远程文件首版保持 SFTP 只读；不要把 sidecar 用于本地目录热路径。
-- 不创建远端仓库、不添加远端、不 push。
-- 不把 `.build/`、构建产物、日志和临时截图加入 Git。
-- 已验证 `IFileOperation::CopyItem`/`MoveItem` 在当前 Windows 环境下可通过 `core.operations`；不要改回同步文件复制。
-- 已验证 SFTP 流测试的失败来自测试发送/接收时序，已在 `8e3902e` 修复；不要重复修改 sidecar 生产逻辑。
+### `9a7c09f` · Windows Shell 关联图标
+
+- `src/main/ShellIcons.h`、`src/main/ShellIcons.cpp`：`ShellIconKey::ForEntry` 为普通文件生成按扩展名和尺寸区分的缓存键。`.txt` 和 `.TXT` 共享同一尺寸的图标。后台 STA 用 `SHGetFileInfoW` 和 `SHGFI_USEFILEATTRIBUTES` 查询关联。
+- 本地文件夹、程序、快捷方式和 `.ico` 等保留按路径获取的图标。SFTP 条目只按类型查询，不向 Shell 传远程路径。
+- `src/ui/FileView.cpp`：`DrawShellIcon` 使用缓存位图；加载中、失败或图集预算耗尽时使用通用占位图标。四种视图均共用这套逻辑。
+
+### `c66db23` · Watch 状态栏
+
+`FileView::Paint` 根据当前目录的 `watching` 状态显示“Watch 服务已开启”或“Watch 服务不可用”，按实测文字宽度为右侧提示留位。该提示仅描述目录变化监听。“此电脑”和 SFTP 页面各自显示驱动器数量或只读状态。
+
+## 验证记录
+
+Release 构建通过。2026-12-27 在 `c41d185` 上复跑了下列筛选命令，**18/18 通过**，包括 `core.remote` 和 `remote.sidecar`。
+
+```powershell
+cmake --build .build --config Release --parallel 2
+ctest --test-dir .build -C Release -R '^(core\.|ui\.|remote\.)' -E '^ui\.terminal-ui$' --output-on-failure
+```
+
+当前构建目录注册了 19 项 FileDeck 测试和 11 项 `XGUI.*` 依赖测试。上面的命令只运行 FileDeck 测试，并跳过会改写系统剪贴板的 `ui.terminal-ui`。该项留待隔离会话运行。默认构建没有生成这 11 个 UI Pro 测试程序。
+
+| 测试 | 已验证内容 |
+| --- | --- |
+| `core.local` | 临时目录枚举与监听、真实驱动器枚举、切回本地目录 |
+| `ui.navigation` | 模拟卷信息、面包屑点击、前进后退、根目录返回、按卷标筛选、操作禁用、宽度 252 和 420 下的首项点击 |
+| `ui.icons` | 同后缀复用、按路径取图、失败缓存、四种视图的 Shell 位图及远程条目 |
+| `ui.offscreen`、`ui.views`、`ui.tabs` | 10 万行虚拟化功能、视图切换、标签隔离 |
+| `core.operations`、`ui.operations` | 多源文件和嵌套目录复制、单文件移动、剪贴板替身及输入框焦点 |
+
+离屏预览在 `.build/`：`computer-breadcrumb.png`、`computer.png`、`icons.png`、`icons-large.png`、`light.png`、`dark.png`。`computer.png` 使用模拟卷信息，实际磁盘容量不能从该图推断。
+
+## 未验证项与已知限制
+
+- **安装包**：本轮未重新安装。下次执行 `cmake --install .build --config Release --prefix .build/package` 后，核对主程序、`filedeck-sidecar.exe` 和 app-local VC 运行库，再做干净环境验收。
+- **兼容性与性能**：高 DPI、Windows Server 2025 上的 Mica、DirectComposition 和字体回落未验证。首屏耗时、真实 10 万项目目录的滚动帧率和内存占用未测量。
+- **磁盘与文件操作**：空读卡器、无介质光驱、断开的映射盘，以及复制、移动的同名冲突和系统撤销仍需专项验收。
+- **SFTP**：首版只读。`src/sidecar/server.go` 使用 `ssh.InsecureIgnoreHostKey()`，尚未校验服务器主机指纹，存在连接到冒充服务器的风险。
+
+此前 `core.remote` 曾单次失败，单独重跑及本轮均通过。Go 端 SFTP 流测试的收发时序已在 `8e3902e` 修正；若再遇到失败，先区分 C++ 端进程握手与 Go 端流测试，保留对应日志。
+
+## 保留的开发约束
+
+- 所有界面验收使用离屏渲染；必须提供 HWND 时只创建隐藏窗口。不要在用户桌面直接启动可见的 `FileDeck.exe`。
+- 目录枚举、Shell 查询、文件操作和网络请求留在后台。复制和移动沿用 `FileOperationQueue`、`IFileOperation`、`CF_HDROP` 与 `Preferred DropEffect`。相关提交：`0d89b9c`、`10e07b8`、`7751fb3`。
+- 每轮按改动范围验证，只暂存本轮文件并本地提交。排除 `.build/`、日志和临时截图，不添加远端、不推送。
