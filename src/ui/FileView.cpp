@@ -475,6 +475,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
 
     list_ = new FileRows;
     scroll_.SetContent(list_);
+    scroll_.SetOnScroll([this] { rowHover_.Finish(); });
     list_->SetRowHeight(36);
     SetDark(false);
 }
@@ -486,6 +487,7 @@ void FileView::AddMenu(std::string_view id, std::vector<std::string_view> comman
 }
 
 void FileView::FillMenu(Menu& menu, const std::vector<std::string_view>& commands) {
+    if (!animations_) menu.SetTiming(0, 0);
     menu.SetCheckGlyph(icons_ ? 0xE73E : 0);
     std::vector<std::function<void()>> items;
     for (const auto command : commands) {
@@ -707,7 +709,7 @@ void FileView::ToolbarInput::Paint(Renderer& renderer, DrawList& draw, const Sty
     ScrollToCaret(renderer);
     offset_ = scrollX_;
     scrollX_ = -offset_;
-    Input::Paint(renderer, draw, style);
+    MotionInput::Paint(renderer, draw, style);
     caretRect_.x -= offset_;
 }
 
@@ -1207,6 +1209,22 @@ void FileView::RevealSelection() {
     scroll_.ScrollTo(std::clamp(scroll_.Offset(), std::min(y, bottom), y));
 }
 
+void FileView::SetAnimations(bool enabled) {
+    if (animations_ == enabled) return;
+    animations_ = enabled;
+    for (auto* control : controls_) ConfigureControlMotion(*control, enabled);
+    ConfigureControlMotion(rename_, enabled);
+    for (auto* input : {&address_, &filter_, &rename_}) input->SetAnimations(enabled);
+    contextMenu_.SetTiming(enabled ? .12f : 0.f, enabled ? .08f : 0.f);
+    deleteDialog_.SetTiming(enabled ? .18f : 0.f, enabled ? .10f : 0.f);
+    if (!enabled) {
+        viewPosition_.Jump(static_cast<float>(viewMode_));
+        rowHover_.Finish();
+        scroll_.Tick(kFinishMotionSeconds);
+    }
+    layoutDirty_ = true;
+}
+
 void FileView::SetDark(bool dark) {
     if (dark) ApplyFluent2Dark(theme_);
     else ApplyFluent2(theme_);
@@ -1251,6 +1269,9 @@ void FileView::SetViewMode(ViewMode mode) {
     if (viewMode_ == mode) return;
     if (marquee_) CancelPointer();
     viewMode_ = mode;
+    viewPosition_.Set(static_cast<float>(mode), animations_ && !bounds_.Empty() ? .16f : 0.f,
+                      curves::decelerateMin);
+    rowHover_.Finish();
     UpdateRowHeight();
     revealSelection_ = true;
     scroll_.ScrollTo(0);
@@ -1265,6 +1286,7 @@ void FileView::UpdateRowHeight() {
 }
 
 void FileView::RebuildRows() {
+    rowHover_.Finish();
     if (marquee_) CancelPointer();
     layoutDirty_ = true;
     const auto selected = Selected();
@@ -1597,12 +1619,14 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl, Rect dirty) {
         const float rowY = box.y;
         const float y = std::round(grid ? rowY + 10.f : box.CY() - iconSize / 2);
         const Rect highlight{box.x + 4, rowY + 2, box.w - 8, box.h - 4};
+        const float opacity = marquee_ ? 0.f : rowHover_.Opacity(i, i == hot);
         if (RowHighlighted(i)) {
             dl.FillRound(highlight, 5, accent.WithAlpha(dark_ ? .28f : .16f));
             if (grid) dl.StrokeRound(highlight, 5, 1, accent.WithAlpha(.72f));
             else dl.FillRound({box.x + 5, rowY + 8, 3, box.h - 16}, 1.5f, accent);
-        } else if (i == hot && !marquee_) {
-            dl.FillRound(highlight, 5, theme_.ColorOf("item.hover", Color{}));
+        } else if (opacity > 0.f) {
+            const auto fill = theme_.ColorOf("item.hover", Color{});
+            dl.FillRound(highlight, 5, fill.WithAlpha(fill.a * opacity));
         } else if (!grid) {
             dl.FillRect({box.x + 14, box.B() - 1, box.w - 28, 1},
                         theme_.ColorOf("stroke.subtle", Color{}).WithAlpha(.42f));
@@ -1748,9 +1772,8 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
                                      viewLarge_.Bounds().R() + 5, viewDetails_.Bounds().B() + 3);
         out.FillRound(group, 7, base);
         out.StrokeRound(group, 7, 1, line);
-        const auto active = viewMode_ == ViewMode::Details ? viewDetails_.Bounds() :
-                            viewMode_ == ViewMode::List ? viewList_.Bounds() :
-                            viewMode_ == ViewMode::MediumIcons ? viewMedium_.Bounds() : viewLarge_.Bounds();
+        auto active = viewDetails_.Bounds();
+        active.x += (viewList_.Bounds().x - active.x) * viewPosition_.Value();
         const auto accent = theme_.ColorOf("surface.accent", Color{});
         out.FillRound(active.Inflate(-2), 5, accent.WithAlpha(dark_ ? .25f : .14f));
     }
@@ -1804,10 +1827,11 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
         const auto primary = theme_.ColorOf("text.primary", text);
         const auto drawMode = [&](Button& button, ViewMode mode) {
             const bool active = viewMode_ == mode;
-            if (!active && button.HasState(ControlState::Hovered))
-                out.FillRound(button.Bounds().Inflate(-2.f), 5.f, theme_.ColorOf("item.hover", Color{}));
-            const Color color = active ? accent :
-                button.HasState(ControlState::Hovered) ? primary : text;
+            if (!active && button.HoverT() > 0.f) {
+                const auto hover = theme_.ColorOf("item.hover", Color{});
+                out.FillRound(button.Bounds().Inflate(-2.f), 5.f, hover.WithAlpha(hover.a * button.HoverT()));
+            }
+            const Color color = active ? accent : text.Mix(primary, button.HoverT());
             DrawViewModeIcon(out, button.Bounds(), mode, color);
         };
         drawMode(viewDetails_, ViewMode::Details);
@@ -1889,22 +1913,27 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
 
 Rect FileView::Tick(float seconds) {
     Rect dirty;
+    if (viewPosition_.Tick(seconds) && IsVisible(&viewDetails_))
+        dirty = dirty.Union(viewDetails_.Bounds().Union(viewLarge_.Bounds()).Inflate(3));
+    if (rowHover_.Tick(seconds)) dirty = dirty.Union(rowHoverDamage_);
     if (pointer_.x >= 0 && bounds_.Contains(pointer_)) UpdateTooltip(Hit(pointer_));
     else if (focused_) UpdateTooltip(focused_);
     else if (keyboardFocus_) UpdateTooltip(keyboardFocus_);
     else ClearTooltip();
-    if (!tooltipKey_.empty() && !tooltipVisible_) {
+    if (TooltipPending()) {
         tooltipWait_ += seconds;
         if (tooltipWait_ >= .7f) {
             tooltipVisible_ = true;
             dirty = dirty.Union(bounds_);
         }
     }
+    const float motionSeconds = animations_ ? seconds : kFinishMotionSeconds;
     for (auto* control : controls_) {
-        const bool animated = control->TickAnimation(seconds);
-        if (control->Tick(seconds) || animated) dirty = dirty.Union(control->Bounds().Inflate(3));
+        const bool animated = control->TickAnimation(motionSeconds);
+        if (control->Tick(control == &scroll_ ? motionSeconds : seconds) || animated)
+            dirty = dirty.Union(control->Bounds().Inflate(3));
     }
-    const bool renameAnimated = rename_.TickAnimation(seconds);
+    const bool renameAnimated = rename_.TickAnimation(motionSeconds);
     if (rename_.Tick(seconds) || renameAnimated) dirty = dirty.Union(rename_.Bounds().Inflate(3));
     if (contextMenu_.HoverTick(seconds)) dirty = dirty.Union(contextMenu_.Bounds().Inflate(36));
     if (marquee_ && marquee_->active) {
@@ -1996,7 +2025,14 @@ Control* FileView::Hit(Point p) {
 }
 
 void FileView::Move(Point p) {
-    if (ItemAt(pointer_) != ItemAt(p)) scroll_.Invalidate();
+    const int previous = ItemAt(pointer_), next = ItemAt(p);
+    if (previous != next) {
+        rowHover_.Change(previous, next, animations_ && !marquee_);
+        const auto from = previous < 0 ? Rect{} : ItemBounds(previous);
+        const auto to = next < 0 ? Rect{} : ItemBounds(next);
+        rowHoverDamage_ = from.Union(to).Intersect(scroll_.Bounds());
+        scroll_.Invalidate();
+    }
     pointer_ = p;
     if (marquee_) {
         UpdateMarquee(p);
@@ -2090,7 +2126,9 @@ bool FileView::Wheel(Point p, float steps) {
     }
     if (focused_ == &rename_ || contextMenu_.IsOpen()) return false;
     followUp_ = FollowUp::None;
-    return scroll_.Bounds().Contains(p) && scroll_.OnWheel(p, steps);
+    if (!scroll_.Bounds().Contains(p) || !scroll_.OnWheel(p, steps)) return false;
+    if (!animations_) scroll_.Tick(kFinishMotionSeconds);
+    return true;
 }
 
 int FileView::Cursor() const {

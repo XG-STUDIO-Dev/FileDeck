@@ -113,6 +113,7 @@ struct TerminalPanel::Impl {
     VTermScreen* screen = nullptr;
 
     bool dark = false;
+    bool animations = true;
     bool focused = false;
     bool started = false;
     std::wstring cwd;
@@ -330,6 +331,7 @@ struct TerminalPanel::Impl {
     void ScrollBy(float lines) {
         const float maxS = static_cast<float>(MaxScroll());
         scrollTarget = std::clamp(scrollTarget + lines, 0.f, maxS);
+        if (!animations) scrollPos = scrollTarget;
         dirty = true;
     }
 
@@ -760,6 +762,14 @@ TerminalPanel::~TerminalPanel() {
     if (impl_) {
         impl_->process.Stop();
         impl_->DestroyVTerm();
+    }
+}
+
+void TerminalPanel::SetAnimations(bool enabled) {
+    impl_->animations = enabled;
+    if (!enabled && impl_->scrollPos != impl_->scrollTarget) {
+        impl_->scrollPos = impl_->scrollTarget;
+        impl_->dirty = true;
     }
 }
 

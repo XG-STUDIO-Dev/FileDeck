@@ -3,6 +3,7 @@
 #include "main/LocalDirectory.h"
 #include "main/RemoteClient.h"
 #include "main/ShellMenu.h"
+#include "ui/Motion.h"
 #include "ui/Workbench.h"
 
 #include <windowsx.h>
@@ -16,6 +17,8 @@
 #include <xgwindow/xgwindow.h>
 #include <xgui/Popup.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <optional>
 
@@ -347,18 +350,23 @@ public:
             return 0;
         }
         case WM_TIMER:
-            if (wp != 1) break;
+            if (wp != 1 || !timerMs_) break;
             {
+                // WM_TIMER 的实际间隔可能长于请求值，按经过时间推进动画。
+                const auto now = Clock::now();
+                const float elapsed = std::chrono::duration<float>(now - lastTick_).count();
+                lastTick_ = now;
+                const float seconds = timerMs_ == 500 ? .5f : std::min(elapsed, .1f);
                 bool moving = false;
-                if (auto dirty = view_.Tick(timerMs_ * .001f); !dirty.Empty()) {
+                if (auto dirty = view_.Tick(seconds); !dirty.Empty()) {
                     Invalidate(dirty);
                     moving = true;
                 }
-                if (xgui::PopupHost::Instance().Tick(timerMs_ * .001f)) {
+                if (xgui::PopupHost::Instance().Tick(view_.AnimationsEnabled() ? seconds : filedeck::kFinishMotionSeconds)) {
                     Invalidate(xgui::PopupHost::Instance().Damage());
                     moving = true;
                 }
-                if (!moving) Animate(view_.FocusedInput() ? 500 : 0);
+                if (!moving) Animate(view_.TooltipPending() ? 80 : view_.FocusedInput() ? 500 : 0);
             }
             return 0;
         case WM_DESTROY:
@@ -426,6 +434,7 @@ private:
     void Animate(UINT interval = 16) {
         if (timerMs_ == interval) return;
         if (!interval) KillTimer(hwnd_, 1);
+        lastTick_ = Clock::now();
         timerMs_ = interval && SetTimer(hwnd_, 1, interval, nullptr) ? interval : 0;
     }
 
@@ -459,6 +468,8 @@ private:
     filedeck::RemoteClient remote_;
     filedeck::Workbench view_;
     std::unique_ptr<xgui::Renderer> renderer_ = std::make_unique<xgui::Renderer>();
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point lastTick_;
     UINT timerMs_ = 0;
     uint64_t remoteTicket_ = 0;
 };

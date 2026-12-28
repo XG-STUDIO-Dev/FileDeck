@@ -2,6 +2,7 @@
 
 #include "main/RemoteClient.h"
 #include "ui/FileView.h"
+#include "ui/Motion.h"
 #include "ui/TerminalPanel.h"
 
 #include <xgui/components/Button.h>
@@ -10,6 +11,7 @@
 #include <xgui/components/Menu.h>
 #include <xgui/components/MenuBar.h>
 
+#include <array>
 #include <functional>
 #include <map>
 #include <memory>
@@ -39,6 +41,7 @@ public:
     void SetThemePreference(ThemePreference preference);
     ThemePreference Theme() const { return settings_.theme; }
     bool GitDecorations() const { return settings_.gitDecorations; }
+    bool AnimationsEnabled() const { return settings_.animations; }
     void Show(Snapshot snapshot);
     void Draw(xgui::Renderer& renderer, xgui::Rect dirty);
     xgui::Rect Tick(float seconds);
@@ -92,6 +95,9 @@ public:
     const xgui::Rect& MoreButtonRect() const { return moreButton_.Bounds(); }
     const xgui::Rect& RestorePanelsRect() const { return restorePanelsButton_.Bounds(); }
     bool TooltipVisible() const { return tooltipVisible_; }
+    bool TooltipPending() const {
+        return (!tooltipKey_.empty() && !tooltipVisible_) || ActiveView().TooltipPending();
+    }
     const xgui::Rect& CaptionRect() const { return captionRect_; }
     xgui::Rect CaptionButtonRect(int id) const;
     void SetCaptionHot(int id);
@@ -123,6 +129,10 @@ private:
         std::unique_ptr<TerminalPanel> term;
     };
     struct TabStrip;
+    struct TabIndicator {
+        uint64_t tabId = 0;
+        xgui::Motion center;
+    };
     struct TabHit {
         enum Part { None, Body, Close, Add, Previous, Next } part = None;
         int index = -1;
@@ -177,6 +187,7 @@ private:
         bool accent = false;
         bool strong = false;
         GitStatus git = GitStatus::None;
+        std::wstring Key() const;
     };
     struct PanelSection {
         xgui::Rect header;
@@ -196,6 +207,7 @@ private:
     void PaintPalette(xgui::Renderer& renderer);
     void PaintSettings(xgui::Renderer& renderer);
     void PaintRemoteDialog(xgui::Renderer& renderer);
+    void BeginDialog();
     void PaintTerminal(xgui::Renderer& renderer);
     void SubmitRemoteDialog();
     void FocusRemoteInput(int index);
@@ -220,6 +232,7 @@ private:
     void ClearKeyboardFocus();
     xgui::Control* HitControl(xgui::Point point);
     const PanelRow* HitRow(xgui::Point point) const;
+    void SetPanelHover(const PanelRow* row, int split = 0);
     int HitSplitter(xgui::Point point) const;
     void ClearControlHover();
     void LoadLayout();
@@ -228,6 +241,8 @@ private:
     void SaveSettings() const;
     void UpdateSettingsControls();
     void SetGitDecorations(bool enabled);
+    void SetAnimations(bool enabled);
+    void ApplyAnimations();
     void FocusNextSettingsControl(bool reverse);
 
     std::function<void(std::wstring)> open_;
@@ -252,9 +267,10 @@ private:
     std::wstring iconFamily_;
     xgui::Button paletteButton_, moreButton_, restorePanelsButton_, btnNew_, btnRefresh_, btnRename_, btnDelete_;
     xgui::Button settingsSystem_, settingsLight_, settingsDark_, settingsClose_;
-    xgui::Checkbox settingsGit_;
-    xgui::Input paletteInput_;
-    xgui::Input remoteTarget_, remotePassword_;
+    xgui::Checkbox settingsAnimations_, settingsGit_;
+    std::array<xgui::Control*, 6> settingsControls_{
+        &settingsSystem_, &settingsLight_, &settingsDark_, &settingsAnimations_, &settingsGit_, &settingsClose_};
+    MotionInput paletteInput_, remoteTarget_, remotePassword_;
     std::unique_ptr<xgui::Menu> moreMenu_;
     std::vector<xgui::Control*> controls_;
     std::vector<xgui::Control*> topButtons_;
@@ -269,6 +285,7 @@ private:
     xgui::Rect terminalRect_;
     xgui::Rect fileTabBarRect_, termTabBarRect_;
     int firstFileTab_ = 0, firstTermTab_ = 0;
+    TabIndicator fileIndicator_, termIndicator_;
     TabHit hotTab_;
     bool termFocused_ = false;
     bool termMouse_ = false;
@@ -281,6 +298,8 @@ private:
     std::vector<PanelRow> rows_;
     std::vector<PanelSection> sections_;
     std::wstring hotKey_;
+    HoverFade<std::wstring> panelHover_;
+    xgui::Rect hotRowRect_, panelHoverDamage_;
     int hotSplit_ = 0;
     xgui::Control* hoverCtl_ = nullptr;
     xgui::Control* pressedCtl_ = nullptr;
@@ -291,6 +310,7 @@ private:
     bool viewPressed_ = false;
     xgui::Point mouse_{-1, -1};
 
+    xgui::Motion dialogEnter_;
     bool paletteOpen_ = false;
     std::wstring paletteQuery_;
     std::vector<const Action*> paletteItems_;
@@ -312,6 +332,7 @@ private:
     struct AppSettings {
         ThemePreference theme = ThemePreference::System;
         bool gitDecorations = true;
+        bool animations = true;
     } settings_;
     bool systemDark_ = false;
     std::map<std::string, bool> panels_;

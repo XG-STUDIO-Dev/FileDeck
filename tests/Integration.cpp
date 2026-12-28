@@ -1331,6 +1331,7 @@ void TestScrollClipping() {
         view.Show(listing);
         for (auto mode : {Mode::Details, Mode::List, Mode::MediumIcons, Mode::LargeIcons}) {
             view.SetViewMode(mode);
+            view.Tick(.25f); // 固定栏的基准帧要等视图按钮的选中背景归位。
             const auto full = renderer.ClientRect();
             view.Draw(renderer, full);
             const xgui::Point point{100, 160};
@@ -1407,6 +1408,7 @@ void TestViews() {
     auto click = [&](xgui::Point p, int mods = 0) {
         view.Press(p, false, mods);
         view.Release(p);
+        view.Tick(.25f);
         draw();
     };
     auto checkFocus = [&](int i) {
@@ -1456,6 +1458,7 @@ void TestViews() {
     for (int i = 0; i < 3; ++i) Check(popups.Key(VK_DOWN), "navigate view menu");
     Check(popups.Key(VK_RETURN) && view.View() == Mode::MediumIcons, "medium icons from menu");
     popups.Tick(.25f);
+    view.Tick(.25f);
     view.SetDark(true);
     draw();
     Check(view.SelectedCount() == 7 && renderer.SavePng(L"view-medium.png"), "selection across modes");
@@ -1607,6 +1610,7 @@ void TestWorkbench() {
     Check(workbench.Terminal().Started() && workbench.Terminal().Cols() > 20, "workbench terminal started");
     Check(renderer.SavePng(L"workbench-light.png"), "save workbench light");
     workbench.OpenSettings();
+    workbench.Tick(.25f);
     workbench.Draw(renderer, renderer.ClientRect());
     Check(workbench.SettingsOpen() && renderer.SavePng(L"workbench-settings.png"), "settings dialog");
     Check(workbench.KeyDown(VK_ESCAPE) && !workbench.SettingsOpen(), "close settings dialog");
@@ -1645,7 +1649,7 @@ void TestWorkbench() {
     workbench.KeyDown('P', shortcut::Ctrl | shortcut::Shift);
     workbench.Char(L'r');
     workbench.Char(L'e');
-    workbench.Tick(.016f);
+    workbench.Tick(.25f);
     workbench.Draw(renderer, renderer.ClientRect());
     Check(renderer.SavePng(L"workbench-palette.png"), "save workbench palette");
     Check(workbench.KeyDown(VK_ESCAPE), "close palette");
@@ -1713,6 +1717,178 @@ void TestWorkbench() {
     Check(workbench.PanelVisible("panel.toolbox") && workbench.PanelVisible("panel.terminal"),
           "restore all panels");
     xgui::PopupHost::Instance().Attach(nullptr, {});
+}
+
+struct TemporarySettings {
+    std::wstring directory;
+    TemporarySettings() {
+        Check(xgfs::CreateTempDir(L".", directory), "create isolated workbench settings");
+    }
+    ~TemporarySettings() { xgfs::Remove(directory, true); }
+    std::wstring Layout() const { return xgfs::Join(directory, L"layout.json"); }
+};
+
+void TestAnimations() {
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(1200, 720), "animation renderer");
+    auto& popups = xgui::PopupHost::Instance();
+    popups.Attach(&renderer, renderer.ClientRect());
+    TemporarySettings config;
+    const std::filesystem::path layout(config.Layout());
+    std::ofstream(layout) << R"({"panels": {"panel.terminal": false}})";
+    std::ofstream(layout.parent_path() / L"settings.json") << R"({"theme": "dark", "gitDecorations": false})";
+    auto listing = std::make_shared<Listing>();
+    listing->path = L"sftp://1/demo";
+    listing->complete = true;
+    for (int i = 0; i < 50; ++i)
+        listing->rows.push_back(std::make_shared<Entry>(L"file-" + std::to_wstring(i), 10, false));
+
+    Workbench bench([](std::wstring) {}, {}, {}, layout.wstring());
+    Check(bench.AnimationsEnabled() && bench.Dark() && !bench.GitDecorations(), "legacy settings default to animation");
+    const auto draw = [&] { bench.Draw(renderer, renderer.ClientRect()); };
+    const auto step = [&](float dt) {
+        const auto dirty = bench.Tick(dt);
+        Check(!dirty.Empty(), "animation schedules next frame");
+        bench.Draw(renderer, dirty);
+        return dirty;
+    };
+    const auto frame = [&] {
+        std::vector<uint8_t> data;
+        int w = 0, h = 0;
+        Check(renderer.ReadPixels(&data, &w, &h) && w == 1200 && h == 720, "read animation frame");
+        return data;
+    };
+    const auto pixel = [](const std::vector<uint8_t>& data, int x, int y) {
+        const auto at = (y * 1200 + x) * 4;
+        return std::array{data.at(at), data.at(at + 1), data.at(at + 2)};
+    };
+    bench.Show(listing);
+    bench.Tick(.3f);
+    draw();
+    const auto bar = bench.FileTabBarRect();
+    const int first = static_cast<int>(bar.x) + 88, top = static_cast<int>(bar.y) + 5;
+    const auto accent = pixel(frame(), first, top);
+    bench.NewFileTab(listing->path);
+    bench.Show(listing);
+    draw();
+    Check(bench.ActiveFileTab() == 1 && pixel(frame(), first, top) == accent, "activate before indicator finishes");
+    const auto damage = step(.07f);
+    const auto sliding = frame();
+    Check(damage.h <= bar.h && pixel(sliding, first, top) != accent &&
+          pixel(sliding, first + 164, top) != accent, "indicator travels inside the tab strip");
+    draw();
+    Check(frame() == sliding, "partial indicator repaint matches full frame");
+    bench.SelectFileTab(0);
+    draw();
+    step(.25f);
+    Check(pixel(frame(), first, top) == accent, "quick reversal returns to first tab");
+
+    const xgui::Point point{400, 210};
+    auto* scroll = dynamic_cast<xgui::ScrollView*>(bench.HitTest(point));
+    Check(scroll && scroll->MaxOffset() > 0, "scrollable animation list");
+    const int x = static_cast<int>(scroll->Bounds().x) + 8, y = static_cast<int>(scroll->Bounds().y) + 18;
+    const auto idle = pixel(frame(), x, y);
+    bench.Move({float(x), float(y)});
+    step(.05f);
+    const auto partial = pixel(frame(), x, y);
+    step(.2f);
+    const auto hot = pixel(frame(), x, y);
+    Check(partial != idle && partial != hot && idle != hot, "file hover has an intermediate shade");
+    bench.Move({-1, -1});
+    step(.25f);
+    Check(pixel(frame(), x, y) == idle && bench.Tick(.016f).Empty(), "hover fades out and stops repainting");
+
+    const auto rail = pixel(frame(), 12, 114);
+    bench.Move({12, 114});
+    step(.05f);
+    const auto fading = pixel(frame(), 12, 114);
+    Check(step(.2f).h <= 25 && fading != rail && fading != pixel(frame(), 12, 114),
+          "toolbox hover repaints one row");
+    bench.Move({-1, -1});
+    step(.25f);
+    Check(pixel(frame(), 12, 114) == rail, "toolbox hover clears");
+
+    const xgui::Point large{1174, 50};
+    bench.Press(large, false);
+    bench.Release(large);
+    draw();
+    const auto before = frame();
+    step(.07f);
+    const auto between = frame();
+    step(.2f);
+    const auto after = frame();
+    Check(pixel(before, 1062, 50) != pixel(between, 1062, 50) &&
+          pixel(between, 1164, 50) != pixel(after, 1164, 50), "view highlight slides across the toolbar");
+    draw();
+    Check(frame() == after, "partial view switch repaint matches full frame");
+
+    Check(bench.KeyDown(VK_OEM_COMMA, shortcut::Ctrl) && bench.SettingsOpen(), "settings shortcut");
+    step(.06f);
+    const xgui::Point toggle{360, 334};
+    auto* box = dynamic_cast<xgui::Checkbox*>(bench.HitTest(toggle));
+    Check(box && box->Checked(), "animated settings checkbox hit");
+    const float midY = box->Bounds().y;
+    const auto opening = pixel(frame(), 40, 50);
+    bench.Move(toggle);
+    bench.Press(toggle, false);
+    bench.Release(toggle);
+    draw();
+    Check(!bench.AnimationsEnabled() && !box->Checked() && box->Bounds().y < midY &&
+          pixel(frame(), 40, 50) != opening, "disabling snaps the open dialog to its final state");
+    Check(bench.Tick(.016f).Empty(), "disabled dialog is idle");
+    Check(renderer.SavePng(L"workbench-settings-off.png"), "save disabled settings");
+    bench.CloseSettings();
+    bench.SelectFileTab(1);
+    draw();
+    Check(pixel(frame(), first + 164, top) == accent, "disabled tab indicator snaps");
+    bench.Move({12, 114});
+    draw();
+    Check(bench.Tick(.016f).Empty() && bench.TooltipPending(), "disabled hover waits without repainting");
+    step(.7f);
+    Check(bench.TooltipVisible() && !bench.TooltipPending(), "tooltip delay remains independent of motion");
+    bench.Move({-1, -1});
+    for (int i = 0; i < 3; ++i) {
+        if (i == 2) {
+            bench.NewFileTab(listing->path);
+            bench.Show(listing);
+        } else bench.SelectFileTab(i);
+        draw();
+        auto* list = dynamic_cast<xgui::ScrollView*>(bench.HitTest(point));
+        Check(list && bench.Wheel(point, -1) && list->Offset() > 0, "existing and new tabs scroll immediately");
+        const float target = list->Offset();
+        bench.Tick(.016f);
+        Check(list->Offset() == target, "no residual smooth scrolling");
+    }
+    Check(bench.KeyDown('V', shortcut::Alt) && popups.Top() && popups.Top()->AnimT() == 1.f,
+          "menu opens without transition");
+    popups.Key(VK_ESCAPE);
+    popups.Tick(.016f);
+    Check(popups.Count() == 0, "menu closes without transition");
+    bench.OpenRemoteDialog();
+    draw();
+    const auto remote = frame();
+    bench.Tick(.05f);
+    draw();
+    Check(frame() == remote, "disabled SFTP dialog and focused field are final on first paint");
+    bench.CloseRemoteDialog();
+
+    Workbench restored([](std::wstring) {}, {}, {}, layout.wstring());
+    Check(!restored.AnimationsEnabled() && restored.Dark() && !restored.GitDecorations(), "animation preference restored");
+    restored.OpenSettings();
+    restored.Draw(renderer, renderer.ClientRect());
+    Check(restored.Tick(.016f).Empty(), "reopened settings needs no animation frame");
+    for (int i = 0; i < 4; ++i) restored.KeyDown(VK_TAB);
+    Check(restored.KeyDown(VK_SPACE) && restored.AnimationsEnabled(), "keyboard re-enables animations");
+    restored.CloseSettings();
+    restored.OpenPalette();
+    restored.Draw(renderer, renderer.ClientRect());
+    const float start = restored.FocusedInput()->Bounds().y;
+    restored.Tick(.25f);
+    restored.Draw(renderer, renderer.ClientRect());
+    Check(restored.FocusedInput()->Bounds().y > start, "palette animates after re-enabling");
+    Workbench enabled([](std::wstring) {}, {}, {}, layout.wstring());
+    Check(enabled.AnimationsEnabled() && !enabled.GitDecorations(), "enabled preference persisted independently");
+    popups.Attach(nullptr, {});
 }
 
 void TestTerminal() {
@@ -1827,7 +2003,8 @@ void TestRemote() {
     std::wstring connectedHost, connectedUser, connectedPassword;
     int connectedPort = 0;
     uint32_t disconnected = 0;
-    Workbench workbench([&](std::wstring path) { opened = std::move(path); }, {}, {}, L"", nullptr, {},
+    TemporarySettings config;
+    Workbench workbench([&](std::wstring path) { opened = std::move(path); }, {}, {}, config.Layout(), nullptr, {},
                         [&](std::wstring host, int port, std::wstring user, std::wstring password) {
                             connectedHost = std::move(host);
                             connectedPort = port;
@@ -1847,7 +2024,7 @@ void TestRemote() {
     for (const wchar_t ch : std::wstring(L"alice@example.com:2222")) workbench.Char(ch);
     workbench.KeyDown(VK_TAB);
     for (const wchar_t ch : std::wstring(L"s3cret")) workbench.Char(ch);
-    workbench.Tick(.016f);
+    workbench.Tick(.25f);
     workbench.Draw(renderer, renderer.ClientRect());
     Check(renderer.SavePng(L"remote-dialog.png"), "save remote dialog");
     workbench.KeyDown(VK_RETURN);
@@ -2250,6 +2427,9 @@ void TestTerminalUi() {
         drawFull();
     }
     Check(term.ScrollOffset() > 0 && std::abs(term.ScrollOffset()) < 100, "smooth scroll converges");
+    term.SetAnimations(false);
+    Check(term.Wheel(1.f) && !term.Tick(.016f) && term.ConsumeDirty(), "terminal scroll snaps without animation");
+    term.SetAnimations(true);
 
     // 拖动右侧滚动条滑块：松手后视口偏移保持变化
     xgui::Rect thumb = TerminalTestAccess::ThumbRect(term);
@@ -2434,6 +2614,8 @@ void CheckTabStrips(Workbench& workbench, xgui::Renderer& renderer) {
     const xgui::Point inactiveClose{close.x + 164, y};
     click(inactiveClose);
     Check(workbench.ActiveFileTab() == 1 && workbench.FileTabCount() == 4, "hidden close selects inactive tab");
+    draw();
+    workbench.Tick(.25f);
     capture();
     const float baseline = bar.B() - 1.f / renderer.Scale();
     const float middle = bar.x + 8 + 164 + 80;
@@ -2450,6 +2632,8 @@ void CheckTabStrips(Workbench& workbench, xgui::Renderer& renderer) {
     renderer.Resize(1080, 900, 144.f);
     workbench.SelectFileTab(2);
     workbench.SelectTerminalTab(1);
+    draw();
+    workbench.Tick(.25f);
     draw();
     const auto narrow = workbench.FileTabBarRect();
     const float ty = workbench.TerminalRect().y - narrow.h * .5f + 2;
@@ -2674,6 +2858,7 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "offscreen") TestOffscreen();
         else if (std::string_view(argv[1]) == "views") TestViews();
         else if (std::string_view(argv[1]) == "workbench") TestWorkbench();
+        else if (std::string_view(argv[1]) == "animations") TestAnimations();
         else if (std::string_view(argv[1]) == "icons") TestIcons();
         else if (std::string_view(argv[1]) == "terminal") TestTerminal();
         else if (std::string_view(argv[1]) == "remote") TestRemote();

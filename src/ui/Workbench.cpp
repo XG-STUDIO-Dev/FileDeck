@@ -308,8 +308,8 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
     fileTabs_.push_back(MakeFileTab({}));
     termTabs_.push_back(MakeTermTab());
     controls_ = {&paletteButton_, &moreButton_, &restorePanelsButton_, &btnNew_, &btnRefresh_, &btnRename_,
-                 &btnDelete_, &settingsSystem_, &settingsLight_, &settingsDark_, &settingsClose_, &settingsGit_,
-                 &paletteInput_, &remoteTarget_, &remotePassword_};
+                 &btnDelete_, &paletteInput_, &remoteTarget_, &remotePassword_};
+    controls_.insert(controls_.end(), settingsControls_.begin(), settingsControls_.end());
     topButtons_ = {&paletteButton_, &moreButton_, &btnNew_, &btnRefresh_, &btnRename_, &btnDelete_};
     for (auto* control : controls_) control->AttachTheme(&theme_);
     paletteButton_.SetVariant("secondary");
@@ -358,6 +358,7 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
     settingsLight_.SetText(L"浅色");
     settingsDark_.SetText(L"深色");
     settingsClose_.SetText(L"完成");
+    settingsAnimations_.SetLabel(L"启用界面动画");
     settingsGit_.SetLabel(L"在文件列表和导航中显示 Git 状态颜色");
     for (auto* button : {&settingsSystem_, &settingsLight_, &settingsDark_, &settingsClose_})
         button->SetVariant("secondary");
@@ -365,13 +366,14 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
     settingsLight_.SetOnPress([this] { SetThemePreference(ThemePreference::Light); });
     settingsDark_.SetOnPress([this] { SetThemePreference(ThemePreference::Dark); });
     settingsClose_.SetOnPress([this] { CloseSettings(); });
+    settingsAnimations_.SetOnChange([this](bool enabled) { SetAnimations(enabled); });
     settingsGit_.SetOnChange([this](bool enabled) { SetGitDecorations(enabled); });
-    settingsGit_.SetChecked(settings_.gitDecorations);
     UpdateSettingsControls();
+    ApplyAnimations();
     LoadQuickFolders(quick_);
     LoadDrives(drives_);
     LoadLayout();
-    SetDark(false);
+    SetDark(settings_.theme == ThemePreference::Dark);
 }
 
 Workbench::~Workbench() {
@@ -414,15 +416,41 @@ void Workbench::SetGitDecorations(bool enabled) {
     if (settings_.gitDecorations == enabled) return;
     settings_.gitDecorations = enabled;
     settingsGit_.SetChecked(enabled);
+    if (!settings_.animations) settingsGit_.Tick(kFinishMotionSeconds);
     SaveSettings();
     for (auto& tab : fileTabs_) tab->view->SetGitDecorations(enabled);
     layoutDirty_ = true;
+}
+
+void Workbench::SetAnimations(bool enabled) {
+    if (settings_.animations == enabled) return;
+    settings_.animations = enabled;
+    ApplyAnimations();
+    for (auto& tab : fileTabs_) tab->view->SetAnimations(enabled);
+    for (auto& tab : termTabs_) tab->term->SetAnimations(enabled);
+    SaveSettings();
+    layoutDirty_ = true;
+}
+
+void Workbench::ApplyAnimations() {
+    for (auto* control : controls_) ConfigureControlMotion(*control, settings_.animations);
+    for (auto* input : {&paletteInput_, &remoteTarget_, &remotePassword_})
+        input->SetAnimations(settings_.animations);
+    if (!settings_.animations) {
+        dialogEnter_.Jump(1.f);
+        panelHover_.Finish();
+        for (auto* indicator : {&fileIndicator_, &termIndicator_})
+            indicator->center.Jump(indicator->center.Target());
+        settingsAnimations_.Tick(kFinishMotionSeconds);
+        settingsGit_.Tick(kFinishMotionSeconds);
+    }
 }
 
 void Workbench::UpdateSettingsControls() {
     settingsSystem_.SetVariant(settings_.theme == ThemePreference::System ? "primary" : "secondary");
     settingsLight_.SetVariant(settings_.theme == ThemePreference::Light ? "primary" : "secondary");
     settingsDark_.SetVariant(settings_.theme == ThemePreference::Dark ? "primary" : "secondary");
+    settingsAnimations_.SetChecked(settings_.animations);
     settingsGit_.SetChecked(settings_.gitDecorations);
 }
 
@@ -445,6 +473,7 @@ std::unique_ptr<Workbench::FileTab> Workbench::MakeFileTab(const std::wstring& p
                                    [this](bool dark) { SetThemePreference(dark ? ThemePreference::Dark : ThemePreference::Light); },
                                    [this] { OpenSettings(); });
     tab->view->SetGitDecorations(settings_.gitDecorations);
+    tab->view->SetAnimations(settings_.animations);
     tab->view->SetPanelHooks([this](std::string_view key) { return PanelVisible(key); },
                              [this](std::string_view key) { TogglePanel(key); });
     tab->view->SetPanelRestoreHook([this] { RestorePanels(); });
@@ -460,6 +489,7 @@ std::unique_ptr<Workbench::TermTab> Workbench::MakeTermTab() {
     tab->title = L"PowerShell " + std::to_wstring(tab->id);
     tab->term = std::make_unique<TerminalPanel>(terminalNotify_);
     tab->term->SetDark(dark_);
+    tab->term->SetAnimations(settings_.animations);
     const auto& cur = ActiveView().Current();
     if (cur && !cur->error && cur->path != kComputerPath && !cur->path.starts_with(L"sftp://"))
         tab->term->SetCwd(cur->path);
@@ -767,8 +797,19 @@ void Workbench::LoadSettings() {
         settings_.theme = ThemePreference::Dark;
     else if (text.find(L"\"theme\": \"system\"") != std::wstring::npos)
         settings_.theme = ThemePreference::System;
-    if (text.find(L"\"gitDecorations\": false") != std::wstring::npos)
-        settings_.gitDecorations = false;
+    const auto readBool = [&](const wchar_t* key, bool fallback) {
+        const auto name = text.find(key);
+        if (name == std::wstring::npos) return fallback;
+        const auto colon = text.find(L':', name);
+        if (colon == std::wstring::npos) return fallback;
+        const auto value = text.find_first_not_of(L" \t\r\n", colon + 1);
+        if (value == std::wstring::npos) return fallback;
+        if (text.compare(value, 4, L"true") == 0) return true;
+        if (text.compare(value, 5, L"false") == 0) return false;
+        return fallback;
+    };
+    settings_.gitDecorations = readBool(L"\"gitDecorations\"", settings_.gitDecorations);
+    settings_.animations = readBool(L"\"animations\"", settings_.animations);
 }
 
 void Workbench::SaveSettings() const {
@@ -778,7 +819,8 @@ void Workbench::SaveSettings() const {
     const wchar_t* theme = settings_.theme == ThemePreference::Light ? L"light" :
                            settings_.theme == ThemePreference::Dark ? L"dark" : L"system";
     const std::wstring text = L"{\n  \"theme\": \"" + std::wstring(theme) +
-                              L"\",\n  \"gitDecorations\": " +
+                              L"\",\n  \"animations\": " + (settings_.animations ? L"true" : L"false") +
+                              L",\n  \"gitDecorations\": " +
                               (settings_.gitDecorations ? L"true" : L"false") + L"\n}\n";
     const std::string bytes = Utf8(text);
     std::ofstream file(std::filesystem::path(settingsPath_), std::ios::binary | std::ios::trunc);
@@ -934,6 +976,7 @@ void Workbench::SaveLayout() const {
 }
 
 void Workbench::FillOpMenu(Menu& menu) {
+    if (!settings_.animations) menu.SetTiming(0, 0);
     static const char* const ids[] = {"file.open", "file.copy", "file.cut", "file.paste", "", "file.rename",
                                       "file.delete", "", "folder.new", "folder.refresh", "folder.up", "folder.address",
                                       "folder.filter", "favorite.add", "", "app.settings", "file.selectAll"};
@@ -974,6 +1017,7 @@ void Workbench::FillOpMenu(Menu& menu) {
 }
 
 void Workbench::FillMoreMenu(Menu& menu) {
+    if (!settings_.animations) menu.SetTiming(0, 0);
     menu.SetCheckGlyph(iconFamily_.empty() ? 0 : 0xE73E);
     std::vector<std::function<void()>> picks;
     auto addAction = [&](const char* id) {
@@ -1153,6 +1197,7 @@ void Workbench::Layout(Renderer& renderer) {
     } else {
         termTabBarRect_ = {};
         terminalRect_ = {};
+        termIndicator_ = {};
         ActiveTerm().SetRect({});
     }
     if (hotTab_.part != TabHit::None && ComputeTabs(hotTab_.terminal).Hit(mouse_) != hotTab_) {
@@ -1200,17 +1245,19 @@ void Workbench::Layout(Renderer& renderer) {
     arrange(restorePanelsButton_, allPanelsClosed_ ?
         Rect{viewFrame_.CX() - 70.f, viewFrame_.CY() - 18.f, 140.f, 36.f} : Rect{});
 
+    // 位移直接参与控件布局，动画中绘制、鼠标命中和输入法光标使用相同坐标。
+    const float offset = std::round((1.f - dialogEnter_.Value()) * 10.f * renderer.Scale()) / renderer.Scale();
     if (paletteOpen_) {
         const float pw = std::min(520.f, std::max(240.f, w - 80.f));
         const int shown = std::clamp(static_cast<int>(paletteItems_.size()), 1, kPaletteRows);
         const float ph = 54.f + shown * kPaletteRowH + 28.f;
-        paletteRect_ = {client.x + (w - pw) * .5f, client.y + 84.f, pw, ph};
+        paletteRect_ = {client.x + (w - pw) * .5f, client.y + 84.f - offset, pw, ph};
         paletteInputRect_ = {paletteRect_.x + 10, paletteRect_.y + 10, pw - 20, 36};
         arrange(paletteInput_, paletteInputRect_);
     }
     if (remoteOpen_) {
         const float pw = std::min(420.f, std::max(240.f, w - 80.f));
-        remoteDialogRect_ = {client.x + (w - pw) * .5f, client.y + 110.f, pw, 178.f};
+        remoteDialogRect_ = {client.x + (w - pw) * .5f, client.y + 110.f + offset, pw, 178.f};
         remoteTargetRect_ = {remoteDialogRect_.x + 16, remoteDialogRect_.y + 46, pw - 32, 34};
         remotePasswordRect_ = {remoteDialogRect_.x + 16, remoteDialogRect_.y + 92, pw - 32, 34};
         arrange(remoteTarget_, remoteTargetRect_);
@@ -1219,20 +1266,18 @@ void Workbench::Layout(Renderer& renderer) {
     if (settingsOpen_) {
         const float sw = std::min(560.f, std::max(420.f, w - 80.f));
         const float sh = 356.f;
-        settingsRect_ = {client.x + (w - sw) * .5f, client.y + (h - sh) * .5f, sw, sh};
+        settingsRect_ = {client.x + (w - sw) * .5f, client.y + (h - sh) * .5f + offset, sw, sh};
         const float sx = settingsRect_.x + 24.f;
-        const float sy = settingsRect_.y + 108.f;
+        const float sy = settingsRect_.y + 92.f;
         arrange(settingsSystem_, {sx, sy, 142.f, 34.f});
         arrange(settingsLight_, {sx + 150.f, sy, 92.f, 34.f});
         arrange(settingsDark_, {sx + 250.f, sy, 92.f, 34.f});
-        arrange(settingsGit_, {sx, settingsRect_.y + 186.f, sw - 48.f, 28.f});
+        arrange(settingsAnimations_, {sx, settingsRect_.y + 138.f, sw - 48.f, 28.f});
+        arrange(settingsGit_, {sx, settingsRect_.y + 214.f, sw - 48.f, 28.f});
         arrange(settingsClose_, {settingsRect_.R() - 116.f, settingsRect_.B() - 48.f, 92.f, 32.f});
     } else {
         settingsRect_ = {};
-        for (Control* control : {static_cast<Control*>(&settingsSystem_), static_cast<Control*>(&settingsLight_),
-                                 static_cast<Control*>(&settingsDark_), static_cast<Control*>(&settingsGit_),
-                                 static_cast<Control*>(&settingsClose_)})
-            control->Arrange({});
+        for (auto* control : settingsControls_) control->Arrange({});
     }
     ActiveView().SetFrame(viewFrame_, topRect_);
     BuildPanels();
@@ -1468,9 +1513,7 @@ void Workbench::BuildPanels() {
 
 xgui::Control* Workbench::HitControl(xgui::Point point) {
     if (settingsOpen_) {
-        for (Control* control : {static_cast<Control*>(&settingsSystem_), static_cast<Control*>(&settingsLight_),
-                                 static_cast<Control*>(&settingsDark_), static_cast<Control*>(&settingsGit_),
-                                 static_cast<Control*>(&settingsClose_)})
+        for (auto* control : settingsControls_)
             if (control->Bounds().Contains(point) && control->AcceptsPointer()) return control;
         return nullptr;
     }
@@ -1487,6 +1530,27 @@ xgui::Control* Workbench::HitControl(xgui::Point point) {
         return &restorePanelsButton_;
     if (viewFrame_.Contains(point) || topRect_.Contains(point)) return ActiveView().HitTest(point);
     return nullptr;
+}
+
+std::wstring Workbench::PanelRow::Key() const {
+    return std::to_wstring(type) + L"|" + Wide(id) + L"|" + path + L"|" +
+           std::to_wstring(index) + L"|" + std::to_wstring(static_cast<int>(rect.y));
+}
+
+void Workbench::SetPanelHover(const PanelRow* row, int split) {
+    auto key = row ? row->Key() : std::wstring{};
+    if (key != hotKey_) {
+        panelHover_.Change(hotKey_, key, settings_.animations);
+        hotKey_ = std::move(key);
+        const auto next = row ? row->rect : Rect{};
+        panelHoverDamage_ = hotRowRect_.Union(next);
+        hotRowRect_ = next;
+        layoutDirty_ = true;
+    }
+    if (split != hotSplit_) {
+        hotSplit_ = split;
+        layoutDirty_ = true;
+    }
 }
 
 const Workbench::PanelRow* Workbench::HitRow(xgui::Point point) const {
@@ -1595,15 +1659,25 @@ void Workbench::SetRemoteFailure(std::wstring target, std::wstring error) {
     layoutDirty_ = true;
 }
 
+void Workbench::BeginDialog() {
+    ClearTooltip();
+    SetPanelHover(nullptr);
+    hotTab_ = {};
+    dialogEnter_.Jump(0.f);
+    dialogEnter_.Set(1.f, settings_.animations ? .18f : 0.f, curves::decelerateMin);
+    layoutDirty_ = true;
+}
+
 void Workbench::OpenRemoteDialog(std::wstring target) {
     if (remoteOpen_) return;
     if (paletteOpen_) ClosePalette();
+    if (settingsOpen_) CloseSettings();
     remoteOpen_ = true;
+    BeginDialog();
     remoteError_.clear();
     remoteTarget_.SetText(std::move(target));
     remotePassword_.SetText(L"");
     FocusRemoteInput(0);
-    layoutDirty_ = true;
 }
 
 void Workbench::CloseRemoteDialog() {
@@ -1671,14 +1745,16 @@ void Workbench::SubmitRemoteDialog() {
 
 void Workbench::OpenPalette() {
     if (paletteOpen_) return;
+    if (settingsOpen_) CloseSettings();
+    if (remoteOpen_) CloseRemoteDialog();
     paletteOpen_ = true;
+    BeginDialog();
     paletteQuery_.clear();
     paletteActive_ = 0;
     paletteInput_.SetText(L"");
     paletteInput_.SetStateBit(ControlState::Focused, true);
     paletteItems_.clear();
     RefreshPalette();
-    layoutDirty_ = true;
 }
 
 void Workbench::ClosePalette() {
@@ -1696,9 +1772,9 @@ void Workbench::OpenSettings() {
     if (paletteOpen_) ClosePalette();
     if (remoteOpen_) CloseRemoteDialog();
     settingsOpen_ = true;
+    BeginDialog();
     ClearKeyboardFocus();
     UpdateSettingsControls();
-    layoutDirty_ = true;
 }
 
 void Workbench::CloseSettings() {
@@ -1710,17 +1786,12 @@ void Workbench::CloseSettings() {
 }
 
 void Workbench::FocusNextSettingsControl(bool reverse) {
-    std::vector<Control*> candidates = {static_cast<Control*>(&settingsSystem_), static_cast<Control*>(&settingsLight_),
-                                        static_cast<Control*>(&settingsDark_), static_cast<Control*>(&settingsGit_),
-                                        static_cast<Control*>(&settingsClose_)};
-    int current = -1;
-    for (int i = 0; i < static_cast<int>(candidates.size()); ++i)
-        if (candidates[i] == keyboardFocus_) { current = i; break; }
-    const int step = reverse ? -1 : 1;
-    const int index = (current + step + static_cast<int>(candidates.size()) * 2) %
-                      static_cast<int>(candidates.size());
+    const auto count = settingsControls_.size();
+    size_t current = reverse ? 0 : count - 1;
+    for (size_t i = 0; i < count; ++i)
+        if (settingsControls_[i] == keyboardFocus_) { current = i; break; }
     ClearKeyboardFocus();
-    keyboardFocus_ = candidates[index];
+    keyboardFocus_ = settingsControls_[(current + (reverse ? count - 1 : 1)) % count];
     keyboardFocus_->SetStateBit(ControlState::Focused, true);
     layoutDirty_ = true;
 }
@@ -1889,7 +1960,7 @@ void Workbench::Move(xgui::Point point) {
             hoverCtl_ = nullptr;
             layoutDirty_ = true;
         }
-        if (!hotKey_.empty() || hotSplit_ != 0) { hotKey_.clear(); hotSplit_ = 0; layoutDirty_ = true; }
+        SetPanelHover(nullptr);
         return;
     } else if (hotTab_.part != TabHit::None) {
         hotTab_ = {};
@@ -1912,6 +1983,7 @@ void Workbench::Move(xgui::Point point) {
         layoutDirty_ = true;
     }
     if (target) {
+        SetPanelHover(nullptr);
         std::wstring text;
         if (target == &paletteButton_) text = L"命令面板　" + ShortcutLabel(shortcut::Ctrl | shortcut::Shift | 'P');
         else if (target == &moreButton_) text = L"更多操作";
@@ -1937,11 +2009,10 @@ void Workbench::Move(xgui::Point point) {
         ActiveView().Move({-1, -1});
     }
     if (bottomShown_ && terminalRect_.Contains(point)) ActiveTerm().PointerMove(point);
-    std::wstring key;
-    if (const auto* row = HitRow(point)) key = std::to_wstring(row->type) + L"|" + Wide(row->id) + L"|" + row->path + L"|" +
-                                             std::to_wstring(row->index) + L"|" + std::to_wstring(static_cast<int>(row->rect.y));
+    const auto* row = HitRow(point);
     const int split = HitSplitter(point);
-    if (const auto* row = HitRow(point)) {
+    SetPanelHover(row, split);
+    if (row) {
         std::wstring text = row->text;
         if (row->type == PanelRow::Close)
             text = std::wstring(L"关闭") + (row->id == "panel.terminal" ? L"终端" : L"面板");
@@ -1950,14 +2021,9 @@ void Workbench::Move(xgui::Point point) {
         else if (row->type == PanelRow::FavAdd) text = L"将当前文件夹添加到收藏夹";
         else if (row->type == PanelRow::RemoteNew) text = L"新建 SFTP 连接";
         else if (row->type == PanelRow::RemoteRetry) text = row->text + L"；点击重新连接";
-        UpdateTooltip(L"panel-row-" + key, row->rect, std::move(text), row->rect.x < bounds_.w * .5f ? 2 : 3);
+        UpdateTooltip(L"panel-row-" + hotKey_, row->rect, std::move(text), row->rect.x < bounds_.w * .5f ? 2 : 3);
     } else if (!split) {
         ClearTooltip();
-    }
-    if (key != hotKey_ || split != hotSplit_) {
-        hotKey_ = std::move(key);
-        hotSplit_ = split;
-        layoutDirty_ = true;
     }
 }
 
@@ -2090,12 +2156,7 @@ void Workbench::Release(xgui::Point point) {
         const auto row = pressedRowData_;
         pressedRow_ = false;
         const auto* hit = HitRow(point);
-        const std::wstring keyOfRow = std::to_wstring(row.type) + L"|" + Wide(row.id) + L"|" + row.path + L"|" +
-                                      std::to_wstring(row.index) + L"|" + std::to_wstring(static_cast<int>(row.rect.y));
-        const std::wstring keyOfHit = hit ? std::to_wstring(hit->type) + L"|" + Wide(hit->id) + L"|" + hit->path + L"|" +
-                                                 std::to_wstring(hit->index) + L"|" + std::to_wstring(static_cast<int>(hit->rect.y))
-                                           : std::wstring();
-        if (hit && keyOfHit == keyOfRow) ActivateRow(row, point.x);
+        if (hit && hit->Key() == row.Key()) ActivateRow(row, point.x);
         layoutDirty_ = true;
         return;
     }
@@ -2147,6 +2208,7 @@ bool Workbench::ContextMenu(std::optional<xgui::Point> point) {
 
 void Workbench::Blur() {
     hotTab_ = {};
+    SetPanelHover(nullptr);
     ClearTooltip();
     ClearKeyboardFocus();
     if (termMouse_) {
@@ -2173,11 +2235,7 @@ int Workbench::Cursor() const {
     if (remoteOpen_) return remoteTargetRect_.Contains(mouse_) || remotePasswordRect_.Contains(mouse_) ? 2 : 0;
     if (paletteOpen_) return paletteInputRect_.Contains(mouse_) ? 2 : 0;
     if (settingsOpen_) {
-        for (const Control* control : {static_cast<const Control*>(&settingsSystem_),
-                                       static_cast<const Control*>(&settingsLight_),
-                                       static_cast<const Control*>(&settingsDark_),
-                                       static_cast<const Control*>(&settingsGit_),
-                                       static_cast<const Control*>(&settingsClose_)})
+        for (const auto* control : settingsControls_)
             if (control->Bounds().Contains(mouse_) && control->AcceptsPointer()) return 1;
         return 0;
     }
@@ -2336,6 +2394,10 @@ xgui::Input* Workbench::FocusedInput() {
 
 xgui::Rect Workbench::Tick(float seconds) {
     xgui::Rect dirty = ActiveView().Tick(seconds);
+    if ((settingsOpen_ || paletteOpen_ || remoteOpen_) && dialogEnter_.Tick(seconds)) dirty = bounds_;
+    if (fileIndicator_.center.Tick(seconds)) dirty = dirty.Union(fileTabBarRect_);
+    if (termIndicator_.center.Tick(seconds)) dirty = dirty.Union(termTabBarRect_);
+    if (panelHover_.Tick(seconds)) dirty = dirty.Union(panelHoverDamage_);
     if (!tooltipKey_.empty() && !tooltipVisible_) {
         tooltipWait_ += seconds;
         if (tooltipWait_ >= .7f) {
@@ -2344,7 +2406,7 @@ xgui::Rect Workbench::Tick(float seconds) {
         }
     }
     for (auto* control : controls_) {
-        const bool animated = control->TickAnimation(seconds);
+        const bool animated = control->TickAnimation(settings_.animations ? seconds : kFinishMotionSeconds);
         if (control->Tick(seconds) || animated) dirty = dirty.Union(control->Bounds().Inflate(3));
     }
     SyncGit();
@@ -2399,9 +2461,15 @@ void Workbench::Paint(Renderer& renderer, Rect dirty) {
     PaintSplitter(renderer, 1, leftSplit_);
     PaintSplitter(renderer, 2, rightSplit_);
     PaintSplitter(renderer, 3, bottomSplit_);
-    if (paletteOpen_) PaintPalette(renderer);
-    if (remoteOpen_) PaintRemoteDialog(renderer);
-    if (settingsOpen_) PaintSettings(renderer);
+    if (paletteOpen_ || remoteOpen_ || settingsOpen_) {
+        const float t = dialogEnter_.Value();
+        draw_.FillRect(bounds_, Color::Black((settingsOpen_ ? .30f : .28f) * t));
+        if (t < 1.f) draw_.PushLayer(std::min(1.f, t * 1.6f));
+        if (paletteOpen_) PaintPalette(renderer);
+        else if (remoteOpen_) PaintRemoteDialog(renderer);
+        else PaintSettings(renderer);
+        if (t < 1.f) draw_.PopLayer();
+    }
     PaintTooltip(renderer);
 }
 
@@ -2531,8 +2599,16 @@ void Workbench::PaintTabs(Renderer& renderer, const TabStrip& strip) {
         join(face.x - bend, 0.f);
         join(face.R() + bend, 90.f);
 
+        auto& indicator = strip.terminal ? termIndicator_ : fileIndicator_;
+        const auto id = strip.terminal ? termTabs_[strip.active]->id : fileTabs_[strip.active]->id;
+        // 标签主体和命中区域立即切换。仅选中项变化时移动强调线，窗口缩放直接对齐。
+        if (settings_.animations && indicator.tabId && indicator.tabId != id)
+            indicator.center.Set(face.CX(), .18f, curves::decelerateMin);
+        else if (indicator.center.Target() != face.CX())
+            indicator.center.Jump(face.CX());
+        indicator.tabId = id;
         const float mark = snap(std::min(36.f, face.w * .45f));
-        draw_.FillRound({snap(face.CX() - mark * .5f), face.y, mark, snap(2.f)}, 1.5f, accent);
+        draw_.FillRound({snap(indicator.center.Value() - mark * .5f), face.y, mark, snap(2.f)}, 1.5f, accent);
     }
     TextSpec spec;
     spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
@@ -2720,22 +2796,24 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
     const auto accent = theme_.ColorOf("surface.accent", Color{});
     const auto hover = theme_.ColorOf("item.hover", Color{});
     const auto line = theme_.ColorOf("stroke.subtle", Color{});
-    const std::wstring key = std::to_wstring(row.type) + L"|" + Wide(row.id) + L"|" + row.path + L"|" +
-                             std::to_wstring(row.index) + L"|" + std::to_wstring(static_cast<int>(row.rect.y));
+    const auto key = row.Key();
     const bool hot = row.type != PanelRow::Info && !hotKey_.empty() && key == hotKey_;
+    const float opacity = panelHover_.Opacity(key, hot);
+    const auto fill = hover.WithAlpha(hover.a * opacity);
     const bool pressed = pressedRow_ && hot && mouse_.x >= row.rect.x && mouse_.x < row.rect.R();
     TextSpec spec;
     spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
     spec.size = 12;
     spec.ellipsis = true;
     if (row.type == PanelRow::Close) {
-        if (hot) draw_.FillRound(row.rect, 4, hover);
+        if (opacity > 0.f) draw_.FillRound(row.rect, 4, fill);
         const float x = row.rect.CX(), y = row.rect.CY();
         draw_.Line({x - 4, y - 4}, {x + 4, y + 4}, 1.2f, hot ? primary : secondary);
         draw_.Line({x - 4, y + 4}, {x + 4, y - 4}, 1.2f, hot ? primary : secondary);
         return;
     }
-    if (hot) draw_.FillRound({row.rect.x, row.rect.y + 1, row.rect.w, row.rect.h - 2}, 5, pressed ? line : hover);
+    if (pressed || opacity > 0.f)
+        draw_.FillRound({row.rect.x, row.rect.y + 1, row.rect.w, row.rect.h - 2}, 5, pressed ? line : fill);
     if (row.strong) {
         draw_.FillRound({row.rect.x, row.rect.y + 1, row.rect.w, row.rect.h - 2}, 5, accent.WithAlpha(.15f));
         draw_.FillRound({row.rect.x + 3.f, row.rect.y + 6.f, 3.f, row.rect.h - 12.f}, 1.5f, accent);
@@ -2796,7 +2874,6 @@ void Workbench::PaintRemoteDialog(Renderer& renderer) {
     const auto line = theme_.ColorOf("stroke.subtle", Color{});
     const auto primary = theme_.ColorOf("text.primary", Color{});
     const auto tertiary = theme_.ColorOf("text.tertiary", Color{});
-    draw_.FillRect(bounds_, Color::Black(.28f));
     draw_.FillRound({remoteDialogRect_.x, remoteDialogRect_.y + 2, remoteDialogRect_.w, remoteDialogRect_.h}, 8, Color::Black(.14f));
     draw_.FillRound(remoteDialogRect_, 8, overlay);
     draw_.StrokeRound(remoteDialogRect_, 8, 1, line);
@@ -2852,7 +2929,6 @@ void Workbench::PaintPalette(Renderer& renderer) {
     const auto primary = theme_.ColorOf("text.primary", Color{});
     const auto tertiary = theme_.ColorOf("text.tertiary", Color{});
     const auto disabled = theme_.ColorOf("text.disabled", Color{});
-    draw_.FillRect(bounds_, Color::Black(.28f));
     draw_.FillRound({paletteRect_.x, paletteRect_.y + 2, paletteRect_.w, paletteRect_.h}, 8, Color::Black(.14f));
     draw_.FillRound(paletteRect_, 8, overlay);
     draw_.StrokeRound(paletteRect_, 8, 1, line);
@@ -2902,7 +2978,6 @@ void Workbench::PaintSettings(Renderer& renderer) {
     const auto primary = theme_.ColorOf("text.primary", Color{});
     const auto secondary = theme_.ColorOf("text.secondary", Color{});
     const auto tertiary = theme_.ColorOf("text.tertiary", Color{});
-    draw_.FillRect(bounds_, Color::Black(.30f));
     draw_.FillRound({settingsRect_.x, settingsRect_.y + 2, settingsRect_.w, settingsRect_.h},
                     8, Color::Black(.14f));
     draw_.FillRound(settingsRect_, 8, overlay);
@@ -2928,21 +3003,15 @@ void Workbench::PaintSettings(Renderer& renderer) {
     hint.family = family;
     hint.size = 11;
     hint.wrap = true;
-    const auto hintId = renderer.AddText(L"主题设置会立即生效，并保存到本地配置。", hint, settingsRect_.w - 48);
-    draw_.Text(hintId, {settingsRect_.x + 24, settingsRect_.y + 84, settingsRect_.w - 48, 18}, tertiary);
-
+    draw_.FillRect({settingsRect_.x + 24, settingsRect_.y + 178, settingsRect_.w - 48, 1}, line);
     const auto gitId = renderer.AddText(L"Git", label, settingsRect_.w - 48);
-    draw_.Text(gitId, {settingsRect_.x + 24, settingsRect_.y + 150, settingsRect_.w - 48, 18}, primary);
-    draw_.FillRect({settingsRect_.x + 24, settingsRect_.y + 178, settingsRect_.w - 48, 1}, line.WithAlpha(.7f));
-    settingsSystem_.Paint(renderer, draw_, settingsSystem_.Style());
-    settingsLight_.Paint(renderer, draw_, settingsLight_.Style());
-    settingsDark_.Paint(renderer, draw_, settingsDark_.Style());
-    settingsGit_.Paint(renderer, draw_, settingsGit_.Style());
-    draw_.FillRect({settingsRect_.x + 24, settingsRect_.B() - 72, settingsRect_.w - 48, 1}, line);
-    settingsClose_.Paint(renderer, draw_, settingsClose_.Style());
-    const auto footId = renderer.AddText(L"文件名和导航路径会使用 Git 状态颜色：新增/未跟踪、修改、重命名、删除或冲突。",
-                                         hint, settingsRect_.w - 48);
-    draw_.Text(footId, {settingsRect_.x + 24, settingsRect_.B() - 58, settingsRect_.w - 152, 34}, secondary);
+    draw_.Text(gitId, {settingsRect_.x + 24, settingsRect_.y + 190, settingsRect_.w - 48, 18}, primary);
+    const auto hintId = renderer.AddText(L"用颜色区分新增、未跟踪、修改、重命名、删除和冲突。", hint, settingsRect_.w - 76);
+    draw_.Text(hintId, {settingsRect_.x + 52, settingsRect_.y + 246, settingsRect_.w - 76, 34}, tertiary);
+    draw_.FillRect({settingsRect_.x + 24, settingsRect_.B() - 64, settingsRect_.w - 48, 1}, line);
+    const auto footId = renderer.AddText(L"更改立即生效并自动保存。", hint, settingsRect_.w - 152);
+    draw_.Text(footId, {settingsRect_.x + 24, settingsRect_.B() - 40, settingsRect_.w - 152, 18}, secondary);
+    for (auto* control : settingsControls_) control->Paint(renderer, draw_, control->Style());
 }
 
 }

@@ -5,6 +5,7 @@
 #include "main/ShellIcons.h"
 #include "ui/FileMenu.h"
 #include "ui/GitStatus.h"
+#include "ui/Motion.h"
 
 #include <xgui/components/BreadcrumbBar.h>
 #include <xgui/components/Button.h>
@@ -62,6 +63,7 @@ public:
                       std::function<void(FileOperationRequest)> operation = {}, ShellIcons* icons = nullptr,
                       std::shared_ptr<FileIconCache> cache = {});
     void SetDark(bool dark);
+    void SetAnimations(bool enabled);
     void SetFrame(xgui::Rect frame, xgui::Rect toolbar = {});
     void SetWorkbenchActions(std::function<void(xgui::Menu&)> operations, std::function<void(bool)> changeTheme,
                              std::function<void()> openSettings = {});
@@ -117,6 +119,7 @@ public:
     Row VisibleRow(int index) const;
     const std::wstring& OperationStatus() const { return operationStatus_; }
     bool TooltipVisible() const { return tooltipVisible_; }
+    bool TooltipPending() const { return !tooltipKey_.empty() && !tooltipVisible_; }
     const xgui::Rect& RetryRect() const { return retry_.Bounds(); }
     const xgui::Rect& ClearFilterRect() const { return clearFilter_.Bounds(); }
     const xgui::Rect& EmptyActionRect() const { return emptyAction_.Bounds(); }
@@ -131,7 +134,7 @@ private:
         bool descending = false;
     };
 
-    class ToolbarInput final : public xgui::Input {
+    class ToolbarInput final : public MotionInput {
     public:
         void Paint(xgui::Renderer&, xgui::DrawList&, const xgui::StyleSnapshot&) override;
         void OnPointerMove(const xgui::Point& point) override;
@@ -267,6 +270,10 @@ private:
     SortColumn sortColumn_ = SortColumn::Name;
     bool descending_ = false;
     ViewMode viewMode_ = ViewMode::Details;
+    bool animations_ = true;
+    xgui::Motion viewPosition_;
+    HoverFade<int> rowHover_;
+    xgui::Rect rowHoverDamage_;
     int columns_ = 1, focusIndex_ = -1;
     float cellWidth_ = 1;
     xgui::Point pointer_{-1, -1};
