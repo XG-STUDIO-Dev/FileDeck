@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,7 +32,7 @@ public:
 
     explicit Workbench(std::function<void(std::wstring)> open, std::function<void()> close = {},
                        std::function<void(FileOperationRequest)> operation = {}, std::wstring layoutPath = {},
-                       ShellIcons* icons = nullptr, std::function<void()> terminalNotify = {},
+                       ShellIcons* icons = nullptr, std::function<void()> requestTick = {},
                        std::function<void(std::wstring, int, std::wstring, std::wstring)> remoteConnect = {},
                        std::function<void(uint32_t)> remoteDisconnect = {});
     ~Workbench();
@@ -113,6 +114,7 @@ public:
     const xgui::Rect& MoreButtonRect() const { return moreButton_.Bounds(); }
     const xgui::Rect& RestorePanelsRect() const { return restorePanelsButton_.Bounds(); }
     bool TooltipVisible() const { return tooltipVisible_; }
+    const std::wstring& TooltipText() const { return tooltipText_; }
     bool TooltipPending() const {
         return !settingsOpen_ && ((!tooltipKey_.empty() && !tooltipVisible_) || ActiveView().TooltipPending() ||
                                   (otherFile_ && otherFile_->view->TooltipPending()));
@@ -185,9 +187,8 @@ private:
     void PaintTabs(xgui::Renderer& renderer, const TabStrip& strip);
 
     struct GitInfo {
-        std::wstring key;
+        bool loading = false;
         std::wstring root;
-        bool repo = false;
         std::wstring branch;
         size_t changeCount = 0;
         std::vector<std::pair<std::wstring, std::wstring>> changes;
@@ -196,10 +197,14 @@ private:
     };
     struct GitState {
         std::mutex mutex;
-        bool cancelled = false;
-        bool ready = false;
         uint64_t generation = 0;
-        GitInfo info;
+        std::optional<GitInfo> ready;
+
+        uint64_t Reset() {
+            std::lock_guard lock(mutex);
+            ready.reset();
+            return ++generation;
+        }
     };
     struct QuickFolder {
         std::wstring path;
@@ -233,7 +238,6 @@ private:
     void LoadQuickFolders();
     void Layout(xgui::Renderer& renderer);
     void BuildPanels();
-    bool ToolPageAvailable(std::string_view id) const;
     void Paint(xgui::Renderer& renderer, xgui::Rect dirty);
     void PaintRow(xgui::Renderer& renderer, const PanelRow& row);
     void PaintCaption(xgui::Renderer& renderer);
@@ -254,7 +258,7 @@ private:
     void ExecutePaletteActive();
     void UpdatePath(bool refresh = false);
     void SyncGit();
-    void QueryGit(const std::wstring& path);
+    void QueryGit(const std::wstring& path, uint64_t generation);
     void ApplyGitToViews();
     GitStatus GitStatusForPath(const std::wstring& path) const;
     void ActivateRow(const PanelRow& row, bool close);
@@ -299,7 +303,7 @@ private:
     std::vector<std::unique_ptr<TermTab>> termTabs_;
     size_t activeTerm_ = 0;
     uint64_t nextTermTabId_ = 1;
-    std::function<void()> terminalNotify_;
+    std::function<void()> requestTick_;
     std::function<void()> closeCallback_;
     std::function<void(FileOperationRequest)> operationCallback_;
     ShellIcons* shellIcons_ = nullptr;
@@ -420,7 +424,6 @@ private:
     bool allPanelsClosed_ = false;
 
     std::shared_ptr<GitState> gitState_ = std::make_shared<GitState>();
-    uint64_t gitGeneration_ = 0, gitApplied_ = 0;
     GitInfo git_;
 };
 

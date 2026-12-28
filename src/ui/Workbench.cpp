@@ -308,16 +308,16 @@ Workbench::TabStrip Workbench::ComputeTabs(bool terminal) const {
 
 Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void()> close,
                      std::function<void(FileOperationRequest)> operation, std::wstring layoutPath, ShellIcons* icons,
-                     std::function<void()> terminalNotify,
+                     std::function<void()> requestTick,
                      std::function<void(std::wstring, int, std::wstring, std::wstring)> remoteConnect,
                      std::function<void(uint32_t)> remoteDisconnect)
     : open_(std::move(open)),
       remoteConnect_(std::move(remoteConnect)),
       remoteDisconnect_(std::move(remoteDisconnect)),
+      requestTick_(std::move(requestTick)),
       closeCallback_(std::move(close)),
       operationCallback_(std::move(operation)),
-      shellIcons_(icons),
-      terminalNotify_(std::move(terminalNotify)) {
+      shellIcons_(icons) {
     for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.git.commits", "panel.tabs", "panel.quick",
                            "panel.favorites", "panel.pc", "panel.network", "panel.terminal"})
         panels_[id] = true;
@@ -455,8 +455,7 @@ Workbench::~Workbench() {
         moreMenu_->Close();
         moreMenu_.reset();
     }
-    std::lock_guard lock(gitState_->mutex);
-    gitState_->cancelled = true;
+    gitState_->Reset();
 }
 
 void Workbench::SetDark(bool dark) {
@@ -591,7 +590,7 @@ std::unique_ptr<Workbench::TermTab> Workbench::MakeTermTab() {
     auto tab = std::make_unique<TermTab>();
     tab->id = nextTermTabId_++;
     tab->title = L"PowerShell " + std::to_wstring(tab->id);
-    tab->term = std::make_unique<TerminalPanel>(terminalNotify_);
+    tab->term = std::make_unique<TerminalPanel>(requestTick_);
     tab->term->SetDark(dark_);
     tab->term->SetAnimations(settings_.animations);
     const auto& cur = ActiveView().Current();
@@ -889,32 +888,31 @@ void Workbench::UpdatePath(bool refresh) {
     if (!changed && !refresh) return;
     lastPath_ = path;
     const bool remote = path.starts_with(L"sftp://");
-    if (remote || path == kComputerPath || current->error || !current->complete) {
-        git_ = GitInfo{};
-        ++gitGeneration_;
+    const bool local = !path.empty() && !remote && path != kComputerPath && !current->error;
+    const auto generation = gitState_->Reset();
+    if (changed || !local) {
+        git_ = {};
+        git_.loading = local;
         ApplyGitToViews();
-        if (remote) remoteNotice_.clear();
-    } else {
+    }
+    if (remote) remoteNotice_.clear();
+    if (local && current->complete) {
         ActiveTerm().SetCwd(path);
-        QueryGit(path);
+        QueryGit(path, generation);
     }
     layoutDirty_ = true;
 }
 
-void Workbench::QueryGit(const std::wstring& path) {
-    const uint64_t generation = ++gitGeneration_;
-    if (path.empty()) return;
-    auto state = gitState_;
-    std::thread([state, path, generation] {
+void Workbench::QueryGit(const std::wstring& path, uint64_t generation) {
+    std::thread([state = gitState_, notify = requestTick_, path, generation] {
         GitInfo info;
-        info.key = path;
         const auto rev = RunGit(path, L"rev-parse --show-toplevel --is-inside-work-tree");
         const auto revLines = SplitLines(rev.text);
         if (rev.code == 0 && revLines.size() >= 2 && Trim(revLines[1]) == L"true") {
-            info.repo = true;
             info.root = Trim(revLines[0]);
             const auto rootKey = NormalizeGitPath(info.root);
-            const auto status = RunGit(path, L"-c core.quotepath=false status --porcelain=v1 -b --untracked-files=all");
+            // 默认 status 会创建 .git/index.lock，根目录监听可能因此反复触发下一轮查询。
+            const auto status = RunGit(path, L"--no-optional-locks -c core.quotepath=false status --porcelain=v1 -b --untracked-files=all");
             for (const auto& line : SplitLines(status.text)) {
                 if (line.starts_with(L"## ")) {
                     std::wstring branch = line.substr(3);
@@ -951,27 +949,22 @@ void Workbench::QueryGit(const std::wstring& path) {
             const auto log = RunGit(path, L"log -5 --pretty=format:\"%h %s\"");
             info.commits = SplitLines(log.text);
         }
-        std::lock_guard lock(state->mutex);
-        if (state->cancelled || state->generation > generation) return;
-        state->info = std::move(info);
-        state->generation = generation;
-        state->ready = true;
+        {
+            std::lock_guard lock(state->mutex);
+            if (state->generation != generation) return;
+            state->ready = std::move(info);
+        }
+        if (notify) notify();
     }).detach();
 }
 
 void Workbench::SyncGit() {
-    GitInfo info;
-    bool have = false;
     {
         std::lock_guard lock(gitState_->mutex);
-        if (gitState_->ready && gitState_->generation == gitGeneration_ && gitGeneration_ != gitApplied_) {
-            info = gitState_->info;
-            gitApplied_ = gitState_->generation;
-            have = true;
-        }
+        if (!gitState_->ready) return;
+        git_ = std::move(*gitState_->ready);
+        gitState_->ready.reset();
     }
-    if (!have) return;
-    git_ = std::move(info);
     ApplyGitToViews();
     layoutDirty_ = true;
 }
@@ -982,7 +975,7 @@ void Workbench::ApplyGitToViews() {
 }
 
 GitStatus Workbench::GitStatusForPath(const std::wstring& path) const {
-    if (!settings_.gitDecorations || !git_.repo || git_.root.empty()) return GitStatus::None;
+    if (!settings_.gitDecorations || git_.root.empty()) return GitStatus::None;
     const auto key = NormalizeGitPath(path);
     const auto root = NormalizeGitPath(git_.root);
     if (key != root && !key.starts_with(root + L"\\")) return GitStatus::None;
@@ -1466,7 +1459,7 @@ void Workbench::Layout(Renderer& renderer) {
     bottomH_ = std::clamp(bottomH_, 90.f, std::max(90.f, h - kCaptionH - topH - kTabBarH - kSideBand - 152.f));
 
     leftShown_ = false;
-    for (const auto& page : kToolPages) leftShown_ |= ToolPageAvailable(page.id);
+    for (const auto& page : kToolPages) leftShown_ |= PanelVisible(page.id);
     rightShown_ = PanelVisible("panel.tabs") || PanelVisible("panel.quick") || PanelVisible("panel.favorites") ||
                   PanelVisible("panel.pc") || PanelVisible("panel.network");
     bottomShown_ = PanelVisible("panel.terminal");
@@ -1589,10 +1582,6 @@ void Workbench::Layout(Renderer& renderer) {
     layoutDirty_ = false;
 }
 
-bool Workbench::ToolPageAvailable(std::string_view id) const {
-    return PanelVisible(id) && (git_.repo || !id.starts_with("panel.git"));
-}
-
 void Workbench::BuildPanels() {
     rows_.clear();
     remoteRetryRect_ = {};
@@ -1646,7 +1635,7 @@ void Workbench::BuildPanels() {
         std::array<const ToolPage*, std::size(kToolPages)> pages{};
         size_t pageCount = 0;
         for (const auto& page : kToolPages)
-            if (ToolPageAvailable(page.id)) pages[pageCount++] = &page;
+            if (PanelVisible(page.id)) pages[pageCount++] = &page;
         const auto* active = pages.front();
         for (size_t i = 0; i < pageCount; ++i) if (pages[i]->id == leftPage_) active = pages[i];
         const bool switched = displayedPage_ != active->id;
@@ -1691,8 +1680,10 @@ void Workbench::BuildPanels() {
                 row.detail = row.text + L"  连接失败：" + row.trailing;
             }
         }
-        if (git_.repo) {
-            if (displayedPage_ == "panel.git") {
+        if (displayedPage_ == "panel.git" || displayedPage_ == "panel.git.commits") {
+            if (git_.root.empty()) {
+                add(PanelRow::Info, git_.loading ? L"正在检查 Git…" : L"此目录非Git目录");
+            } else if (displayedPage_ == "panel.git") {
                 add(PanelRow::Branch, git_.branch.empty() ? L"(detached)" : git_.branch);
                 for (const auto& [code, change] : git_.changes) {
                     auto path = change;
@@ -1706,8 +1697,7 @@ void Workbench::BuildPanels() {
                 if (git_.changeCount > git_.changes.size())
                     add(PanelRow::Info, L"另有 " + std::to_wstring(git_.changeCount - git_.changes.size()) + L" 项更改", 0xE712);
                 if (git_.changes.empty()) add(PanelRow::Info, L"工作区干净", 0xE73E);
-            }
-            if (displayedPage_ == "panel.git.commits") {
+            } else {
                 for (size_t i = 0; i < git_.commits.size(); ++i) {
                     const auto& commit = git_.commits[i];
                     const auto space = commit.find(L' ');

@@ -10,6 +10,7 @@
 #include <xgcore/xgcore.h>
 #include <xgui/Materials/Mica/Mica.h>
 #include <xgui/Popup.h>
+#include <process.h>
 #include <shlobj.h>
 
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <semaphore>
 #include <stdexcept>
 
 namespace {
@@ -1824,13 +1826,11 @@ void TestWorkbench() {
         std::ifstream file(layout);
         return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
     };
-    const auto changes = selectPage(162);
-    if (changes.find("\"leftPage\": \"panel.git\"") != std::string::npos) {
-        Check(renderer.SavePng(L"workbench-git.png"), "save workbench git");
-        Check(selectPage(227).find("\"leftPage\": \"panel.git.commits\"") != std::string::npos,
-              "switch from changes to commits");
-        Check(renderer.SavePng(L"workbench-commits.png"), "save git commits");
-    }
+    Check(selectPage(162).find("\"leftPage\": \"panel.git\"") != std::string::npos, "switch to changes");
+    Check(renderer.SavePng(L"workbench-git.png"), "save workbench git");
+    Check(selectPage(227).find("\"leftPage\": \"panel.git.commits\"") != std::string::npos,
+          "switch from changes to commits");
+    Check(renderer.SavePng(L"workbench-commits.png"), "save git commits");
     selectPage(32);
 
     workbench.SetDark(true);
@@ -1889,12 +1889,107 @@ void TestWorkbench() {
 
 struct TemporarySettings {
     std::wstring directory;
-    TemporarySettings() {
-        Check(xgfs::CreateTempDir(L".", directory), "create isolated workbench settings");
+    explicit TemporarySettings(const std::wstring& parent = L".") {
+        Check(xgfs::CreateTempDir(parent, directory), "create isolated workbench settings");
     }
     ~TemporarySettings() { xgfs::Remove(directory, true); }
     std::wstring Layout() const { return xgfs::Join(directory, L"layout.json"); }
 };
+
+void TestGitPanels() {
+    TemporarySettings config(L"");
+    const auto outside = std::filesystem::path(config.directory) / L"outside";
+    std::filesystem::create_directory(outside);
+    std::ofstream(std::filesystem::path(config.Layout()))
+        << R"({"left":150,"panels":{"panel.terminal":false}})";
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(900, 430), "git panel renderer");
+    std::counting_semaphore<> listingReady{0};
+    LocalDirectory provider([&] { listingReady.release(); });
+    auto gitReady = std::make_shared<std::binary_semaphore>(0);
+    Workbench bench([&](std::wstring path) { provider.Open(std::move(path)); }, {}, {}, config.Layout(),
+                    nullptr, [gitReady] { gitReady->release(); });
+    const auto draw = [&] { bench.Draw(renderer, renderer.ClientRect()); };
+    const auto open = [&](const std::filesystem::path& path) {
+        bench.OpenFolders(path.wstring(), {});
+        for (;;) {
+            Check(listingReady.try_acquire_for(5s), "timeout waiting for git test directory");
+            const auto listing = provider.Take();
+            if (!listing) continue; // Open 会丢弃上一目录尚未消费的监听快照。
+            Check(!listing->error && listing->watching, "read watched git test directory");
+            bench.ShowPane(listing, false);
+            if (listing->complete) break;
+        }
+        draw();
+    };
+    const auto sync = [&] {
+        // 窗口空闲、动画计时器已关闭时，仅收到后台通知才 Tick。
+        Check(gitReady->try_acquire_for(10s), "git completion must wake an idle workbench");
+        const auto dirty = bench.Tick(0);
+        Check(dirty.Contains({50, 125}), "git completion repaints the left panel");
+        bench.Draw(renderer, dirty);
+    };
+    const auto select = [&](float x) {
+        const xgui::Point tab{x, 413};
+        bench.Press(tab, false);
+        bench.Release(tab);
+        draw();
+    };
+    const auto text = [&](float y) {
+        bench.Move({50, y});
+        const auto value = bench.TooltipText();
+        bench.Move({-1, -1});
+        return value;
+    };
+    open(outside);
+    sync();
+    select(94);
+    Check(text(88) == L"Git 更改" && text(125) == L"此目录非Git目录", "changes outside a repository");
+    select(131);
+    Check(text(88) == L"Git 提交" && text(125) == L"此目录非Git目录", "commits outside a repository");
+
+    const auto root = std::filesystem::current_path();
+    open(root.wstring() + L"\\");
+    sync();
+    const auto title = text(88);
+    Check(title.starts_with(L"Git 提交") && title.find(L'(') != std::wstring::npos && !text(125).empty(),
+          "first visit to repository root shows commits");
+    select(94);
+    const auto branch = text(125);
+    Check(text(88).starts_with(L"Git 更改") && !branch.empty(), "changes page shows branch");
+    open(root / L"src");
+    sync();
+    Check(text(125) == branch, "subdirectory belongs to the same worktree");
+    open(root);
+    sync();
+    Check(text(125) == branch, "return to repository root");
+    open(outside);
+    Check(text(125) == L"正在检查 Git…", "previous branch cleared on navigation");
+    sync();
+    Check(text(88) == L"Git 更改" && text(125) == L"此目录非Git目录", "leaving a repository retains selected page");
+
+    // 只在独立仓库检查 .git 时间戳，开发目录可能同时被其他 Git 客户端写入。
+    const auto empty = outside.parent_path() / L"empty repo";
+    const auto arg = L"\"" + empty.wstring() + L"\"";
+    Check(_wspawnlp(_P_WAIT, L"git.exe", L"git.exe", L"init", L"-q", arg.c_str(), nullptr) == 0,
+          "initialize isolated git repository");
+    const auto stamp = std::filesystem::last_write_time(empty / L".git");
+    select(131);
+    open(empty);
+    sync();
+    Check(text(125) == L"暂无提交", "repository with no commits is still recognized");
+    Check(std::filesystem::last_write_time(empty / L".git") == stamp, "git query must not update watched .git");
+
+    open(root);
+    Check(gitReady->try_acquire_for(10s), "git result pending before switching directories");
+    auto computer = std::make_shared<Listing>();
+    computer->path = kComputerPath;
+    computer->complete = true;
+    bench.Show(computer);
+    bench.Tick(0);
+    draw();
+    Check(text(125) == L"此目录非Git目录", "discard completed git result after navigation");
+}
 
 void TestSidebars() {
     TemporarySettings config;
@@ -1930,7 +2025,7 @@ void TestSidebars() {
     };
     draw();
     const xgui::Point left{50, 135}, right{710, 90}, path{710, 121};
-    const xgui::Point toolbox{36, 413}, remote{112, 413}, title{50, 88};
+    const xgui::Point toolbox{19, 413}, remote{56, 413}, title{50, 88};
     Check(bench.DropAt(path).directory.empty(), "navigation does not create a tag");
     auto parent = std::make_shared<Listing>();
     parent->path = L"C:\\Projects";
@@ -2020,6 +2115,13 @@ void TestSidebars() {
         opened.clear();
         click({left.x, tools->Bounds().B() - 22});
         Check(opened == L"sftp://8/" && places->Offset() == places->MaxOffset(), "left scroll isolated");
+        auto remoteFolder = std::make_shared<Listing>();
+        remoteFolder->path = opened;
+        remoteFolder->complete = true;
+        bench.Show(remoteFolder);
+        click({94, 413});
+        Check(tools->Offset() == 0 && tools->MaxOffset() == 0, "empty git page resets the scroll position");
+        if (dpi == 96) Check(renderer.SavePng(L"sidebar-git-outside.png"), "save narrow git empty state");
         bench.Show(listing);
         click(toolbox);
         Check(tools->Offset() == 0 && tools->MaxOffset() == initial, "toolbox keeps its own scroll");
@@ -3638,6 +3740,7 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "offscreen") TestOffscreen();
         else if (std::string_view(argv[1]) == "views") TestViews();
         else if (std::string_view(argv[1]) == "workbench") TestWorkbench();
+        else if (std::string_view(argv[1]) == "git") TestGitPanels();
         else if (std::string_view(argv[1]) == "sidebars") TestSidebars();
         else if (std::string_view(argv[1]) == "animations") TestAnimations();
         else if (std::string_view(argv[1]) == "icons") TestIcons();

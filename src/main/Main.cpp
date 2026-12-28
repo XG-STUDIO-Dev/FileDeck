@@ -30,7 +30,7 @@ constexpr UINT listingReady = WM_APP + 1;
 constexpr UINT operationReady = WM_APP + 2;
 constexpr UINT menuReady = WM_APP + 3;
 constexpr UINT iconsReady = WM_APP + 4;
-constexpr UINT terminalReady = WM_APP + 5;
+constexpr UINT workbenchReady = WM_APP + 5;
 constexpr UINT remoteReady = WM_APP + 6;
 constexpr UINT drivesReady = WM_APP + 7;
 
@@ -86,7 +86,7 @@ public:
                 [this](filedeck::FileOperationRequest request) {
                     operations_.Enqueue(std::move(request));
                 },
-                {}, &icons_, [hwnd] { PostMessageW(hwnd, terminalReady, 0, 0); },
+                {}, &icons_, [hwnd] { PostMessageW(hwnd, workbenchReady, 0, 0); },
                      [this](std::wstring host, int port, std::wstring user, std::wstring password) {
                          remote_.Connect(host, port, user, password);
                      },
@@ -160,7 +160,7 @@ public:
         case iconsReady:
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
-        case terminalReady:
+        case workbenchReady:
             if (auto dirty = view_.Tick(0.f); !dirty.Empty()) Invalidate(dirty);
             return 0;
         case remoteReady: {

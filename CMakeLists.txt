@@ -120,6 +120,7 @@ if(BUILD_TESTING)
     add_test(NAME ui.offscreen COMMAND FileDeckTests offscreen)
     add_test(NAME ui.views COMMAND FileDeckTests views)
     add_test(NAME ui.workbench COMMAND FileDeckTests workbench)
+    add_test(NAME ui.git COMMAND FileDeckTests git WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME ui.sidebars COMMAND FileDeckTests sidebars)
     add_test(NAME ui.animations COMMAND FileDeckTests animations)
     add_test(NAME ui.icons COMMAND FileDeckTests icons)
@@ -131,7 +132,7 @@ if(BUILD_TESTING)
     add_test(NAME ui.terminal COMMAND FileDeckTests terminal)
     add_test(NAME core.remote COMMAND FileDeckTests remote)
     set_tests_properties(core.local core.operations core.shellmenu ui.navigation ui.locations ui.operations ui.context
-                         ui.checkboxes ui.marquee ui.filedrag ui.panes ui.settings ui.offscreen ui.views ui.workbench ui.sidebars ui.animations ui.icons
+                         ui.checkboxes ui.marquee ui.filedrag ui.panes ui.settings ui.offscreen ui.views ui.workbench ui.git ui.sidebars ui.animations ui.icons
                          ui.composition ui.dirty ui.terminal-ui ui.tabs ui.titlebar PROPERTIES TIMEOUT 60)
     set_tests_properties(ui.terminal core.remote PROPERTIES TIMEOUT 90)
     if(GO_EXECUTABLE)

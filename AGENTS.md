@@ -53,7 +53,7 @@ C++ 统一使用 MSVC `/MD`（不用 `/MT`），VC 运行库随应用 app-local 
 - 所有面板都接入统一的 View 系统：可关闭、可从“视图”菜单恢复，显示状态/尺寸写 JSON 持久化。分隔条必须有始终可见的拖动带和把手，不能只做透明热区。
 - 第一版只做分隔条缩放、关闭/恢复和布局持久化；跨区域拖拽停靠放二期，不要一上来做完整 VS Code docking。
 - 左侧的“工具箱”先放高频动作入口，不要变成插件平台或脚本市场。
-- Git 更改/Git 提交只在当前目录处于 Git 仓库时显示；用 `git rev-parse --show-toplevel --is-inside-work-tree` 判断，兼容 worktree 的 `.git` 文件。
+- Git 更改和 Git 提交页签由用户独立开关，切换目录时保留选中页；仓库外显示“此目录非Git目录”。后台用 `git rev-parse --show-toplevel --is-inside-work-tree` 判断，兼容子目录和 worktree 的 `.git` 文件。查询状态用 `git --no-optional-locks status`，避免写入索引触发根目录监听；查询结束主动通知 UI。
 - 右侧“标签”先做简单路径映射 + 本地存储，不要碰 NTFS ADS；快速访问、收藏夹、此电脑、网络位置统一走地点/Provider 列表。
 - 边界说死：IDE 样式可以，不做代码编辑器、LSP、扩展市场；否则会重新变成 Web Studio。
 
