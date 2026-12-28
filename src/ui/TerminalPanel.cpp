@@ -770,6 +770,10 @@ void TerminalPanel::SetDark(bool dark) {
     impl_->dirty = true;
 }
 
+xgui::Color TerminalPanel::Background() const {
+    return ThemeOf(impl_->dark).bg;
+}
+
 void TerminalPanel::SetRect(const xgui::Rect& content) {
     if (impl_->rect.x == content.x && impl_->rect.y == content.y && impl_->rect.w == content.w && impl_->rect.h == content.h)
         return;

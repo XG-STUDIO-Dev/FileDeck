@@ -122,17 +122,15 @@ private:
         std::wstring title;
         std::unique_ptr<TerminalPanel> term;
     };
-    struct TermTabsGeom {
-        std::vector<xgui::Rect> tabs;
-        std::vector<xgui::Rect> closes;
-        xgui::Rect plus;
-        xgui::Rect hitBand;
-        float tabsEnd = 0.f;
-    };
-    struct FileTabsGeom {
-        std::vector<xgui::Rect> tabs;
-        std::vector<xgui::Rect> closes;
-        xgui::Rect plus;
+    struct TabStrip;
+    struct TabHit {
+        enum Part { None, Body, Close, Add, Previous, Next } part = None;
+        int index = -1;
+        bool terminal = false;
+        bool operator==(const TabHit&) const = default;
+        bool OnTab(bool term, int i) const {
+            return terminal == term && index == i && (part == Body || part == Close);
+        }
     };
 
     FileView& ActiveView() { return *fileTabs_[activeFile_]->view; }
@@ -145,9 +143,10 @@ private:
     void OnTabOpen(uint64_t id, std::wstring path);
     void ResumeFileTab();
     void RequestPathForActive(const std::wstring& path);
-    TermTabsGeom ComputeTermTabs() const;
-    FileTabsGeom ComputeFileTabs() const;
-    void PaintFileTabs(xgui::Renderer& renderer);
+    TabStrip ComputeTabs(bool terminal) const;
+    void HoverTabs(const TabStrip& strip, xgui::Point point);
+    void PressTabs(const TabStrip& strip, xgui::Point point);
+    void PaintTabs(xgui::Renderer& renderer, const TabStrip& strip);
 
     struct GitInfo {
         std::wstring key;
@@ -240,7 +239,6 @@ private:
     std::vector<std::unique_ptr<TermTab>> termTabs_;
     size_t activeTerm_ = 0;
     uint64_t nextTermTabId_ = 1;
-    uint64_t nextTermTitleSeq_ = 1;
     std::function<void()> terminalNotify_;
     std::function<void()> closeCallback_;
     std::function<void(FileOperationRequest)> operationCallback_;
@@ -269,9 +267,9 @@ private:
     bool windowMaximized_ = false;
     xgui::Rect leftSplit_, rightSplit_, bottomSplit_;
     xgui::Rect terminalRect_;
-    xgui::Rect fileTabBarRect_;
-    int hotFileTab_ = -1;
-    int hotTermTab_ = -1;
+    xgui::Rect fileTabBarRect_, termTabBarRect_;
+    int firstFileTab_ = 0, firstTermTab_ = 0;
+    TabHit hotTab_;
     bool termFocused_ = false;
     bool termMouse_ = false;
     bool leftShown_ = true, rightShown_ = true, bottomShown_ = true;

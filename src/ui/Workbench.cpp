@@ -26,13 +26,9 @@ using namespace xgui;
 constexpr float kSideBand = 6.f;
 constexpr float kRowH = 25.f;
 constexpr float kSectionH = 28.f;
-
-void FillTopRoundTab(xgui::DrawList& dl, const xgui::Rect& r, float radius, const xgui::Color& c) {
-    dl.FillRound({r.x, r.y, r.w, std::max(0.f, r.h - radius)}, radius, c);
-    dl.FillRect({r.x, r.y + r.h - radius, r.w, radius}, c);
-}
 constexpr float kCaptionH = 30.f;
-constexpr float kFileTabH = 32.f;
+constexpr float kTabBarH = 32.f;
+constexpr float kTabInset = 4.f;
 constexpr size_t kMaxTermTabs = 16;
 constexpr float kPaletteRowH = 32.f;
 constexpr int kPaletteRows = 7;
@@ -222,6 +218,64 @@ Color GitStatusColor(GitStatus status, bool dark, const Color& fallback) {
 
 }
 
+struct Workbench::TabStrip {
+    Rect bar, plus, previous, next;
+    bool terminal = false;
+    int count = 0, active = 0, first = 0, end = 0;
+    float width = 0;
+
+    Rect Tab(int index) const {
+        return {bar.x + 6.f + (index - first) * width, bar.y + kTabInset, width, bar.h - kTabInset};
+    }
+
+    Rect Close(int index) const {
+        if (!terminal && count == 1) return {};
+        const auto r = Tab(index);
+        return {r.R() - 25.f, r.CY() - 10.f, 20.f, 20.f};
+    }
+
+    TabHit Hit(Point p) const {
+        if (plus.Contains(p)) return {TabHit::Add, -1, terminal};
+        if (previous.Contains(p) && active > 0) return {TabHit::Previous, active - 1, terminal};
+        if (next.Contains(p) && active + 1 < count) return {TabHit::Next, active + 1, terminal};
+        for (int i = first; i < end; ++i) {
+            if (Tab(i).Contains(p)) return {Close(i).Contains(p) ? TabHit::Close : TabHit::Body, i, terminal};
+        }
+        return {};
+    }
+};
+
+Workbench::TabStrip Workbench::ComputeTabs(bool terminal) const {
+    TabStrip s;
+    s.terminal = terminal;
+    s.bar = terminal ? termTabBarRect_ : fileTabBarRect_;
+    s.count = terminal ? TerminalTabCount() : FileTabCount();
+    s.active = terminal ? ActiveTerminalTab() : ActiveFileTab();
+    const bool add = (!terminal || termTabs_.size() < kMaxTermTabs) && s.bar.w >= 94.f;
+    float available = s.bar.w - 10.f - (add ? 28.f : 0.f);
+    if (available < 56.f) return s;
+    const float minWidth = terminal ? 88.f : 96.f;
+    const bool overflow = s.count * minWidth > available && s.count > 1 && available >= 100.f;
+    if (overflow) available -= 44.f;
+    const int visible = std::clamp(static_cast<int>(available / minWidth), 1, s.count);
+    // 只在选中项越界时平移，切换同一屏内的标签时保持鼠标下的位置不变。
+    s.first = std::clamp(terminal ? firstTermTab_ : firstFileTab_,
+                         std::max(0, s.active - visible + 1), std::min(s.active, s.count - visible));
+    s.end = s.first + visible;
+    s.width = std::min(available / visible, terminal ? 144.f : 164.f);
+    const Rect last = s.Tab(s.end - 1);
+    float x = last.R() + 4.f;
+    if (add) {
+        s.plus = {x, last.CY() - 11.f, 24.f, 22.f};
+        x += 28.f;
+    }
+    if (overflow) {
+        s.previous = {x, last.CY() - 11.f, 20.f, 22.f};
+        s.next = {x + 20.f, last.CY() - 11.f, 20.f, 22.f};
+    }
+    return s;
+}
+
 Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void()> close,
                      std::function<void(FileOperationRequest)> operation, std::wstring layoutPath, ShellIcons* icons,
                      std::function<void()> terminalNotify,
@@ -400,7 +454,7 @@ std::unique_ptr<Workbench::FileTab> Workbench::MakeFileTab(const std::wstring& p
 std::unique_ptr<Workbench::TermTab> Workbench::MakeTermTab() {
     auto tab = std::make_unique<TermTab>();
     tab->id = nextTermTabId_++;
-    tab->title = L"PowerShell " + std::to_wstring(nextTermTitleSeq_++);
+    tab->title = L"PowerShell " + std::to_wstring(tab->id);
     tab->term = std::make_unique<TerminalPanel>(terminalNotify_);
     tab->term->SetDark(dark_);
     const auto& cur = ActiveView().Current();
@@ -1056,7 +1110,7 @@ void Workbench::Layout(Renderer& renderer) {
     const float maxSide = std::max(160.f, w * .42f);
     leftW_ = std::clamp(leftW_, 150.f, maxSide);
     rightW_ = std::clamp(rightW_, 170.f, maxSide);
-    bottomH_ = std::clamp(bottomH_, 90.f, std::max(90.f, h - kCaptionH - topH - kFileTabH - kSideBand - 152.f));
+    bottomH_ = std::clamp(bottomH_, 90.f, std::max(90.f, h - kCaptionH - topH - kTabBarH - kSideBand - 152.f));
 
     leftShown_ = PanelVisible("panel.toolbox") || PanelVisible("panel.remote") || (git_.repo && PanelVisible("panel.git"));
     rightShown_ = PanelVisible("panel.tabs") || PanelVisible("panel.quick") || PanelVisible("panel.favorites") ||
@@ -1082,19 +1136,25 @@ void Workbench::Layout(Renderer& renderer) {
     const float centerW = std::max(1.f, rightEdge - frameX);
     leftRect_ = leftShown_ ? Rect{client.x, bodyTop, leftW_, bodyH} : Rect{};
     rightRect_ = rightShown_ ? Rect{client.x + w - rightW_, bodyTop, rightW_, bodyH} : Rect{};
-    fileTabBarRect_ = {frameX, bodyTop, centerW, kFileTabH};
-    viewFrame_ = {frameX, bodyTop + kFileTabH, centerW, std::max(1.f, midBottom - (bodyTop + kFileTabH))};
+    fileTabBarRect_ = {frameX, bodyTop, centerW, kTabBarH};
+    viewFrame_ = {frameX, bodyTop + kTabBarH, centerW, std::max(1.f, midBottom - (bodyTop + kTabBarH))};
     leftSplit_ = leftShown_ ? Rect{client.x + leftW_, bodyTop, kSideBand, bodyH} : Rect{};
     rightSplit_ = rightShown_ ? Rect{rightEdge, bodyTop, kSideBand, bodyH} : Rect{};
     bottomSplit_ = bottomShown_ ? Rect{frameX, viewFrame_.B(), centerW, kSideBand} : Rect{};
     bottomRect_ = bottomShown_ ? Rect{frameX, viewFrame_.B() + kSideBand, centerW, bottomH_} : Rect{};
     if (bottomShown_) {
-        terminalRect_ = {bottomRect_.x + 4, bottomRect_.y + kSectionH, std::max(0.f, bottomRect_.w - 8.f),
-                         std::max(0.f, bottomRect_.h - kSectionH - 4.f)};
+        termTabBarRect_ = {frameX, bottomRect_.y, std::max(0.f, centerW - 36.f), kTabBarH};
+        terminalRect_ = {frameX + 4, termTabBarRect_.B(), std::max(0.f, centerW - 8.f),
+                         std::max(0.f, bottomRect_.h - kTabBarH - 4.f)};
         ActiveTerm().SetRect(terminalRect_);
     } else {
+        termTabBarRect_ = {};
         terminalRect_ = {};
         ActiveTerm().SetRect({});
+    }
+    if (hotTab_.part != TabHit::None && ComputeTabs(hotTab_.terminal).Hit(mouse_) != hotTab_) {
+        hotTab_ = {};
+        ClearTooltip();
     }
 
     auto arrange = [&](Control& control, Rect box) {
@@ -1705,6 +1765,66 @@ bool Workbench::NeedsLayout() const {
     return layoutDirty_ || ActiveView().NeedsLayout();
 }
 
+void Workbench::HoverTabs(const TabStrip& strip, Point point) {
+    const auto hit = strip.Hit(point);
+    if (hit != hotTab_) {
+        hotTab_ = hit;
+        layoutDirty_ = true;
+    }
+    const std::wstring prefix = hit.terminal ? L"term-tab-" : L"file-tab-";
+    const std::wstring kind = hit.terminal ? L"终端标签页" : L"文件夹标签页";
+    switch (hit.part) {
+    case TabHit::Body: {
+        std::wstring title;
+        if (hit.terminal) title = termTabs_[hit.index]->title;
+        else {
+            const auto& tab = *fileTabs_[hit.index];
+            const auto& cur = tab.view->Current();
+            const auto& path = cur ? cur->path : tab.requested;
+            title = path.empty() || path == kComputerPath ? FolderTabTitle(path) : path;
+        }
+        UpdateTooltip(prefix + std::to_wstring(hit.index) + L"|" + title, strip.Tab(hit.index),
+                      kind + L"　" + title, 1);
+        break;
+    }
+    case TabHit::Close:
+        UpdateTooltip(prefix + L"close-" + std::to_wstring(hit.index), strip.Close(hit.index), L"关闭" + kind, 1);
+        break;
+    case TabHit::Add:
+        UpdateTooltip(prefix + L"plus", strip.plus, L"新建" + kind + L"　" +
+                      ShortcutLabel(shortcut::Ctrl | (hit.terminal ? shortcut::Shift : 0) | 'T'), 1);
+        break;
+    case TabHit::Previous:
+        UpdateTooltip(prefix + L"prev", strip.previous, L"上一个" + kind, 1);
+        break;
+    case TabHit::Next:
+        UpdateTooltip(prefix + L"next", strip.next, L"下一个" + kind, 1);
+        break;
+    default:
+        ClearTooltip();
+    }
+}
+
+void Workbench::PressTabs(const TabStrip& strip, Point point) {
+    const auto hit = strip.Hit(point);
+    const bool close = hit.part == TabHit::Close &&
+                       (hit.index == strip.active || hotTab_.OnTab(hit.terminal, hit.index));
+    hotTab_ = {};
+    if (hit.part == TabHit::Add) {
+        if (hit.terminal) NewTerminalTab();
+        else NewFileTab();
+    } else if (hit.index >= 0) {
+        if (hit.terminal) {
+            if (close) CloseTerminalTab(hit.index);
+            else SelectTerminalTab(hit.index);
+            termFocused_ = true;
+            ActiveTerm().SetFocused(true);
+        } else if (close) CloseFileTab(hit.index);
+        else SelectFileTab(hit.index);
+    }
+    layoutDirty_ = true;
+}
+
 void Workbench::Move(xgui::Point point) {
     mouse_ = point;
     if (dragKind_) {
@@ -1757,71 +1877,20 @@ void Workbench::Move(xgui::Point point) {
         if (paletteInputRect_.Contains(point)) paletteInput_.OnPointerMove(point);
         return;
     }
-    if (fileTabBarRect_.Contains(point)) {
-        int hov = -2;
-        const auto geom = ComputeFileTabs();
-        bool tip = false;
-        for (size_t i = 0; i < geom.tabs.size(); ++i) {
-            if (geom.closes[i].Contains(point)) {
-                hov = static_cast<int>(i);
-                UpdateTooltip(L"file-tab-close-" + std::to_wstring(i), geom.closes[i], L"关闭文件夹标签页", 1);
-                tip = true;
-                break;
-            }
-            if (geom.tabs[i].Contains(point)) {
-                hov = static_cast<int>(i);
-                const auto& tab = *fileTabs_[i];
-                const auto& current = tab.view->Current();
-                const std::wstring title = FolderTabTitle(current ? current->path : tab.requested);
-                UpdateTooltip(L"file-tab-" + std::to_wstring(i) + L"|" + title, geom.tabs[i],
-                              L"文件夹标签页　" + title, 1);
-                tip = true;
-                break;
-            }
-        }
-        if (!tip && geom.plus.Contains(point))
-            UpdateTooltip(L"file-tab-plus", geom.plus, L"新建文件夹标签页　" + ShortcutLabel(shortcut::Ctrl | 'T'), 1);
-        else if (!tip && !geom.plus.Contains(point))
-            ClearTooltip();
-        if (hov != hotFileTab_) { hotFileTab_ = hov; layoutDirty_ = true; }
+    if (fileTabBarRect_.Contains(point) || termTabBarRect_.Contains(point)) {
+        ActiveView().Move({-1, -1});
+        HoverTabs(ComputeTabs(termTabBarRect_.Contains(point)), point);
         if (hoverCtl_) {
             hoverCtl_->SetStateBit(ControlState::Hovered, false);
+            hoverCtl_->OnPointerLeave();
             hoverCtl_ = nullptr;
+            layoutDirty_ = true;
         }
-        if (hotKey_.empty() == false || hotSplit_ != 0) { hotKey_.clear(); hotSplit_ = 0; layoutDirty_ = true; }
+        if (!hotKey_.empty() || hotSplit_ != 0) { hotKey_.clear(); hotSplit_ = 0; layoutDirty_ = true; }
         return;
-    } else if (hotFileTab_ != -1) {
-        hotFileTab_ = -1;
-        layoutDirty_ = true;
-    }
-    if (bottomShown_ && ComputeTermTabs().hitBand.Contains(point)) {
-        int hov = -2;
-        const auto geom = ComputeTermTabs();
-        bool tip = false;
-        for (size_t i = 0; i < geom.tabs.size(); ++i) {
-            if (geom.closes[i].Contains(point)) {
-                hov = static_cast<int>(i);
-                UpdateTooltip(L"term-tab-close-" + std::to_wstring(i), geom.closes[i], L"关闭终端标签页", 1);
-                tip = true;
-                break;
-            }
-            if (geom.tabs[i].Contains(point)) {
-                hov = static_cast<int>(i);
-                UpdateTooltip(L"term-tab-" + std::to_wstring(i), geom.tabs[i],
-                              L"终端标签页　" + termTabs_[i]->title, 1);
-                tip = true;
-                break;
-            }
-        }
-        if (!tip && !geom.plus.Empty() && geom.plus.Contains(point))
-            UpdateTooltip(L"term-tab-plus", geom.plus, L"新建终端标签页　" +
-                          ShortcutLabel(shortcut::Ctrl | shortcut::Shift | 'T'), 1);
-        else if (!tip)
-            ClearTooltip();
-        if (hov != hotTermTab_) { hotTermTab_ = hov; layoutDirty_ = true; }
-        return;
-    } else if (hotTermTab_ != -1) {
-        hotTermTab_ = -1;
+    } else if (hotTab_.part != TabHit::None) {
+        hotTab_ = {};
+        ClearTooltip();
         layoutDirty_ = true;
     }
     Control* target = nullptr;
@@ -1940,44 +2009,9 @@ void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
         termFocused_ = false;
         ActiveTerm().SetFocused(false);
     }
-    if (fileTabBarRect_.Contains(point)) {
-        const auto geom = ComputeFileTabs();
-        for (size_t i = 0; i < geom.tabs.size(); ++i) {
-            if (geom.closes[i].Contains(point)) {
-                CloseFileTab(static_cast<int>(i));
-                return;
-            }
-            if (geom.tabs[i].Contains(point)) {
-                SelectFileTab(static_cast<int>(i));
-                layoutDirty_ = true;
-                return;
-            }
-        }
-        if (geom.plus.Contains(point)) NewFileTab();
-        layoutDirty_ = true;
+    if (fileTabBarRect_.Contains(point) || termTabBarRect_.Contains(point)) {
+        PressTabs(ComputeTabs(termTabBarRect_.Contains(point)), point);
         return;
-    }
-    if (bottomShown_) {
-        const auto geom = ComputeTermTabs();
-        if (geom.hitBand.Contains(point)) {
-            for (size_t i = 0; i < geom.tabs.size(); ++i) {
-                if (geom.closes[i].Contains(point)) {
-                    CloseTerminalTab(static_cast<int>(i));
-                    termFocused_ = true;
-                    ActiveTerm().SetFocused(true);
-                    return;
-                }
-                if (geom.tabs[i].Contains(point)) {
-                    SelectTerminalTab(static_cast<int>(i));
-                    termFocused_ = true;
-                    ActiveTerm().SetFocused(true);
-                    return;
-                }
-            }
-            if (!geom.plus.Empty() && geom.plus.Contains(point)) NewTerminalTab();
-            layoutDirty_ = true;
-            return;
-        }
     }
     if (const int kind = HitSplitter(point)) {
         dragKind_ = kind;
@@ -2109,6 +2143,7 @@ bool Workbench::ContextMenu(std::optional<xgui::Point> point) {
 }
 
 void Workbench::Blur() {
+    hotTab_ = {};
     ClearTooltip();
     ClearKeyboardFocus();
     if (termMouse_) {
@@ -2344,20 +2379,16 @@ void Workbench::Paint(Renderer& renderer) {
         draw_.FillRect(rightRect_, rail);
         draw_.FillRect({rightRect_.x, rightRect_.y, 1.f, rightRect_.h}, line);
     }
-    if (bottomShown_) {
-        draw_.FillRect(bottomRect_, card);
-        draw_.FillRect({bottomRect_.x, bottomRect_.y, bottomRect_.w, kSectionH}, rail);
-        draw_.FillRect({bottomRect_.x, bottomRect_.y + kSectionH - 1, bottomRect_.w, 1}, line);
-    }
+    if (bottomShown_) draw_.FillRect(bottomRect_, card);
     ActiveView().Paint(renderer, draw_, bounds_);
     if (allPanelsClosed_) restorePanelsButton_.Paint(renderer, draw_, restorePanelsButton_.Style());
-    if (!fileTabBarRect_.Empty()) PaintFileTabs(renderer);
+    if (!fileTabBarRect_.Empty()) PaintTabs(renderer, ComputeTabs(false));
+    if (bottomShown_) PaintTerminal(renderer);
     if (leftShown_) draw_.FillRect(leftSplit_, base);
     if (rightShown_) draw_.FillRect(rightSplit_, base);
     for (const auto& section : sections_)
         if (section.panel != "panel.terminal") PaintSectionTitle(renderer, section);
     for (const auto& row : rows_) PaintRow(renderer, row);
-    if (bottomShown_) PaintTerminal(renderer);
     if (bottomShown_) {
         const float y = bottomSplit_.y + kSideBand * .5f;
         draw_.FillRect({bottomSplit_.x, y, bottomSplit_.w, 1}, base);
@@ -2455,154 +2486,143 @@ void Workbench::PaintTopBar(Renderer& renderer) {
     for (auto* control : topButtons_) control->Paint(renderer, draw_, control->Style());
 }
 
-Workbench::FileTabsGeom Workbench::ComputeFileTabs() const {
-    FileTabsGeom g;
-    if (fileTabBarRect_.Empty()) return g;
-    const float y = fileTabBarRect_.y + 3.f;
-    const float x0 = fileTabBarRect_.x + 2.f;
-    const float rightLimit = fileTabBarRect_.R() - 36.f;
-    const size_t n = std::max<size_t>(1, fileTabs_.size());
-    const float avail = std::max(120.f, rightLimit - x0 - 30.f);
-    const float tw = std::clamp(avail / static_cast<float>(n), 88.f, 196.f);
-    float x = x0;
-    for (size_t i = 0; i < fileTabs_.size() && x + tw <= rightLimit + 1.f; ++i) {
-        g.tabs.push_back({x, fileTabBarRect_.y, tw, kFileTabH});
-        g.closes.push_back({x + tw - 24.f, y + 4.f, 18.f, 18.f});
-        x += tw;
-    }
-    const float endX = g.tabs.empty() ? x0 : g.tabs.back().R();
-    g.plus = {endX + 4.f, fileTabBarRect_.y + 5.f, 24.f, 22.f};
-    return g;
-}
-
-Workbench::TermTabsGeom Workbench::ComputeTermTabs() const {
-    TermTabsGeom g;
-    if (bottomRect_.Empty()) return g;
-    const float y = bottomRect_.y + 3.f, h = kSectionH - 6.f;
-    const float x0 = bottomRect_.x + 6.f;
-    const float rightLimit = bottomRect_.R() - 48.f;
-    const size_t n = std::max<size_t>(1, termTabs_.size());
-    const float avail = std::max(80.f, rightLimit - x0 - 30.f);
-    const float tw = std::clamp(avail / static_cast<float>(n), 64.f, 124.f);
-    float x = x0;
-    for (size_t i = 0; i < termTabs_.size() && x + tw <= rightLimit + 1.f; ++i) {
-        g.tabs.push_back({x, bottomRect_.y, tw, kSectionH});
-        g.closes.push_back({x + tw - 22.f, y + 2.f, 17.f, 18.f});
-        x += tw;
-    }
-    g.tabsEnd = g.tabs.empty() ? x0 : g.tabs.back().R();
-    g.plus = {g.tabsEnd + 4.f, y, 24.f, h};
-    if (g.plus.R() > rightLimit) g.plus = {};
-    g.hitBand = {x0 - 2.f, bottomRect_.y + 2.f, std::max(0.f, rightLimit - x0 + 2.f), kSectionH - 4.f};
-    return g;
-}
-
-void Workbench::PaintFileTabs(Renderer& renderer) {
-    const auto stripBg = Color::Hex(dark_ ? 0xFF17181C : 0xFFE5E9F1);
-    const auto activeBg = theme_.ColorOf("surface.base", Color{});
-    const auto hoverBg = theme_.ColorOf("item.hover", Color{});
-    const auto line = theme_.ColorOf("stroke.subtle", Color{});
-    draw_.FillRect(fileTabBarRect_, stripBg);
-    draw_.FillRect({fileTabBarRect_.x, fileTabBarRect_.B() - 1.f, fileTabBarRect_.w, 1.f}, line);
-    const auto geom = ComputeFileTabs();
-    for (size_t i = 0; i + 1 < geom.tabs.size(); ++i) {
-        if (static_cast<int>(i) == static_cast<int>(activeFile_) ||
-            static_cast<int>(i + 1) == static_cast<int>(activeFile_)) continue;
-        draw_.FillRect({geom.tabs[i].R(), fileTabBarRect_.y + 8.f, 1.f, kFileTabH - 16.f}, line);
-    }
-    for (size_t i = 0; i < geom.tabs.size(); ++i) {
-        const auto& r = geom.tabs[i];
-        const bool active = static_cast<int>(i) == static_cast<int>(activeFile_);
+void Workbench::PaintTabs(Renderer& renderer, const TabStrip& strip) {
+    if (strip.terminal) firstTermTab_ = strip.first;
+    else firstFileTab_ = strip.first;
+    const auto bg = Color::Hex(dark_ ? 0xFF191B20 : 0xFFE5EAF2);
+    const auto surface = strip.terminal ? ActiveTerm().Background() : theme_.ColorOf("surface.base", Color{});
+    const auto normal = theme_.ColorOf("tabview.fg", Color{});
+    const auto selected = theme_.ColorOf("tabview.fg.selected", Color{});
+    const auto accent = theme_.ColorOf("surface.accent", Color{});
+    const auto line = bg.Mix(selected, dark_ ? .16f : .14f);
+    const auto hover = theme_.ColorOf("tabview.bg.hover", Color{});
+    const auto buttonHover = selected.WithAlpha(dark_ ? .14f : .09f);
+    const float scale = renderer.Scale();
+    const float px = 1.f / scale;
+    const auto snap = [scale](float v) { return std::round(v * scale) / scale; };
+    const auto bar = Rect::LTRB(strip.bar.x, strip.bar.y, strip.terminal ? bottomRect_.R() : strip.bar.R(),
+                                snap(strip.bar.B()));
+    draw_.FillRect(bar, bg);
+    draw_.FillRect({bar.x, bar.B() - px, bar.w, px}, line);
+    draw_.PushClip(bar);
+    TextSpec spec;
+    spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+    spec.size = 12;
+    for (int i = strip.first; i < strip.end; ++i) {
+        const auto r = strip.Tab(i);
+        const bool active = i == strip.active;
+        const bool hot = hotTab_.OnTab(strip.terminal, i);
+        const float x = snap(r.x), right = snap(r.R()), cy = snap(r.CY());
         if (active) {
-            FillTopRoundTab(draw_, r, 6.f, activeBg);
-            draw_.FillRect({r.x + 1.f, fileTabBarRect_.B() - 1.f, r.w - 2.f, 2.f}, activeBg);
-            draw_.FillRect({r.x, r.y + 5.f, 1.f, r.h - 5.f}, line);
-            draw_.FillRect({r.R() - 1.f, r.y + 5.f, 1.f, r.h - 5.f}, line);
-        } else if (hotFileTab_ == static_cast<int>(i)) {
-            draw_.FillRound({r.x + 2.f, r.y + 4.f, r.w - 4.f, r.h - 8.f}, 5.f, hoverBg);
+            // 让下圆角落在裁剪区外，实底直接覆盖分隔线，避免拼接矩形留下缺口。
+            const float top = snap(r.y);
+            const Rect outline{x, top, right - x, r.h + 8.f};
+            draw_.FillRound(outline, 7.f, line);
+            draw_.FillRound({x + px, top, outline.w - 2 * px, outline.h}, 7.f - px, accent);
+            draw_.FillRound({x + px, top + snap(2.f), outline.w - 2 * px, outline.h}, 7.f - px, surface);
+        } else {
+            if (i > strip.first && i - 1 != strip.active)
+                draw_.FillRect({x, cy - 7.f, px, 14.f}, line);
+            if (hot) draw_.FillRound(r.Inflate(-2.f), 5.f, hover);
         }
-        const auto folder = Color::Hex(dark_ ? 0xFFFFCB68 : 0xFFD68B17);
-        const float cy = fileTabBarRect_.CY();
-        draw_.FillRect({r.x + 10, cy - 5, 6, 3}, folder);
-        draw_.FillRect({r.x + 10, cy - 3, 14, 9}, folder);
-        const auto& tab = *fileTabs_[i];
-        const auto& cur = tab.view->Current();
-        const std::wstring title = FolderTabTitle(cur ? cur->path : tab.requested);
-        const GitStatus git = GitStatusForPath(cur ? cur->path : tab.requested);
-        TextSpec spec;
-        spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-        spec.size = 12;
-        spec.ellipsis = true;
+
+        const auto close = strip.Close(i);
+        const bool showClose = !close.Empty() && (active || hot);
+        const bool showIcon = r.w >= (strip.terminal ? 100.f : 88.f);
+        const float iconX = x + 11.f;
+        const float textX = showIcon ? iconX + 22.f : x + 9.f;
+        const float textW = (showClose || strip.terminal ? close.x - 4.f : right - 10.f) - textX;
+        const auto icon = active ? accent : normal;
+        auto fg = active ? selected : normal;
+        std::wstring title;
+        if (strip.terminal) {
+            title = termTabs_[i]->title;
+            if (showIcon) {
+                draw_.Line({iconX + 1, cy - 5}, {iconX + 6, cy}, 1.6f, icon);
+                draw_.Line({iconX + 6, cy}, {iconX + 1, cy + 5}, 1.6f, icon);
+                draw_.FillRect({iconX + 7, cy + 4, 7, 1.5f}, icon);
+            }
+        } else {
+            const auto& tab = *fileTabs_[i];
+            const auto& cur = tab.view->Current();
+            const auto& path = cur ? cur->path : tab.requested;
+            title = FolderTabTitle(path);
+            const auto git = GitStatusForPath(path);
+            fg = GitStatusColor(git, dark_, fg);
+            if (showIcon) {
+                if (path == kComputerPath) {
+                    draw_.StrokeRound({iconX + .5f, cy - 5.5f, 13.f, 9.f}, 1.f, 1.f, icon);
+                    draw_.FillRect({iconX + 6, cy + 3, 2, 2}, icon);
+                    draw_.FillRect({iconX + 3, cy + 5, 8, 1}, icon);
+                } else {
+                    const auto back = Color::Hex(dark_ ? 0xFFE8A139 : 0xFFC17B12);
+                    draw_.FillRect({iconX, cy - 6, 6, 3}, back);
+                    draw_.FillRect({iconX, cy - 4, 14, 10}, back);
+                    draw_.FillRect({iconX, cy - 2, 14, 8}, Color::Hex(dark_ ? 0xFFFFD36F : 0xFFF1AC2E));
+                }
+                if (git != GitStatus::None) draw_.Circle({iconX + 16.f, cy + 4.f}, 2.f, fg);
+            }
+        }
         spec.weight = active ? 600 : 400;
-        const float textW = std::max(12.f, r.w - 56.f);
-        draw_.Text(renderer.AddText(title, spec, textW), {r.x + 30.f, cy - 9.f, textW, 18},
-                   GitStatusColor(git, dark_, theme_.ColorOf(active ? "text.primary" : "text.secondary", Color{})));
-        if (git != GitStatus::None)
-            draw_.FillRound({r.x + 25.f, cy - 3.f, 3.f, 6.f}, 1.5f, GitStatusColor(git, dark_, Color::Hex(dark_ ? 0xFF63B5FF : 0xFF166AC6)));
-        const auto& cr = geom.closes[i];
-        const Color closeCol = hotFileTab_ == static_cast<int>(i) ? theme_.ColorOf("text.primary", Color{})
-                                                                : theme_.ColorOf("text.tertiary", Color{});
-        if (hotFileTab_ == static_cast<int>(i))
-            draw_.FillRound(cr, 4.f, hoverBg);
-        draw_.Line({cr.CX() - 3.5f, cr.CY() - 3.5f}, {cr.CX() + 3.5f, cr.CY() + 3.5f}, 1.2f, closeCol);
-        draw_.Line({cr.CX() + 3.5f, cr.CY() - 3.5f}, {cr.CX() - 3.5f, cr.CY() + 3.5f}, 1.2f, closeCol);
+        auto id = renderer.AddText(title, spec);
+        if (renderer.TextBounds(id).w > textW) {
+            if (strip.terminal) {
+                title = L"PS " + std::to_wstring(termTabs_[i]->id);
+            } else {
+                // UI Pro 的字形渲染器跳过 DirectWrite 内联对象，省略号需作为普通文本绘制。
+                const float limit = textW - renderer.TextBounds(renderer.AddText(L"…", spec)).w;
+                int cut = renderer.TextIndexAt(id, limit);
+                if (cut > 0 && renderer.TextCaretX(id, cut) > limit) --cut;
+                if (cut > 0 && IS_HIGH_SURROGATE(title[cut - 1])) --cut;
+                title.resize(cut);
+                title += L'…';
+            }
+            id = renderer.AddText(title, spec, textW);
+        }
+        const float h = renderer.TextBounds(id).h;
+        draw_.PushClip({textX, r.y, textW, r.h});
+        draw_.Text(id, {textX, snap(cy - h * .5f), textW, h}, fg);
+        draw_.PopClip();
+        if (showClose) {
+            const bool over = hot && hotTab_.part == TabHit::Close;
+            if (over) draw_.FillRound(close, 4.f, buttonHover);
+            const auto ink = over ? selected : normal;
+            const float cx = snap(close.CX());
+            draw_.Line({cx - 3.5f, cy - 3.5f}, {cx + 3.5f, cy + 3.5f}, 1.2f, ink);
+            draw_.Line({cx + 3.5f, cy - 3.5f}, {cx - 3.5f, cy + 3.5f}, 1.2f, ink);
+        }
     }
-    TextSpec plusSpec;
-    plusSpec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-    plusSpec.size = 15;
-    plusSpec.align = 1;
-    draw_.Text(renderer.AddText(L"+", plusSpec, 24), geom.plus, theme_.ColorOf("text.secondary", Color{}));
+    const auto button = [&](Rect r, TabHit::Part part, bool enabled) {
+        if (r.Empty()) return;
+        const bool over = enabled && hotTab_.terminal == strip.terminal && hotTab_.part == part;
+        if (over) draw_.FillRound(r, 5.f, buttonHover);
+        const auto ink = !enabled ? normal.WithAlpha(.4f) : over ? selected : normal;
+        const float x = snap(r.CX()), y = snap(r.CY());
+        if (part == TabHit::Add) {
+            draw_.Line({x - 5, y}, {x + 5, y}, 1.35f, ink);
+            draw_.Line({x, y - 5}, {x, y + 5}, 1.35f, ink);
+        } else {
+            const float d = part == TabHit::Next ? 2.f : -2.f;
+            draw_.Line({x - d, y - 4}, {x + d, y}, 1.3f, ink);
+            draw_.Line({x + d, y}, {x - d, y + 4}, 1.3f, ink);
+        }
+    };
+    button(strip.plus, TabHit::Add, true);
+    button(strip.previous, TabHit::Previous, strip.active > 0);
+    button(strip.next, TabHit::Next, strip.active + 1 < strip.count);
+    draw_.PopClip();
 }
 
 void Workbench::PaintTerminal(Renderer& renderer) {
     if (terminalRect_.Empty()) return;
+    const float px = 1.f / renderer.Scale();
+    draw_.FillRound(terminalRect_.Inflate(px), 4.f + px, theme_.ColorOf("stroke.subtle", Color{}));
+    draw_.FillRect(terminalRect_.WithHeight(4.f), ActiveTerm().Background());
     ActiveTerm().Paint(renderer, draw_);
-    draw_.StrokeRound(terminalRect_, 4.f, 1.f, theme_.ColorOf("stroke.subtle", Color{}).WithAlpha(.8f));
-    const auto geom = ComputeTermTabs();
-    const auto termBg = Color::Hex(dark_ ? 0xFF141414 : 0xFFFFFFFF);
-    const auto hoverBg = theme_.ColorOf("item.hover", Color{});
-    const auto line = theme_.ColorOf("stroke.subtle", Color{});
-    for (size_t i = 0; i + 1 < geom.tabs.size(); ++i) {
-        if (static_cast<int>(i) == static_cast<int>(activeTerm_) ||
-            static_cast<int>(i + 1) == static_cast<int>(activeTerm_)) continue;
-        draw_.FillRect({geom.tabs[i].R(), bottomRect_.y + 8.f, 1.f, kSectionH - 16.f}, line);
-    }
-    for (size_t i = 0; i < geom.tabs.size(); ++i) {
-        const auto& r = geom.tabs[i];
-        const bool active = static_cast<int>(i) == static_cast<int>(activeTerm_);
-        if (active) {
-            FillTopRoundTab(draw_, r, 5.f, termBg);
-            draw_.FillRect({r.x + 1.f, terminalRect_.y - 1.f, r.w - 2.f, 3.f}, termBg);
-            draw_.FillRect({r.x, r.y + 4.f, 1.f, kSectionH - 3.f}, line);
-            draw_.FillRect({r.R() - 1.f, r.y + 4.f, 1.f, kSectionH - 3.f}, line);
-        } else if (hotTermTab_ == static_cast<int>(i)) {
-            draw_.FillRound({r.x + 2.f, r.y + 4.f, r.w - 4.f, r.h - 8.f}, 5.f, hoverBg);
-        }
-        TextSpec spec;
-        spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-        spec.size = 11.5f;
-        spec.weight = active ? 600 : 400;
-        spec.ellipsis = true;
-        const float tw = std::max(10.f, r.w - 30.f);
-        draw_.Text(renderer.AddText(termTabs_[i]->title, spec, tw), {r.x + 8.f, r.CY() - 9.f, tw, 18},
-                   theme_.ColorOf(active ? "text.primary" : "text.secondary", Color{}));
-        const auto& cr = geom.closes[i];
-        const Color closeCol = hotTermTab_ == static_cast<int>(i) ? theme_.ColorOf("text.primary", Color{})
-                                                                : theme_.ColorOf("text.tertiary", Color{});
-        if (hotTermTab_ == static_cast<int>(i))
-            draw_.FillRound(cr, 4.f, hoverBg);
-        draw_.Line({cr.CX() - 3.2f, cr.CY() - 3.2f}, {cr.CX() + 3.2f, cr.CY() + 3.2f}, 1.1f, closeCol);
-        draw_.Line({cr.CX() + 3.2f, cr.CY() - 3.2f}, {cr.CX() - 3.2f, cr.CY() + 3.2f}, 1.1f, closeCol);
-    }
-    if (!geom.plus.Empty()) {
-        TextSpec plusSpec;
-        plusSpec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-        plusSpec.size = 14;
-        plusSpec.align = 1;
-        draw_.Text(renderer.AddText(L"+", plusSpec, 24), geom.plus, theme_.ColorOf("text.secondary", Color{}));
-    }
+    const auto strip = ComputeTabs(true);
+    PaintTabs(renderer, strip);
     const std::wstring status = ActiveTerm().StatusText();
-    const float leftBound = geom.tabsEnd + 42.f;
+    const float leftBound = strip.plus.Empty() ? strip.bar.R() : strip.plus.R() + 12.f;
     const float rightBound = bottomRect_.R() - 48.f;
     if (!status.empty() && rightBound - leftBound > 110.f) {
         TextSpec spec;
@@ -2611,8 +2631,9 @@ void Workbench::PaintTerminal(Renderer& renderer) {
         spec.align = 2;
         spec.ellipsis = true;
         const float maxW = rightBound - leftBound;
-        draw_.Text(renderer.AddText(status, spec, maxW), {leftBound, bottomRect_.y + 5, maxW, 18},
-                   theme_.ColorOf("text.tertiary", Color{}));
+        const auto id = renderer.AddText(status, spec, maxW);
+        const float h = renderer.TextBounds(id).h;
+        draw_.Text(id, {leftBound, strip.plus.CY() - h * .5f, maxW, h}, theme_.ColorOf("text.tertiary", Color{}));
     }
 }
 

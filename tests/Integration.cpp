@@ -2156,6 +2156,107 @@ std::shared_ptr<Listing> MakeTabListing(const wchar_t* path, const wchar_t* file
     return listing;
 }
 
+void CheckTabStrips(Workbench& workbench, xgui::Renderer& renderer) {
+    workbench.NewFileTab(L"C:\\Projects\\文件夹名称很长时应当保留关闭按钮的空间");
+    workbench.NewFileTab(kComputerPath);
+    workbench.NewTerminalTab();
+    workbench.SelectFileTab(0);
+    workbench.SelectTerminalTab(0);
+    const auto draw = [&] { workbench.Draw(renderer, renderer.ClientRect()); };
+    const auto click = [&](xgui::Point p) {
+        workbench.Press(p, false);
+        workbench.Release(p);
+    };
+    std::vector<uint8_t> pixels;
+    int w = 0, h = 0;
+    const auto capture = [&] {
+        draw();
+        Check(renderer.ReadPixels(&pixels, &w, &h), "read attached tabs");
+    };
+    const auto rgb = [&](float x, float y) {
+        const int col = static_cast<int>(x * renderer.Scale() + .5f);
+        const int row = static_cast<int>(y * renderer.Scale() + .5f);
+        Check(col >= 0 && col < w && row >= 0 && row < h, "tab sample inside frame");
+        const auto pos = (row * w + col) * 4;
+        return std::array{pixels[pos], pixels[pos + 1], pixels[pos + 2]};
+    };
+    for (int dpi : {96, 120, 144}) {
+        renderer.Resize(MulDiv(1320, dpi, 96), MulDiv(800, dpi, 96), static_cast<float>(dpi));
+        workbench.SetDark(dpi != 96);
+        capture();
+        const auto bar = workbench.FileTabBarRect();
+        const float left = bar.x + 6;
+        const auto checkStrip = [&](float bottom, float width) {
+            const float px = 1.f / renderer.Scale();
+            const auto surface = rgb(left + 8, bottom + 1);
+            for (float x : {left + 2, left + width - 2}) {
+                for (int dy = 1; dy <= 9; ++dy) {
+                    if (rgb(x, bottom - dy * px) == surface) continue;
+                    std::printf("tab seam: dpi=%d x=%g bottom=%g offset=%d\n", dpi, x, bottom, dy);
+                    Check(false, "tab sides join content without a notch or seam");
+                }
+            }
+            const float divider = left + 2 * width;
+            Check(rgb(divider, bottom - 14) != rgb(divider - px, bottom - 14) &&
+                  rgb(divider - px, bottom - 14) == rgb(divider + px, bottom - 14),
+                  "adjacent inactive tabs separated by one pixel");
+            Check(rgb(left + width + 8, bottom - px) != surface, "underline continues under inactive tabs");
+        };
+        checkStrip(bar.B(), 164);
+        checkStrip(workbench.TerminalRect().y, 144);
+        if (dpi == 96) Check(renderer.SavePng(L"tabs-light.png"), "save light tab strips");
+        if (dpi == 144) Check(renderer.SavePng(L"tabs-dark-150.png"), "save dark tab strips");
+    }
+
+    const auto bar = workbench.FileTabBarRect();
+    const float y = bar.B() - 14;
+    const xgui::Point close{bar.x + 6 + 164 - 15, y};
+    const xgui::Point add{bar.x + 6 + 4 * 164 + 16, y};
+    const auto idle = rgb(close.x + 7, y);
+    const auto idleAdd = rgb(add.x + 8, y);
+    workbench.Move({bar.x + 50, y});
+    capture();
+    Check(rgb(close.x + 7, y) == idle, "hovering title does not highlight close");
+    workbench.Move(close);
+    capture();
+    Check(rgb(close.x + 7, y) != idle, "close has its own hover feedback");
+    workbench.Move(add);
+    capture();
+    Check(rgb(add.x + 8, y) != idleAdd && rgb(close.x + 7, y) == idle, "hover follows pointer to add button");
+    const xgui::Point inactiveClose{close.x + 164, y};
+    click(inactiveClose);
+    Check(workbench.ActiveFileTab() == 1 && workbench.FileTabCount() == 4, "hidden close selects inactive tab");
+    workbench.Move(close);
+    draw();
+    click(close);
+    Check(workbench.ActiveFileTab() == 0 && workbench.FileTabCount() == 3, "visible close removes hovered tab");
+
+    renderer.Resize(1080, 900, 144.f);
+    workbench.SelectFileTab(2);
+    workbench.SelectTerminalTab(1);
+    draw();
+    const auto narrow = workbench.FileTabBarRect();
+    const float ty = workbench.TerminalRect().y - 14;
+    Check(renderer.SavePng(L"tabs-narrow-150.png"), "save tab overflow preview");
+    click({narrow.R() - 38, y});
+    Check(workbench.ActiveFileTab() == 1, "folder overflow previous");
+    draw();
+    click({narrow.R() - 18, y});
+    Check(workbench.ActiveFileTab() == 2, "folder overflow next");
+    draw();
+    click({narrow.x + 24, y});
+    Check(workbench.ActiveFileTab() == 2, "last folder remains in the visible slot");
+    click({narrow.R() - 70, ty});
+    Check(workbench.ActiveTerminalTab() == 0 && workbench.TerminalFocused(), "terminal overflow previous");
+    draw();
+    click({narrow.R() - 50, ty});
+    Check(workbench.ActiveTerminalTab() == 1, "terminal overflow next");
+    click({narrow.R() - 64, y});
+    Check(workbench.FileTabCount() == 4 && workbench.ActiveFileTab() == 3, "add folder during overflow");
+    click({narrow.R() - 96, ty});
+    Check(workbench.TerminalTabCount() == 4 && workbench.ActiveTerminalTab() == 3, "add terminal during overflow");
+}
+
 void TestTabs() {
     auto& popups = xgui::PopupHost::Instance();
     popups.CloseAll();
@@ -2263,6 +2364,7 @@ void TestTabs() {
           "closed tab result ignored and original tab accepts the next operation");
     workbench.OperationFinished({std::move(operations[2]), L"操作已取消"});
     Check(workbench.OperationStatus() == L"操作已取消", "active cancellation reaches the owner");
+    CheckTabStrips(workbench, renderer);
     std::filesystem::remove_all(layout.parent_path(), ignored);
     popups.CloseAll();
 }

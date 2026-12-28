@@ -21,6 +21,7 @@ public:
     TerminalPanel& operator=(const TerminalPanel&) = delete;
 
     void SetDark(bool dark);
+    xgui::Color Background() const;
     void SetRect(const xgui::Rect& content);
     const xgui::Rect& Rect() const;
     void SetFocused(bool focused);
