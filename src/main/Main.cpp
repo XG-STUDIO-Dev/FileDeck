@@ -1,4 +1,5 @@
 #include "main/Diagnostics.h"
+#include "main/FileDrag.h"
 #include "main/FileOperations.h"
 #include "main/LocalDirectory.h"
 #include "main/RemoteClient.h"
@@ -12,6 +13,7 @@
 #pragma comment(lib, "dwmapi.lib")
 #include <imm.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <xgcrash/xgcrash.h>
 #include <xgsystem/xgsystem.h>
 #include <xgwindow/xgwindow.h>
@@ -72,20 +74,12 @@ class Window {
 public:
     explicit Window(HWND hwnd)
         : hwnd_(hwnd), directory_([hwnd] { PostMessageW(hwnd, listingReady, 0, 0); }),
+          rightDirectory_([hwnd] { PostMessageW(hwnd, listingReady, 1, 0); }),
           operations_([hwnd] { PostMessageW(hwnd, operationReady, 0, 0); }, hwnd),
           shellMenu_(hwnd, menuReady),
           icons_([hwnd] { PostMessageW(hwnd, iconsReady, 0, 0); }),
           remote_([hwnd] { PostMessageW(hwnd, remoteReady, 0, 0); }),
-          view_([this](std::wstring path) {
-                    if (auto target = ParseRemotePath(path)) {
-                        if (remoteTicket_) remote_.CancelList(remoteTicket_);
-                        std::wstring display = L"sftp://" + std::to_wstring(target->connId) + L"/";
-                        if (target->remotePath != L".") display += target->remotePath;
-                        remoteTicket_ = remote_.List(target->connId, target->remotePath, display);
-                        return;
-                    }
-                    directory_.Open(std::move(path));
-                },
+          view_([this](std::wstring path) { OpenPane(false, std::move(path)); },
                 [hwnd] { DestroyWindow(hwnd); },
                 [this](filedeck::FileOperationRequest request) {
                     operations_.Enqueue(std::move(request));
@@ -135,8 +129,12 @@ public:
         });
         int argc = 0;
         auto args = CommandLineToArgvW(GetCommandLineW(), &argc);
-        directory_.Open(args && argc > 1 ? args[1] : L".");
+        view_.OpenFolders(args && argc > 1 ? args[1] : L"",
+                          [this](std::wstring path) { OpenPane(true, std::move(path)); });
         LocalFree(args);
+        auto target = filedeck::CreateFileDropTarget(hwnd_, view_, *renderer_);
+        dropRegistered_ = target && SUCCEEDED(RegisterDragDrop(hwnd_, target.Get()));
+        if (!dropRegistered_) OutputDebugStringW(L"FileDeck: OLE drop target unavailable\n");
         return true;
     }
 
@@ -167,8 +165,9 @@ public:
                 if (!event.error.empty()) view_.SetRemoteFailure(event.target, event.error);
             view_.SetRemoteConnections(remote_.Connections());
             for (auto& result : remote_.TakeListings()) {
-                if (result.ticket != remoteTicket_) continue;
-                remoteTicket_ = 0;
+                const bool right = result.ticket == remoteTickets_[1];
+                if (!result.ticket || result.ticket != remoteTickets_[right]) continue;
+                remoteTickets_[right] = 0;
                 if (result.cancelled) continue;
                 auto listing = std::make_shared<filedeck::Listing>();
                 listing->path = result.path;
@@ -178,15 +177,15 @@ public:
                     listing->error = 1;
                     listing->detail = result.error;
                 }
-                view_.Show(std::move(listing));
+                view_.ShowPane(std::move(listing), right);
             }
             InvalidateRect(hwnd_, nullptr, FALSE);
             Animate();
             return 0;
         }
         case listingReady:
-            if (auto snapshot = directory_.Take()) {
-                view_.Show(std::move(snapshot));
+            if (auto snapshot = (wp ? rightDirectory_ : directory_).Take()) {
+                view_.ShowPane(std::move(snapshot), wp != 0);
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 if (view_.FocusedInput()) Animate();
             }
@@ -280,6 +279,19 @@ public:
                 Animate();
                 return 0;
             }
+            if ((wp & MK_LBUTTON) && GetCapture() == hwnd_) {
+                if (auto paths = view_.TakeFileDrag(p); !paths.empty()) {
+                    ReleaseCapture();
+                    if (auto data = filedeck::CreateFileDragData(paths)) {
+                        DWORD effect = DROPEFFECT_NONE;
+                        if (SHDoDragDrop(hwnd_, data.Get(), nullptr, DROPEFFECT_COPY | DROPEFFECT_MOVE, &effect)
+                            == DRAGDROP_S_DROP) view_.FileDragFinished();
+                    }
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    Animate();
+                    return 0;
+                }
+            }
             view_.Move(p);
             Animate();
             return 0;
@@ -287,7 +299,8 @@ public:
         case WM_SETCURSOR: {
             if (LOWORD(lp) != HTCLIENT) break;
             const auto cursor = view_.Cursor();
-            SetCursor(LoadCursorW(nullptr, cursor == 2 ? IDC_IBEAM : cursor == 1 ? IDC_HAND : IDC_ARROW));
+            SetCursor(LoadCursorW(nullptr, cursor == 4 ? IDC_SIZENS : cursor == 3 ? IDC_SIZEWE :
+                                  cursor == 2 ? IDC_IBEAM : cursor == 1 ? IDC_HAND : IDC_ARROW));
             return TRUE;
         }
         case WM_MOUSELEAVE:
@@ -370,6 +383,8 @@ public:
             }
             return 0;
         case WM_DESTROY:
+            if (dropRegistered_) RevokeDragDrop(hwnd_);
+            view_.SaveLayout();
             PostQuitMessage(0);
             return 0;
         }
@@ -406,6 +421,23 @@ public:
     }
 
 private:
+    void OpenPane(bool right, std::wstring path) {
+        auto& local = right ? rightDirectory_ : directory_;
+        auto& ticket = remoteTickets_[right];
+        if (ticket) {
+            remote_.CancelList(ticket);
+            ticket = 0;
+        }
+        if (auto target = ParseRemotePath(path)) {
+            local.Open({});
+            std::wstring display = L"sftp://" + std::to_wstring(target->connId) + L"/";
+            if (target->remotePath != L".") display += target->remotePath;
+            ticket = remote_.List(target->connId, target->remotePath, display);
+        } else {
+            local.Open(std::move(path));
+        }
+    }
+
     void SystemMenu(int screenX, int screenY) {
         HMENU menu = GetSystemMenu(hwnd_, FALSE);
         if (!menu) return;
@@ -461,7 +493,7 @@ private:
     }
 
     HWND hwnd_;
-    filedeck::LocalDirectory directory_;
+    filedeck::LocalDirectory directory_, rightDirectory_;
     filedeck::FileOperationQueue operations_;
     filedeck::ShellMenu shellMenu_;
     filedeck::ShellIcons icons_;
@@ -471,7 +503,8 @@ private:
     using Clock = std::chrono::steady_clock;
     Clock::time_point lastTick_;
     UINT timerMs_ = 0;
-    uint64_t remoteTicket_ = 0;
+    bool dropRegistered_ = false;
+    uint64_t remoteTickets_[2]{};
 };
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -547,7 +580,7 @@ int Run(HINSTANCE instance, int show) {
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     xgsystem::EnablePerMonitorDpi();
-    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+    if (FAILED(OleInitialize(nullptr))) return 1;
     std::jthread diagnostics([] {
         const auto hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (!filedeck::InstallDiagnostics()) OutputDebugStringW(L"FileDeck: diagnostics unavailable\n");
@@ -556,6 +589,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     const int result = Run(instance, show);
     diagnostics.join();
     xgcrash::Shutdown();
-    CoUninitialize();
+    OleUninitialize();
     return result;
 }

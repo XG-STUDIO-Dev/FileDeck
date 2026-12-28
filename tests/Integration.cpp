@@ -1,4 +1,5 @@
 #include "main/Diagnostics.h"
+#include "main/FileDrag.h"
 #include "main/FileOperations.h"
 #include "main/LocalDirectory.h"
 #include "main/ShellIcons.h"
@@ -9,6 +10,7 @@
 #include <xgcore/xgcore.h>
 #include <xgui/Materials/Mica/Mica.h>
 #include <xgui/Popup.h>
+#include <shlobj.h>
 
 #include <algorithm>
 #include <atomic>
@@ -1612,8 +1614,14 @@ void TestWorkbench() {
     workbench.OpenSettings();
     workbench.Tick(.25f);
     workbench.Draw(renderer, renderer.ClientRect());
-    Check(workbench.SettingsOpen() && renderer.SavePng(L"workbench-settings.png"), "settings dialog");
-    Check(workbench.KeyDown(VK_ESCAPE) && !workbench.SettingsOpen(), "close settings dialog");
+    Check(workbench.SettingsOpen() && renderer.SavePng(L"workbench-settings.png"), "settings page");
+    workbench.Blur();
+    Check(workbench.SettingsOpen() && !workbench.HitTest({12, 114}) && !workbench.HitTest({600, 640}),
+          "page survives focus loss and hides workbench controls");
+    workbench.Press({80, 54}, false);
+    workbench.Release({80, 54});
+    Check(!workbench.SettingsOpen() && workbench.CurrentPath() == listing->path, "return from settings");
+    workbench.Draw(renderer, renderer.ClientRect());
     workbench.SetThemePreference(Workbench::ThemePreference::Dark);
     Check(workbench.Theme() == Workbench::ThemePreference::Dark && std::filesystem::exists(settings),
           "settings persisted");
@@ -1728,6 +1736,221 @@ struct TemporarySettings {
     std::wstring Layout() const { return xgfs::Join(directory, L"layout.json"); }
 };
 
+void TestFileDrag() {
+    Check(SUCCEEDED(OleInitialize(nullptr)), "initialize OLE drag support");
+    struct OleScope { ~OleScope() { OleUninitialize(); } } ole;
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(1200, 720), "file drag renderer");
+    TemporarySettings config;
+    const auto root = std::filesystem::absolute(config.directory).lexically_normal();
+    const auto source = root / L"源目录", folder = source / L"子目录", other = root / L"另一个标签";
+    const auto a = (source / L"a.txt").wstring(), b = (source / L"图 片.txt").wstring();
+    Check(xgfs::EnsureDir(folder.wstring()) && xgfs::EnsureDir(other.wstring()) &&
+          xgfs::WriteFile(a, "one") && xgfs::WriteFile(b, "two"), "prepare temporary drag files");
+    std::ofstream(std::filesystem::path(config.Layout())) << R"({"panels":{"panel.terminal":false}})";
+    std::vector<FileOperationRequest> requests;
+    std::vector<std::wstring> opened;
+    Workbench bench([&](std::wstring p) { opened.push_back(std::move(p)); }, {},
+                    [&](FileOperationRequest request) { requests.push_back(std::move(request)); }, config.Layout());
+    auto listing = std::make_shared<Listing>();
+    listing->path = source.wstring();
+    listing->complete = listing->watching = true;
+    listing->rows = {std::make_shared<Entry>(L"子目录", 0, true), std::make_shared<Entry>(L"a.txt", 3, false),
+                     std::make_shared<Entry>(L"图 片.txt", 3, false)};
+    bench.Show(listing);
+    const auto draw = [&] { bench.Draw(renderer, renderer.ClientRect()); };
+    draw();
+    const auto bar = bench.FileTabBarRect();
+    const auto row = [&](int i) { return xgui::Point{bar.x + 75, bar.B() + 96 + i * 36.f}; };
+    const auto click = [&](xgui::Point p, int mods = 0) { bench.Press(p, false, mods); bench.Release(p); };
+    click(row(1));
+    click(row(2), shortcut::Ctrl);
+    bench.Press(row(1), false);
+    Check(bench.SelectedCount() == 2 && bench.TakeFileDrag({row(1).x + 1, row(1).y}).empty(),
+          "keep multi-selection until drag threshold");
+    auto paths = bench.TakeFileDrag(row(0));
+    Check(paths == std::vector<std::wstring>{a, b} && bench.SelectedCount() == 2,
+          "drag an existing selection as a batch");
+    bench.CancelPointer();
+    bench.Press(row(1), false, shortcut::Shift);
+    Check(bench.TakeFileDrag(row(0)) == paths, "move modifier preserves the full selection");
+    bench.Press(row(0), false, shortcut::Ctrl);
+    Check(bench.TakeFileDrag(row(2)) == std::vector<std::wstring>{folder.wstring()},
+          "copy modifier on an unselected folder does not include unrelated files");
+    click(row(1));
+    click(row(2), shortcut::Ctrl);
+    auto data = CreateFileDragData(paths);
+    Check(data && !CreateFileDragData({}), "create shell drag data");
+    FORMATETC format{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    Check(data->QueryGetData(&format) == S_OK, "expose CF_HDROP to Explorer");
+    const HWND hwnd = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 20, 40, 1200, 720,
+                                       nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    Check(hwnd && !IsWindowVisible(hwnd), "hidden drag owner");
+    struct WindowScope {
+        HWND hwnd;
+        ~WindowScope() { RevokeDragDrop(hwnd); DestroyWindow(hwnd); }
+    } window{hwnd};
+    auto target = CreateFileDropTarget(hwnd, bench, renderer);
+    Check(target && RegisterDragDrop(hwnd, target.Get()) == S_OK, "register native drop target");
+    const auto screen = [&](xgui::Point p) {
+        POINT pt{std::lround(p.x * renderer.Scale()), std::lround(p.y * renderer.Scale())};
+        Check(ClientToScreen(hwnd, &pt) != FALSE, "drop coordinates");
+        return POINTL{pt.x, pt.y};
+    };
+    constexpr DWORD both = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+    auto enter = [&](xgui::Point p, DWORD keys = 0, DWORD allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE) {
+        Check(target->DragEnter(data.Get(), keys, screen(p), &allowed) == S_OK, "drag enter");
+        return allowed;
+    };
+    auto over = [&](xgui::Point p, DWORD keys = 0) {
+        DWORD effect = both;
+        Check(target->DragOver(keys, screen(p), &effect) == S_OK, "drag over");
+        return effect;
+    };
+    auto drop = [&](xgui::Point p, DWORD keys = 0) {
+        DWORD effect = both;
+        Check(target->Drop(data.Get(), keys, screen(p), &effect) == S_OK, "drop");
+        return effect;
+    };
+    {
+        Microsoft::WRL::ComPtr<IShellItem> shellFolder, shellFile;
+        Microsoft::WRL::ComPtr<IDropTarget> receiver;
+        Check(SUCCEEDED(SHCreateItemFromParsingName(folder.c_str(), nullptr, IID_PPV_ARGS(&shellFolder))) &&
+              SUCCEEDED(shellFolder->BindToHandler(nullptr, BHID_SFUIObject, IID_PPV_ARGS(&receiver))),
+              "bind native Shell folder drop target");
+        DWORD effect = both;
+        const auto hr = receiver->DragEnter(data.Get(), MK_LBUTTON | MK_CONTROL, screen(row(0)), &effect);
+        receiver->DragLeave();
+        Check(SUCCEEDED(hr) && (effect & DROPEFFECT_COPY), "Shell folder accepts FileDeck drag data");
+        Microsoft::WRL::ComPtr<IDataObject> incoming;
+        Check(SUCCEEDED(SHCreateItemFromParsingName(a.c_str(), nullptr, IID_PPV_ARGS(&shellFile))) &&
+              SUCCEEDED(shellFile->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&incoming))),
+              "bind native Shell file data");
+        effect = both;
+        Check(SUCCEEDED(target->DragEnter(incoming.Get(), MK_LBUTTON, screen(row(0)), &effect)) &&
+              effect == DROPEFFECT_MOVE, "FileDeck accepts native Shell drag data");
+        target->DragLeave();
+    }
+    auto perform = [&] {
+        std::mutex mutex;
+        std::condition_variable ready;
+        bool done = false;
+        FileOperationQueue queue([&] {
+            std::lock_guard lock(mutex);
+            done = true;
+            ready.notify_one();
+        });
+        queue.Enqueue(std::move(requests.back()));
+        requests.clear();
+        std::unique_lock lock(mutex);
+        Check(ready.wait_for(lock, 8s, [&] { return done; }), "drop operation timeout");
+        auto result = queue.Take();
+        Check(result.size() == 1 && result.front().error.empty(), "shell transfer succeeds");
+        bench.OperationFinished(result.front());
+    };
+    Check(enter(row(0)) == DROPEFFECT_MOVE && over(row(0), MK_CONTROL) == DROPEFFECT_COPY &&
+          over(row(0), MK_CONTROL | MK_SHIFT) == DROPEFFECT_NONE && over(row(6)) == DROPEFFECT_NONE,
+          "same volume, modifier keys and same directory");
+    Check(over(row(0)) == DROPEFFECT_MOVE && drop(row(6)) == DROPEFFECT_NONE && requests.empty(),
+          "do not redirect a drop after the target changes");
+    Check(enter(row(0), 0, DROPEFFECT_COPY) == DROPEFFECT_COPY &&
+          over(row(0), MK_SHIFT) == DROPEFFECT_NONE && drop(row(0)) == DROPEFFECT_NONE,
+          "do not commit a rejected preview");
+    Check(requests.empty() && enter(row(0), MK_CONTROL) == DROPEFFECT_COPY, "leave cancels without dropping");
+    draw();
+    Check(renderer.SavePng(L"filedrag-folder.png"), "save folder drop feedback");
+    Check(drop(row(0), MK_CONTROL) == DROPEFFECT_COPY && requests.size() == 1 &&
+          requests.back().sources == paths && requests.back().directory == folder && requests.back().origin &&
+          requests.back().kind == FileOperationKind::Copy && enter(row(0)) == DROPEFFECT_NONE,
+          "batch into child directory blocks further operations");
+    target->DragLeave();
+    perform();
+    Check(std::filesystem::exists(folder / L"a.txt") && std::filesystem::exists(folder / L"图 片.txt") &&
+          std::filesystem::exists(a) && bench.OperationStatus() == L"已复制 2 个项目", "copy keeps originals");
+
+    bench.NewFileTab(other.wstring());
+    auto dest = std::make_shared<Listing>();
+    dest->path = other.wstring();
+    dest->complete = true;
+    bench.Show(dest);
+    bench.SelectFileTab(0);
+    draw();
+    const xgui::Point tab{bar.x + 195, bar.CY()};
+    Check(enter(tab) == DROPEFFECT_MOVE, "target background folder tab");
+    draw();
+    Check(renderer.SavePng(L"filedrag-tab.png"), "save tab drop feedback");
+    Check(drop(tab) == DROPEFFECT_NONE && requests.size() == 1 && requests.back().directory == other &&
+          requests.back().kind == FileOperationKind::Move && bench.ActiveFileTab() == 0,
+          "optimized move never asks the drag source to delete the originals");
+    opened.clear();
+    perform();
+    Check(!std::filesystem::exists(a) && !std::filesystem::exists(b) && std::filesystem::exists(other / L"a.txt") &&
+          std::filesystem::exists(other / L"图 片.txt") && bench.OperationStatus() == L"已移动 2 个项目",
+          "background tab move and status");
+    bench.SelectFileTab(1);
+    Check(opened == std::vector<std::wstring>{other.wstring()}, "refresh destination on activation");
+    bench.Show(dest);
+    draw();
+    const auto external = root.root_name() == L"C:" ? L"D:\\other\\文档.txt" : L"C:\\other\\文档.txt";
+    data = CreateFileDragData({external});
+    Check(enter(row(3)) == DROPEFFECT_COPY && over(row(3), MK_SHIFT) == DROPEFFECT_MOVE &&
+          drop(row(3)) == DROPEFFECT_COPY && requests.size() == 1 && requests.back().directory == other &&
+          requests.back().sources == std::vector<std::wstring>{external}, "external file into empty folder");
+    bench.OperationFinished({requests.back(), L"操作已取消"});
+    requests.clear();
+    data = CreateFileDragData({root.wstring()});
+    Check(enter(row(1)) == DROPEFFECT_NONE, "reject recursive drop");
+    target->DragLeave();
+    data = CreateFileDragData({other.wstring()});
+    Check(enter(row(1)) == DROPEFFECT_NONE, "reject self drop");
+    target->DragLeave();
+    data = CreateFileDragData({L"..\\relative.txt"});
+    Check(enter(row(1)) == DROPEFFECT_NONE, "reject relative paths");
+    target->DragLeave();
+    data = CreateFileDragData({external});
+    bench.OpenSettings();
+    draw();
+    Check(enter(row(1)) == DROPEFFECT_NONE && over(tab) == DROPEFFECT_NONE, "settings blocks hidden targets");
+    target->DragLeave();
+    bench.CloseSettings();
+    bench.SelectFileTab(0);
+    Check(opened.back() == source, "returning to source resumes its directory watcher");
+    draw();
+    click(row(1));
+    Check(bench.SelectedCount() == 1, "click collapses previous selection");
+    bench.Press(row(6), false);
+    Check(bench.TakeFileDrag(row(1)).empty(), "blank area starts a marquee");
+    bench.Move(row(1));
+    bench.Release(row(1));
+    Check(bench.SelectedCount() == 2, "marquee still selects files");
+    renderer.Resize(1800, 1080, 144.f);
+    draw();
+    for (int i = 1; i <= 3; ++i) {
+        click({1072.f + 34 * i, 50});
+        draw();
+        const xgui::Point folderCell{bar.x + 64, bar.B() + 62};
+        const xgui::Point fileCell = i == 1 ? xgui::Point{folderCell.x, folderCell.y + 30}
+                                            : xgui::Point{folderCell.x + 140, folderCell.y};
+        bench.Press(fileCell, false);
+        Check(bench.TakeFileDrag(folderCell) == paths, "list and icon views drag selected files");
+        Check(enter(folderCell) == DROPEFFECT_COPY && bench.DropAt(folderCell).directory == folder,
+              "scaled coordinates hit folder in all view modes");
+        target->DragLeave();
+    }
+    click({1072, 50});
+    draw();
+    auto remote = std::make_shared<Listing>(*listing);
+    remote->path = L"sftp://1/demo";
+    bench.NewFileTab(remote->path);
+    bench.Show(remote);
+    draw();
+    bench.Press(row(1), false);
+    Check(bench.TakeFileDrag(row(2)).empty(), "SFTP drag source disabled");
+    bench.CancelPointer();
+    Check(enter(row(0)) == DROPEFFECT_NONE && requests.empty(), "SFTP drop disabled");
+    target->DragLeave();
+}
+
 void TestAnimations() {
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(1200, 720), "animation renderer");
@@ -1824,20 +2047,19 @@ void TestAnimations() {
 
     Check(bench.KeyDown(VK_OEM_COMMA, shortcut::Ctrl) && bench.SettingsOpen(), "settings shortcut");
     step(.06f);
-    const xgui::Point toggle{360, 334};
+    const xgui::Point toggle{190, 286};
     auto* box = dynamic_cast<xgui::Checkbox*>(bench.HitTest(toggle));
     Check(box && box->Checked(), "animated settings checkbox hit");
     const float midY = box->Bounds().y;
-    const auto opening = pixel(frame(), 40, 50);
     bench.Move(toggle);
     bench.Press(toggle, false);
     bench.Release(toggle);
     draw();
-    Check(!bench.AnimationsEnabled() && !box->Checked() && box->Bounds().y < midY &&
-          pixel(frame(), 40, 50) != opening, "disabling snaps the open dialog to its final state");
-    Check(bench.Tick(.016f).Empty(), "disabled dialog is idle");
+    Check(!bench.AnimationsEnabled() && !box->Checked() && box->Bounds().y < midY,
+          "disabling snaps the settings page to its final state");
+    Check(bench.Tick(.016f).Empty(), "disabled settings page is idle");
     Check(renderer.SavePng(L"workbench-settings-off.png"), "save disabled settings");
-    bench.CloseSettings();
+    Check(bench.KeyDown(VK_ESCAPE) && !bench.SettingsOpen(), "escape returns to files");
     bench.SelectFileTab(1);
     draw();
     Check(pixel(frame(), first + 164, top) == accent, "disabled tab indicator snaps");
@@ -2493,6 +2715,178 @@ std::shared_ptr<Listing> MakeTabListing(const wchar_t* path, const wchar_t* file
     return listing;
 }
 
+void TestSettings() {
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(720, 460), "compact settings renderer");
+    TemporarySettings config;
+    std::ofstream(std::filesystem::path(config.Layout())) << R"({"panels":{"panel.terminal":false}})";
+    auto listing = MakeTabListing(L"C:\\Work", L"report.final.txt");
+    listing->rows.push_back(std::make_shared<Entry>(L"secret.txt", 2, false, 0, FILE_ATTRIBUTE_HIDDEN));
+    listing->rows.push_back(std::make_shared<Entry>(L"hidden", 0, true, 0, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_DIRECTORY));
+    Workbench bench([](std::wstring) {}, {}, [](FileOperationRequest) {}, config.Layout());
+    bench.Show(listing);
+    bench.NewFileTab(listing->path);
+    bench.Show(listing);
+    bench.KeyDown('A', shortcut::Ctrl);
+    Check(bench.SelectedCount() == 3, "legacy settings show every entry");
+    bench.OpenSettings();
+    bench.Tick(.25f);
+    const auto draw = [&] { bench.Draw(renderer, renderer.ClientRect()); };
+    draw();
+    const auto click = [&](xgui::Point p) {
+        Check(bench.HitTest(p) != nullptr, "compact settings action is reachable");
+        bench.Press(p, false);
+        bench.Release(p);
+        draw();
+    };
+    click({64, 295});
+    click({375, 295});
+    click({626, 345});
+    click({537, 405});
+    Check(!bench.Display().showHidden && !bench.Display().showExtensions && bench.Display().fontSize == 18,
+          "settings apply immediately");
+    Check(renderer.SavePng(L"settings-compact.png"), "save compact settings");
+    bench.KeyDown(VK_LEFT, shortcut::Alt);
+    draw();
+    Check(bench.VisibleRows() == 1 && bench.SelectedCount() == 1 &&
+          bench.CurrentViewMode() == FileView::ViewMode::Details, "existing view and visible selection preserved");
+    Check(bench.KeyDown(VK_F2) && bench.FocusedInput()->Text() == L"report.final.txt", "rename retains full filename");
+    bench.KeyDown(VK_ESCAPE);
+    bench.Press({290, 202}, false);
+    Check(bench.TakeFileDrag({290, 232}) == std::vector<std::wstring>{L"C:\\Work\\report.final.txt"},
+          "hidden suffix remains in drag paths");
+    bench.SelectFileTab(0);
+    Check(bench.VisibleRows() == 1, "settings reach inactive views");
+    bench.NewFileTab();
+    Check(bench.CurrentViewMode() == FileView::ViewMode::MediumIcons, "default view applies to new folders");
+    Workbench restored([](std::wstring) {}, {}, {}, config.Layout());
+    restored.Show(listing);
+    Check(!restored.Display().showHidden && !restored.Display().showExtensions && restored.Display().fontSize == 18 &&
+          restored.CurrentViewMode() == FileView::ViewMode::MediumIcons && restored.VisibleRows() == 1,
+          "display preferences restored");
+    FileView view([](std::wstring) {});
+    view.SetDisplaySettings(restored.Display());
+    view.Show(listing);
+    Check(view.DisplayName(*view.VisibleRow(0)) == L"report.final" &&
+          view.DisplayName(Entry{L".gitignore", 0, false}) == L".gitignore" &&
+          view.DisplayName(Entry{L"v1.2", 0, true}) == L"v1.2", "only file suffixes are hidden");
+    view.SetFilter(L".txt");
+    Check(view.VisibleRows() == 1 && view.VisibleRow(0)->name == L"report.final.txt", "filter uses real names");
+    view.Show(MakeTabListing(L"sftp://1/demo", L".env"));
+    Check(view.VisibleRows() == 0, "hide SFTP dotfiles");
+}
+
+void TestPanes() {
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(1320, 800), "split renderer");
+    TemporarySettings config;
+    std::ofstream(std::filesystem::path(config.Layout())) << R"({"panels":{"panel.terminal":false}})";
+    std::vector<std::wstring> left, right;
+    std::vector<FileOperationRequest> requests;
+    const auto openLeft = [&](std::wstring path) { left.push_back(std::move(path)); };
+    const auto openRight = [&](std::wstring path) { right.push_back(std::move(path)); };
+    Workbench bench(openLeft, {}, [&](FileOperationRequest r) { requests.push_back(std::move(r)); }, config.Layout());
+    const auto draw = [&] { bench.Draw(renderer, renderer.ClientRect()); };
+    const auto alpha = MakeTabListing(L"C:\\Alpha", L"alpha.txt");
+    const auto beta = MakeTabListing(L"C:\\[Beta]", L"beta.txt");
+    const auto other = MakeTabListing(L"C:\\Alpha", L"same-path.txt");
+    const int mods = shortcut::Ctrl | shortcut::Shift;
+    bench.OpenFolders(alpha->path, openRight);
+    bench.ShowPane(alpha, false);
+    draw();
+    Check(bench.KeyDown('D', mods) && bench.Split() && right.back() == alpha->path && left.size() == 1,
+          "split clones a single tab without cancelling the first provider");
+    bench.ShowPane(other, true);
+    draw();
+    Check(bench.VisibleRow(0)->name == L"alpha.txt" && bench.KeyDown(VK_F6) &&
+          bench.VisibleRow(0)->name == L"same-path.txt" && bench.RightFocused(), "same path providers are isolated");
+    Check(bench.KeyDown(VK_DOWN) && !bench.KeyDown('M', mods), "no move into the source folder");
+    bench.KeyDown('L', shortcut::Ctrl);
+    bench.FocusedInput()->SetText(beta->path);
+    bench.KeyDown(VK_RETURN);
+    Check(right.back() == beta->path && left.size() == 1, "right address uses right provider");
+    beta->watching = false;
+    bench.ShowPane(beta, true);
+    draw();
+    const auto row = [&](bool right) {
+        const auto rect = bench.PaneRect(right);
+        return xgui::Point{rect.x + 60, rect.y + 96};
+    };
+    Check(bench.HitTest(row(false)) && bench.HitTest(row(true)) &&
+          bench.HitTest(row(false)) != bench.HitTest(row(true)), "separate list controls");
+    bench.Press(row(false), false);
+    auto paths = bench.TakeFileDrag(row(true));
+    Check(!bench.RightFocused() && paths == std::vector<std::wstring>{L"C:\\Alpha\\alpha.txt"} &&
+          bench.DropAt(row(true)).directory == beta->path, "drag between panes");
+    bench.DropFiles(beta->path, paths, false);
+    Check(requests.size() == 1 && requests.back().kind == FileOperationKind::Copy, "copy via drag");
+    const auto bar = bench.FileTabBarRect();
+    const xgui::Point first{bar.x + 50, bar.CY()}, second{first.x + 164, first.y};
+    bench.Press(first, false);
+    bench.Move(second);
+    draw();
+    bench.Release(second);
+    Check(bench.ActiveFileTab() == 1 && bench.CurrentPath() == alpha->path && !bench.RightFocused(),
+          "reorder keeps the source in the left pane");
+    bench.OperationFinished({requests.back(), {}});
+    Check(bench.OperationStatus() == L"已复制" && right.size() == 3 && right.back() == beta->path &&
+          left.size() == 1, "operation follows stable tab and refreshes unwatched destination");
+    bench.ShowPane(beta, true);
+    Check(bench.KeyDown('C', mods) && requests.back().directory == beta->path &&
+          requests.back().sources == paths && requests.back().origin == requests.front().origin,
+          "copy command preserves origin after reordering");
+    bench.OperationFinished({requests.back(), {}});
+    bench.ShowPane(beta, true);
+    Check(bench.KeyDown('M', mods) && requests.back().kind == FileOperationKind::Move, "move to other pane");
+    bench.OperationFinished({requests.back(), L"操作已取消"});
+    bench.ShowPane(beta, true);
+    bench.Press(second, false);
+    bench.Move(first);
+    Check(bench.ActiveFileTab() == 0 && bench.KeyDown(VK_ESCAPE) && bench.ActiveFileTab() == 1,
+          "escape restores tab order");
+    draw();
+    const auto before = bench.PaneRect(false);
+    const xgui::Point grab{before.R() + 3, before.CY()}, moved{grab.x + 60, grab.y};
+    bench.Press(grab, false);
+    bench.Move(moved);
+    draw();
+    bench.Release(moved);
+    Check(bench.PaneRect(false).w > before.w + 50 && bench.PaneRect(true).w > 240, "splitter resizes panes");
+    bench.Press(row(true), false);
+    bench.Release(row(true));
+    bench.Tick(.3f);
+    draw();
+    Check(bench.RightFocused() && bench.CurrentPath() == beta->path && renderer.SavePng(L"split.png"),
+          "focus and paint right pane");
+    bench.SaveLayout();
+    Workbench restored(openLeft, {}, {}, config.Layout());
+    restored.OpenFolders({}, openRight);
+    restored.Draw(renderer, renderer.ClientRect());
+    Check(restored.Split() && restored.RightFocused() && restored.ActiveFileTab() == 0 &&
+          left.back() == alpha->path && right.back() == beta->path &&
+          restored.PaneRect(false).w == bench.PaneRect(false).w, "restore order, focus, paths and divider");
+    restored.ShowPane(alpha, false);
+    restored.ShowPane(beta, true);
+    const xgui::Point toggle{1100, 50};
+    restored.Press(toggle, false);
+    restored.Release(toggle);
+    restored.Draw(renderer, renderer.ClientRect());
+    Check(!restored.Split() && restored.CurrentPath() == beta->path && left.back() == beta->path &&
+          right.back().empty(), "toolbar collapse retains focused folder and transfers its watcher");
+    restored.Press(toggle, false);
+    restored.Release(toggle);
+    Check(restored.Split() && restored.FileTabCount() == 2 && right.back() == alpha->path,
+          "reopen split with existing tabs");
+    renderer.Resize(720, 460, 96);
+    draw();
+    Check(bench.PaneRect(false).w >= 244 && bench.PaneRect(true).w >= 244 &&
+          renderer.SavePng(L"split-compact.png"), "both panes usable at minimum size");
+    bench.CloseFileTab(bench.ActiveFileTab());
+    bench.ShowPane(beta, true);
+    Check(!bench.Split() && bench.FileTabCount() == 1 && bench.CurrentPath() == alpha->path &&
+          right.back().empty(), "closing a pane cancels its provider and rejects late snapshots");
+}
+
 void CheckTabStrips(Workbench& workbench, xgui::Renderer& renderer) {
     workbench.NewFileTab(L"C:\\Projects\\文件夹名称很长时应当保留关闭按钮的空间");
     workbench.NewFileTab(kComputerPath);
@@ -2655,6 +3049,18 @@ void CheckTabStrips(Workbench& workbench, xgui::Renderer& renderer) {
     Check(workbench.FileTabCount() == 4 && workbench.ActiveFileTab() == 3, "add folder during overflow");
     click({narrow.R() - 96, ty});
     Check(workbench.TerminalTabCount() == 4 && workbench.ActiveTerminalTab() == 3, "add terminal during overflow");
+    draw();
+    const auto path = workbench.CurrentPath();
+    const xgui::Point last{narrow.x + 24, y}, edge{narrow.x, y};
+    workbench.Press(last, false);
+    workbench.Move(edge);
+    for (int i = 0; i < 4; ++i) {
+        workbench.Tick(.35f);
+        draw();
+    }
+    Check(workbench.ActiveFileTab() == 0 && workbench.CurrentPath() == path,
+          "hold at the edge to drag a tab across overflow");
+    workbench.Release(edge);
 }
 
 void TestTabs() {
@@ -2723,6 +3129,19 @@ void TestTabs() {
     workbench.Press({stripX, stripY}, false);
     workbench.Release({stripX, stripY});
     Check(workbench.ActiveTerminalTab() == 0, "mouse click terminal tab strip selects session");
+    const auto* original = &workbench.Terminal();
+    workbench.Press({stripX, stripY}, false);
+    workbench.Move({stripX + 164, stripY});
+    workbench.Release({stripX + 164, stripY});
+    Check(workbench.ActiveTerminalTab() == 1 && &workbench.Terminal() == original &&
+          workbench.Terminal().ScreenText().find(L"tabzero-") != std::wstring::npos,
+          "reorder retains session and buffer");
+    workbench.Press({stripX + 164, stripY}, false);
+    workbench.Move({stripX, stripY});
+    workbench.CancelPointer();
+    Check(workbench.ActiveTerminalTab() == 1 && &workbench.Terminal() == original, "cancel terminal reorder");
+    workbench.SelectTerminalTab(0);
+    Check(workbench.Terminal().ScreenText().find(L"tabtwo-") != std::wstring::npos, "other session moved intact");
     workbench.Draw(renderer, renderer.ClientRect());
     Check(renderer.SavePng(L"workbench-two-tabs.png"), "save two tabs preview");
     Check(workbench.KeyDown('T', shortcut::Ctrl | shortcut::Shift) && workbench.TerminalTabCount() == 3,
@@ -2855,6 +3274,9 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "editing") TestEditing();
         else if (std::string_view(argv[1]) == "context") TestContext();
         else if (std::string_view(argv[1]) == "marquee") TestMarquee();
+        else if (std::string_view(argv[1]) == "filedrag") TestFileDrag();
+        else if (std::string_view(argv[1]) == "panes") TestPanes();
+        else if (std::string_view(argv[1]) == "settings") TestSettings();
         else if (std::string_view(argv[1]) == "offscreen") TestOffscreen();
         else if (std::string_view(argv[1]) == "views") TestViews();
         else if (std::string_view(argv[1]) == "workbench") TestWorkbench();

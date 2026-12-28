@@ -1,8 +1,8 @@
 # XG STUDIO Anvil FileDeck 会话交接
 
-交接日期：2026-12-28 · 本地分支：`main` · 最新功能提交：`badd8d2`
+交接日期：2026-12-28 · 本地分支：`main`
 
-已修复上下滚动时文件名与列标题、状态栏重叠的问题。Release 构建、安装和 FileDeck **20/20** 项测试通过。开发约束见 [AGENTS.md](AGENTS.md)，后续计划见 [PLAN.md](PLAN.md)。
+本轮增加文件拖放、文件显示设置、标签排序和双栏视图。Release 已构建并安装，24 项测试通过，其中 `core.shellmenu` 需要重试。开发约束见 [AGENTS.md](AGENTS.md)，快捷键及使用方法见 [PLAN.md](PLAN.md)。
 
 ## 从哪里继续
 
@@ -11,6 +11,12 @@
 3. 后续优先复核真实设备状态、复制或移动冲突和系统撤销，再按 [PLAN.md](PLAN.md) 的 P2 清单测量性能。`ui.terminal-ui` 已完成剪贴板隔离并纳入常规回归。
 
 ## 最近改动与代码入口
+
+### 文件拖放、双栏和显示设置
+
+- `Main.cpp` 初始化 OLE，注册并撤销 `FileDrag.cpp` 的 `IDropTarget`。拖出使用 `SHDoDragDrop`。拖入先检查路径、修饰键和源允许的操作，释放时重新检查目标，交给 `FileOperationQueue`。移动由 `IFileOperation` 完成，避免源程序再次删除文件。
+- `Workbench::ToggleSplit`、`FocusOther` 和 `ShowPane` 分别处理双栏开关、焦点和快照投递。每个可见栏有独立的 `LocalDirectory` 和 SFTP 请求票据。切换焦点不重启枚举。`DragTab` 和 `MoveTab` 调整标签顺序，保留对应的 `FileView`、操作归属和终端会话。
+- `Workbench::ApplyDisplaySettings` 同步已有视图，`MakeFileTab` 应用默认视图。隐藏文件在 `FileView::RebuildRows` 过滤，扩展名在绘制名称时处理。无目录参数启动时恢复上次的本地标签，首次启动使用当前工作目录。
 
 ### `badd8d2` · 滚动时的文件行裁剪
 
@@ -92,7 +98,7 @@
 
 ## 验证记录
 
-2026-12-28 在上述工作区完成 Release 构建和安装。当前构建目录注册了 20 项 FileDeck 测试和 11 项 `XGUI.*` 依赖测试。以下命令选中全部 FileDeck 测试，最后一次完整回归 **20/20 通过**。默认构建不生成 UI Pro 的测试程序。
+2026-12-28 在上述工作区完成 Release 构建和安装。以下命令选中全部 24 项 FileDeck 测试。工作区中 `core.shellmenu` 首次失败、单独复测通过。另将暂存区源码导出到 `.build/verify-src`，复用现有依赖库、单独构建主程序和测试，运行 `ctest` 时加 `--repeat until-pass:2`，24 项均通过，仅 `core.shellmenu` 需要重试。默认构建不生成 UI Pro 的测试程序。
 
 ```powershell
 cmake --build .build --config Release --parallel 2
@@ -105,6 +111,9 @@ cmake --install .build --config Release --prefix .build/package
 | 测试 | 已验证内容 |
 | --- | --- |
 | `core.local` | 临时目录枚举与监听、本地快照排序标记、真实驱动器枚举、切回本地目录 |
+| `ui.filedrag` | Windows Shell 文件数据和文件夹拖放目标、隐藏窗口注册、临时文件多选复制与移动、拒绝递归与只读目标 |
+| `ui.panes` | 同路径双栏、独立导航、分隔条、跨栏操作、重排后回执、关闭和布局恢复 |
+| `ui.settings`、`ui.animations` | 最小窗口设置布局、显示选项持久化、真实文件名保留、动画开关与键盘操作 |
 | `ui.navigation` | 模拟卷信息、面包屑点击、前进后退、根目录返回、按卷标筛选、操作禁用、宽度 252 和 420 下的首项点击 |
 | `ui.locations` | 100%、125%、150%、200% 下模拟未就绪设备、移除后刷新、错误重试、SFTP 根导航、只读徽章和操作限制 |
 | `ui.icons` | 同后缀复用、按路径取图、失败缓存、四种视图的 Shell 位图及远程条目 |
@@ -121,8 +130,9 @@ cmake --install .build --config Release --prefix .build/package
 - 表头与文件行：`details-scrolled.png`（首行滚出一半）、`details-wide.png`（100%）、`details-compact-125.png`（125%）、`details-dark-150.png`（150%）。窄栏截图中可对比同名 `.pdf` 和 `.json` 的扩展名。
 - 标签与工作台：`tabs-light.png`、`tabs-dark-150.png`、`tabs-middle-200.png`（选中中间项）、`tabs-narrow-150.png`、`tabs-navigation.png`（刷新提示）、`workbench-light.png`、`workbench-dark.png`。
 - 位置状态：`computer.png`、`computer-devices-150.png`、`remote-empty-200.png`。驱动器截图使用模拟卷信息。
+- 双栏、设置与拖放：`split.png`、`split-compact.png`、`settings-compact.png`、`workbench-settings.png`、`filedrag-folder.png`、`filedrag-tab.png`。
 
-单独运行性能基准时，先确认临时目录有足够空间。基准不在上述 20 项测试内；记录结果时注明代码版本、图标开关和计时是否包含像素回读。
+单独运行性能基准时，先确认临时目录有足够空间。基准不在上述测试内；记录结果时注明代码版本、图标开关和计时是否包含像素回读。
 
 ```powershell
 cmake --build .build --config Release --target FileDeckBench --parallel 2
@@ -133,9 +143,9 @@ cmake --build .build --config Release --target FileDeckBench --parallel 2
 
 - **安装包**：本轮已执行 `cmake --install .build --config Release --prefix .build/package`，并核对主程序、`filedeck-sidecar.exe` 和 app-local VC 运行库；全新环境启动和完整手动流程仍未验证。
 - **兼容性与性能**：多显示器跨 DPI 切换、Windows Server 2025 上的 Mica、DirectComposition 和字体回落仍待专项验证。本轮未运行 `FileDeckBench`，首屏耗时、真实 10 万项目目录的滚动帧率和内存占用未验证。
-- **磁盘与文件操作**：空读卡器、无介质光驱和断开的映射盘已用模拟数据覆盖，真实设备仍待验证。复制、移动的同名冲突和系统撤销仍需专项验收。
+- **磁盘与文件操作**：空读卡器、无介质光驱和断开的映射盘已用模拟数据覆盖，真实设备仍待验证。尚未在可见资源管理器窗口中人工互拖，同名冲突和系统撤销仍需专项验收。
 - **SFTP**：首版只读。`src/sidecar/server.go` 使用 `ssh.InsecureIgnoreHostKey()`，尚未校验服务器主机指纹，存在连接到冒充服务器的风险。
-- **间歇性测试失败**：较早两轮回归中，`core.remote` 的 `remote sidecar ready` 和 `core.shellmenu` 的 `dynamic shell submenu` 各失败一次，单独重跑及最终完整回归均通过。原因未确认；再现时先保存 `.build/Testing/Temporary/LastTest.log`，再针对失败项复测。
+- **间歇性测试失败**：本轮 `core.shellmenu` 的 `dynamic shell submenu` 多次在首次展开时返回空列表，单独重试通过，原因未确认。日志已保留在 `.build/regression-shellmenu.log` 和 `.build/regression-random.log`。早前 `core.remote` 的 `remote sidecar ready` 也曾偶发失败。
 
 ## 保留的开发约束
 

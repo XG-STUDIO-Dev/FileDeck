@@ -42,7 +42,16 @@ public:
     ThemePreference Theme() const { return settings_.theme; }
     bool GitDecorations() const { return settings_.gitDecorations; }
     bool AnimationsEnabled() const { return settings_.animations; }
+    void OpenFolders(std::wstring initial, std::function<void(std::wstring)> openRight);
+    void ShowPane(Snapshot snapshot, bool right);
     void Show(Snapshot snapshot);
+    void SaveLayout() const;
+    void ToggleSplit();
+    bool Split() const { return otherFile_ != nullptr; }
+    bool RightFocused() const { return focusRight_; }
+    xgui::Rect PaneRect(bool right) const { return paneRects_[right]; }
+    FileView::ViewMode CurrentViewMode() const { return ActiveView().View(); }
+    const FileView::DisplaySettings& Display() const { return settings_.display; }
     void Draw(xgui::Renderer& renderer, xgui::Rect dirty);
     xgui::Rect Tick(float seconds);
     bool KeyDown(int key, int modifiers = 0);
@@ -52,6 +61,11 @@ public:
     void Press(xgui::Point point, bool doubleClick, int modifiers = 0);
     void Release(xgui::Point point);
     void CancelPointer();
+    std::vector<std::wstring> TakeFileDrag(xgui::Point point);
+    void FileDragFinished();
+    FileDropLocation DropAt(xgui::Point point) const;
+    bool PreviewDrop(const FileDropLocation& location, size_t count, bool move);
+    void DropFiles(std::wstring directory, std::vector<std::wstring> paths, bool move);
     bool ContextMenu(std::optional<xgui::Point> point = {});
     void SetShellMenu(std::function<void(ShellRequest)> send);
     xgui::Rect MenuAnchor() const { return ActiveView().MenuAnchor(); }
@@ -96,7 +110,8 @@ public:
     const xgui::Rect& RestorePanelsRect() const { return restorePanelsButton_.Bounds(); }
     bool TooltipVisible() const { return tooltipVisible_; }
     bool TooltipPending() const {
-        return (!tooltipKey_.empty() && !tooltipVisible_) || ActiveView().TooltipPending();
+        return !settingsOpen_ && ((!tooltipKey_.empty() && !tooltipVisible_) || ActiveView().TooltipPending() ||
+                                  (otherFile_ && otherFile_->view->TooltipPending()));
     }
     const xgui::Rect& CaptionRect() const { return captionRect_; }
     xgui::Rect CaptionButtonRect(int id) const;
@@ -151,11 +166,18 @@ private:
     std::unique_ptr<FileTab> MakeFileTab(const std::wstring& path);
     std::unique_ptr<TermTab> MakeTermTab();
     void OnTabOpen(uint64_t id, std::wstring path);
+    void RequestPane(FileTab& tab, bool right, std::wstring path);
+    void ShowTab(FileTab& tab, Snapshot snapshot);
+    void FocusOther();
+    void CloseSplit();
+    bool OtherAt(xgui::Point point) const { return otherFile_ && paneRects_[!focusRight_].Contains(point); }
     void ResumeFileTab();
     void RequestPathForActive(const std::wstring& path);
     TabStrip ComputeTabs(bool terminal) const;
     void HoverTabs(const TabStrip& strip, xgui::Point point);
     void PressTabs(const TabStrip& strip, xgui::Point point);
+    void DragTab(xgui::Point point, float seconds = 0);
+    void MoveTab(int index);
     void PaintTabs(xgui::Renderer& renderer, const TabStrip& strip);
 
     struct GitInfo {
@@ -207,7 +229,7 @@ private:
     void PaintPalette(xgui::Renderer& renderer);
     void PaintSettings(xgui::Renderer& renderer);
     void PaintRemoteDialog(xgui::Renderer& renderer);
-    void BeginDialog();
+    void BeginTransition();
     void PaintTerminal(xgui::Renderer& renderer);
     void SubmitRemoteDialog();
     void FocusRemoteInput(int index);
@@ -236,21 +258,27 @@ private:
     int HitSplitter(xgui::Point point) const;
     void ClearControlHover();
     void LoadLayout();
-    void SaveLayout() const;
     void LoadSettings();
     void SaveSettings() const;
     void UpdateSettingsControls();
+    void ApplyDisplaySettings();
     void SetGitDecorations(bool enabled);
     void SetAnimations(bool enabled);
     void ApplyAnimations();
     void FocusNextSettingsControl(bool reverse);
 
     std::function<void(std::wstring)> open_;
+    std::function<void(std::wstring)> openRight_;
     std::function<void(std::wstring, int, std::wstring, std::wstring)> remoteConnect_;
     std::function<void(uint32_t)> remoteDisconnect_;
     std::vector<std::unique_ptr<FileTab>> fileTabs_;
     size_t activeFile_ = 0;
     uint64_t nextFileTabId_ = 1;
+    uint64_t providerTab_[2]{};
+    FileTab* otherFile_ = nullptr;
+    bool focusRight_ = false;
+    float splitRatio_ = .5f;
+    xgui::Rect paneRects_[2], paneSplit_;
     std::vector<std::unique_ptr<TermTab>> termTabs_;
     size_t activeTerm_ = 0;
     uint64_t nextTermTabId_ = 1;
@@ -265,11 +293,15 @@ private:
     xgui::Theme theme_;
     xgui::DrawList draw_;
     std::wstring iconFamily_;
-    xgui::Button paletteButton_, moreButton_, restorePanelsButton_, btnNew_, btnRefresh_, btnRename_, btnDelete_;
+    xgui::Button paletteButton_, moreButton_, restorePanelsButton_, btnNew_, btnRefresh_, btnRename_, btnDelete_, btnSplit_;
     xgui::Button settingsSystem_, settingsLight_, settingsDark_, settingsClose_;
-    xgui::Checkbox settingsAnimations_, settingsGit_;
-    std::array<xgui::Control*, 6> settingsControls_{
-        &settingsSystem_, &settingsLight_, &settingsDark_, &settingsAnimations_, &settingsGit_, &settingsClose_};
+    xgui::Checkbox settingsAnimations_, settingsGit_, settingsHidden_, settingsExtensions_;
+    std::array<xgui::Button, 4> settingsSizes_, settingsViews_;
+    std::array<xgui::Control*, 16> settingsControls_{
+        &settingsSystem_, &settingsLight_, &settingsDark_, &settingsAnimations_, &settingsGit_,
+        &settingsHidden_, &settingsExtensions_,
+        &settingsSizes_[0], &settingsSizes_[1], &settingsSizes_[2], &settingsSizes_[3],
+        &settingsViews_[0], &settingsViews_[1], &settingsViews_[2], &settingsViews_[3], &settingsClose_};
     MotionInput paletteInput_, remoteTarget_, remotePassword_;
     std::unique_ptr<xgui::Menu> moreMenu_;
     std::vector<xgui::Control*> controls_;
@@ -287,6 +319,14 @@ private:
     int firstFileTab_ = 0, firstTermTab_ = 0;
     TabIndicator fileIndicator_, termIndicator_;
     TabHit hotTab_;
+    struct TabDrag {
+        bool terminal;
+        int original;
+        xgui::Point start;
+        bool moved = false;
+        float edgeWait = 0;
+    };
+    std::optional<TabDrag> tabDrag_;
     bool termFocused_ = false;
     bool termMouse_ = false;
     bool leftShown_ = true, rightShown_ = true, bottomShown_ = true;
@@ -308,15 +348,18 @@ private:
     PanelRow pressedRowData_;
     xgui::Point pressedRowPoint_{};
     bool viewPressed_ = false;
+    xgui::Rect dropHighlight_;
+    std::wstring dropHint_, dropDirectory_;
     xgui::Point mouse_{-1, -1};
 
-    xgui::Motion dialogEnter_;
+    xgui::Motion enter_;
     bool paletteOpen_ = false;
     std::wstring paletteQuery_;
     std::vector<const Action*> paletteItems_;
     int paletteActive_ = 0;
     xgui::Rect paletteRect_, paletteInputRect_;
     xgui::Rect settingsRect_;
+    bool compactSettings_ = false;
     bool settingsOpen_ = false;
 
     bool remoteOpen_ = false;
@@ -333,6 +376,8 @@ private:
         ThemePreference theme = ThemePreference::System;
         bool gitDecorations = true;
         bool animations = true;
+        FileView::DisplaySettings display;
+        FileView::ViewMode defaultView = FileView::ViewMode::Details;
     } settings_;
     bool systemDark_ = false;
     std::map<std::string, bool> panels_;

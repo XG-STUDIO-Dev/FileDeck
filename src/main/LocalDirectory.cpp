@@ -112,6 +112,7 @@ void LocalDirectory::Run() {
         current = generation_;
         auto path = request_;
         lock.unlock();
+        if (path.empty()) continue; // 收起双栏或转到 SFTP 时停止原目录的监听。
         if (path == kComputerPath) BrowseComputer(current);
         else Browse(xgfs::Normalize(path), current);
     }

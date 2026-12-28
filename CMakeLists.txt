@@ -53,6 +53,7 @@ endif()
 
 add_library(filedeck_lib STATIC
     src/main/Diagnostics.cpp
+    src/main/FileDrag.cpp
     src/main/FileOperations.cpp
     src/main/LocalDirectory.cpp
     src/main/RemoteClient.cpp
@@ -112,6 +113,9 @@ if(BUILD_TESTING)
     add_test(NAME ui.operations COMMAND FileDeckTests editing)
     add_test(NAME ui.context COMMAND FileDeckTests context)
     add_test(NAME ui.marquee COMMAND FileDeckTests marquee)
+    add_test(NAME ui.filedrag COMMAND FileDeckTests filedrag)
+    add_test(NAME ui.panes COMMAND FileDeckTests panes)
+    add_test(NAME ui.settings COMMAND FileDeckTests settings)
     add_test(NAME ui.offscreen COMMAND FileDeckTests offscreen)
     add_test(NAME ui.views COMMAND FileDeckTests views)
     add_test(NAME ui.workbench COMMAND FileDeckTests workbench)
@@ -125,7 +129,8 @@ if(BUILD_TESTING)
     add_test(NAME ui.terminal COMMAND FileDeckTests terminal)
     add_test(NAME core.remote COMMAND FileDeckTests remote)
     set_tests_properties(core.local core.operations core.shellmenu ui.navigation ui.locations ui.operations ui.context
-                         ui.marquee ui.offscreen ui.views ui.workbench ui.animations ui.icons ui.composition ui.dirty ui.terminal-ui ui.tabs ui.titlebar PROPERTIES TIMEOUT 60)
+                         ui.marquee ui.filedrag ui.panes ui.settings ui.offscreen ui.views ui.workbench ui.animations ui.icons
+                         ui.composition ui.dirty ui.terminal-ui ui.tabs ui.titlebar PROPERTIES TIMEOUT 60)
     set_tests_properties(ui.terminal core.remote PROPERTIES TIMEOUT 90)
     if(GO_EXECUTABLE)
         add_test(NAME remote.sidecar COMMAND "${GO_EXECUTABLE}" test -count=1 -timeout 90s ./...

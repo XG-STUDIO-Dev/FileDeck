@@ -1,4 +1,5 @@
 #include "main/FileOperations.h"
+#include "main/FileDrag.h"
 
 #include <shellapi.h>
 #include <shlobj.h>
@@ -296,6 +297,20 @@ bool ReadClipboardData(ClipboardFiles& files) {
     return !files.paths.empty();
 }
 
+}
+
+Microsoft::WRL::ComPtr<IDataObject> CreateFileDragData(const std::vector<std::wstring>& paths) {
+    Microsoft::WRL::ComPtr<IDataObject> object;
+    if (paths.empty() || FAILED(SHCreateDataObject(nullptr, 0, nullptr, nullptr, IID_PPV_ARGS(&object)))) return {};
+    FORMATETC format{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    STGMEDIUM data{TYMED_HGLOBAL};
+    data.hGlobal = MakeDropFiles(paths);
+    if (!data.hGlobal) return {};
+    if (FAILED(object->SetData(&format, &data, TRUE))) {
+        ReleaseStgMedium(&data);
+        return {};
+    }
+    return object;
 }
 
 bool SetClipboardFiles(const std::vector<std::wstring>& paths, bool move) {

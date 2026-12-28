@@ -26,6 +26,11 @@
 
 namespace filedeck {
 
+struct FileDropLocation {
+    std::wstring directory;
+    xgui::Rect highlight;
+};
+
 // UI Pro 的位图图集按渲染器分配，已上传的槽位无法单独回收。
 class FileIconCache {
 public:
@@ -58,6 +63,16 @@ public:
         MediumIcons,
         LargeIcons,
     };
+    struct DisplaySettings {
+        bool showHidden = true;
+        bool showExtensions = true;
+        int fontSize = 14;
+    };
+    struct PaneActions {
+        std::function<void()> toggle;
+        std::function<void()> focusOther;
+        std::function<FileView*()> other;
+    };
 
     explicit FileView(std::function<void(std::wstring)> open, std::function<void()> close = {},
                       std::function<void(FileOperationRequest)> operation = {}, ShellIcons* icons = nullptr,
@@ -71,9 +86,14 @@ public:
     void SetGitDecorations(bool enabled) { gitDecorations_ = enabled; layoutDirty_ = true; }
     GitStatus GitStatusForPath(const std::wstring& path) const;
     void Show(Snapshot snapshot);
+    void OpenFolder(const std::wstring& path) { Navigate(path); }
     void SetFilter(std::wstring filter);
     void SetSort(SortColumn column);
     void SetViewMode(ViewMode mode);
+    void SetDisplaySettings(DisplaySettings settings);
+    std::wstring DisplayName(const Entry& row) const;
+    void SetPaneActions(PaneActions actions) { panes_ = std::move(actions); }
+    void SetToolbarVisible(bool visible);
     ViewMode View() const { return viewMode_; }
     const Action& Command(std::string_view id) const { return actions_.Get(id); }
     void Draw(xgui::Renderer& renderer, xgui::Rect dirty);
@@ -102,6 +122,10 @@ public:
     void Press(xgui::Point point, bool doubleClick, int modifiers = 0);
     void Release(xgui::Point point);
     void CancelPointer();
+    std::vector<std::wstring> TakeFileDrag(xgui::Point point);
+    bool AcceptsFiles() const;
+    FileDropLocation DropAt(xgui::Point point) const;
+    void TransferFiles(std::wstring directory, std::vector<std::wstring> paths, bool move);
     bool ContextMenu(std::optional<xgui::Point> point = {});
     void SetShellMenu(std::function<void(ShellRequest)> send) { sendMenu_ = std::move(send); }
     xgui::Rect MenuAnchor() const { return contextMenu_.Anchor(); }
@@ -129,6 +153,7 @@ private:
     struct ColumnHeader final : xgui::Button {
         void Paint(xgui::Renderer&, xgui::DrawList&, const xgui::StyleSnapshot&) override;
         xgui::Rect content;
+        float fontSize = 12.f;
         bool numeric = false;
         bool sorted = false;
         bool descending = false;
@@ -152,6 +177,7 @@ private:
         int first = 0, end = 0;
         int left = 0, right = 1;
         bool active = false, changed = false;
+        int delayedClick = -1;
         Snapshot pending;
     };
     void UpdateMarquee(xgui::Point point);
@@ -172,6 +198,9 @@ private:
     void BeginRename();
     void SubmitRename();
     void ConfirmDelete();
+    std::vector<std::wstring> SelectedPaths() const;
+    bool CanTransferToOther() const;
+    void TransferToOther(bool move);
     void CopySelection(bool move);
     void PasteClipboard();
     bool AtComputer() const { return current_ && current_->path == kComputerPath; }
@@ -208,6 +237,9 @@ private:
     std::unordered_map<ShellIconKey, uint32_t, ShellIconKey::Hash> iconTextures_;
     std::function<void(bool)> changeTheme_;
     std::function<void()> settingsOpen_;
+    PaneActions panes_;
+    DisplaySettings display_;
+    bool toolbarVisible_ = true;
     std::function<bool(std::string_view)> panelVisible_;
     std::function<void(std::string_view)> panelToggle_;
     std::function<void()> panelRestore_;
@@ -241,6 +273,7 @@ private:
     xgui::ScrollView scroll_;
     xgui::Dialog deleteDialog_;
     std::wstring operationStatus_;
+    std::wstring operationDirectory_;
     std::wstring selectName_;
     enum class FollowUp { None, Select, Edit };
     FollowUp followUp_ = FollowUp::None;
