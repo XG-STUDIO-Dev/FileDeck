@@ -2,7 +2,7 @@
 
 交接日期：2026-12-28 · 本地分支：`main`
 
-左右侧栏支持分组折叠和独立滚动。四种文件视图均支持逐项勾选，详细信息表头支持全选和取消全选。开发约束见 [AGENTS.md](AGENTS.md)，快捷键及使用方法见 [PLAN.md](PLAN.md)。
+左侧工具页通过底部页签切换，右侧分组可折叠。四种文件视图均支持逐项勾选，详细信息表头支持全选和取消全选。开发约束见 [AGENTS.md](AGENTS.md)，快捷键及使用方法见 [PLAN.md](PLAN.md)。
 
 ## 从哪里继续
 
@@ -15,7 +15,7 @@
 ### 左右侧栏
 
 - `Workbench::BuildPanels` 按内容高度排布两侧的标题和列表。标题带数量徽标和强调线，远程连接、磁盘和 Git 提交使用双层文字；`DriveDisplay.h` 与文件区共用磁盘容量格式和占用条绘制。各自的 UI Pro `ScrollView` 负责滚动和滚动条，`PanelRow::Bounds`、`VisibleRect`、`CloseRect` 统一绘制、提示、点击和拖放坐标。标题、收藏和连接行的关闭按钮仅在悬停时显示。
-- `layout.json` 的 `collapsed` 保存折叠状态，`panels` 继续保存面板显隐。Git 更改与提交分别折叠，共用“视图”菜单开关。
+- `layout.json` 的 `leftPage` 保存左栏选中的页，`collapsed` 保存右栏折叠状态，`panels` 保存面板显隐。左栏 `PageTitle` 和 `PageTab` 位于滚动区外，Git 更改和 Git 提交分别开关。离开仓库时暂时显示可用页，保留原页选择。
 - `Main.cpp` 另启一个本地目录 worker 读取驱动器快照，启动时和 `WM_DEVICECHANGE` 后更新右侧“此电脑”分组；真实目录快照到达时也会复用同一份数据。
 
 ### 文件复选框

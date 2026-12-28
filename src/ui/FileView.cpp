@@ -229,7 +229,8 @@ ColumnWidths ColumnsFor(float width, bool computer, int fontSize) {
 std::wstring PanelTitle(std::string_view id) {
     if (id == "panel.toolbox") return L"工具箱";
     if (id == "panel.remote") return L"远程文件";
-    if (id == "panel.git") return L"Git 更改与提交";
+    if (id == "panel.git") return L"Git 更改";
+    if (id == "panel.git.commits") return L"Git 提交";
     if (id == "panel.tabs") return L"标签";
     if (id == "panel.quick") return L"快速访问";
     if (id == "panel.favorites") return L"收藏夹";
@@ -463,7 +464,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
                           "", "pane.copy", "pane.move", "", "favorite.add", "app.close"});
     AddMenu("menu.view", {"view.details", "view.list", "view.medium", "view.large", "",
                           "view.split", "pane.focus", "", "folder.filter", "sort.name", "sort.type", "sort.time", "sort.size", "", "view.dark",
-                           "", "panel.toolbox", "panel.remote", "panel.git", "panel.tabs", "panel.quick",
+                           "", "panel.toolbox", "panel.remote", "panel.git", "panel.git.commits", "panel.tabs", "panel.quick",
                            "panel.favorites", "panel.pc", "panel.network", "panel.terminal", "", "panel.restore"});
     AddMenu("menu.tools", {"folder.refresh", "folder.address", "folder.filter", "", "file.selectAll",
                            "file.copy", "file.cut", "file.paste", "file.rename", "file.delete", "", "app.settings"});

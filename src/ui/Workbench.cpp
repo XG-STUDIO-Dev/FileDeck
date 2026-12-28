@@ -27,6 +27,13 @@ using namespace xgui;
 
 constexpr float kSideBand = 6.f;
 constexpr float kRowH = 30.f;
+constexpr float kPageTitleH = 36.f;
+constexpr float kPageTabH = 34.f;
+struct ToolPage { const char* id; const wchar_t* title; const wchar_t* compact; };
+constexpr ToolPage kToolPages[] = {
+    {"panel.toolbox", L"工具箱", L"工具"}, {"panel.remote", L"远程文件", L"远程"},
+    {"panel.git", L"Git 更改", L"更改"}, {"panel.git.commits", L"Git 提交", L"提交"}
+};
 constexpr float kDrivePad = 4.f;
 constexpr float kDriveLineH = 17.f;
 constexpr float kDriveBarGap = 3.f;
@@ -311,7 +318,7 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
       operationCallback_(std::move(operation)),
       shellIcons_(icons),
       terminalNotify_(std::move(terminalNotify)) {
-    for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.tabs", "panel.quick",
+    for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.git.commits", "panel.tabs", "panel.quick",
                            "panel.favorites", "panel.pc", "panel.network", "panel.terminal"})
         panels_[id] = true;
     layoutPath_ = std::move(layoutPath);
@@ -848,6 +855,8 @@ bool Workbench::PanelVisible(std::string_view id) const {
 void Workbench::TogglePanel(std::string_view id) {
     const std::string key(id);
     panels_[key] = !PanelVisible(id);
+    for (const auto& page : kToolPages)
+        if (key == page.id && panels_[key]) leftPage_ = key;
     if (key == "panel.terminal" && !panels_[key]) {
         termFocused_ = false;
         ActiveTerm().SetFocused(false);
@@ -857,10 +866,13 @@ void Workbench::TogglePanel(std::string_view id) {
 }
 
 void Workbench::RestorePanels() {
-    for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.tabs", "panel.quick",
+    for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.git.commits", "panel.tabs", "panel.quick",
                            "panel.favorites", "panel.pc", "panel.network", "panel.terminal"})
         panels_[id] = true;
     collapsed_.clear();
+    leftPage_ = "panel.toolbox";
+    displayedPage_.clear();
+    pageOffsets_.clear();
     leftScroll_.ScrollTo(0);
     rightScroll_.ScrollTo(0);
     termFocused_ = false;
@@ -1080,8 +1092,19 @@ void Workbench::LoadLayout() {
             }
         }
     };
+    // 旧布局的 Git 开关同时控制更改和提交。
+    panels_.erase("panel.git.commits");
     readFlags(L"\"panels\"", panels_);
+    panels_.try_emplace("panel.git.commits", PanelVisible("panel.git"));
     readFlags(L"\"collapsed\"", collapsed_);
+    for (const auto& page : kToolPages) collapsed_.erase(page.id);
+    if (const auto pos = text.find(L"\"leftPage\""); pos != std::wstring::npos) {
+        const auto start = text.find(L'"', pos + 10);
+        if (start != std::wstring::npos) {
+            const auto id = Utf8(text.substr(start + 1, text.find(L'"', start + 1) - start - 1));
+            for (const auto& page : kToolPages) if (id == page.id) leftPage_ = id;
+        }
+    }
     const auto favorites = text.find(L"\"favorites\"");
     if (favorites != std::wstring::npos) {
         const auto open = text.find(L'[', favorites);
@@ -1170,6 +1193,7 @@ void Workbench::SaveLayout() const {
     std::filesystem::create_directories(std::filesystem::path(layoutPath_).parent_path(), error);
     std::wstring text = L"{\n";
     text += L"  \"left\": " + std::to_wstring(leftW_) + L",\n";
+    text += L"  \"leftPage\": \"" + Wide(leftPage_) + L"\",\n";
     text += L"  \"right\": " + std::to_wstring(rightW_) + L",\n";
     text += L"  \"bottom\": " + std::to_wstring(bottomH_) + L",\n";
     auto writeFlags = [&](const wchar_t* key, const auto& flags) {
@@ -1303,9 +1327,7 @@ void Workbench::FillMoreMenu(Menu& menu) {
         menu.AddToggle(title, PanelVisible(id));
         picks.push_back([this, id = std::string(id)] { TogglePanel(id); });
     };
-    panel("panel.toolbox", L"工具箱");
-    panel("panel.remote", L"远程文件");
-    panel("panel.git", L"Git 更改与提交");
+    for (const auto& page : kToolPages) panel(page.id, page.title);
     panel("panel.tabs", L"标签");
     panel("panel.quick", L"快速访问");
     panel("panel.favorites", L"收藏夹");
@@ -1443,7 +1465,8 @@ void Workbench::Layout(Renderer& renderer) {
     rightW_ = std::clamp(rightW_, 170.f, maxSide);
     bottomH_ = std::clamp(bottomH_, 90.f, std::max(90.f, h - kCaptionH - topH - kTabBarH - kSideBand - 152.f));
 
-    leftShown_ = PanelVisible("panel.toolbox") || PanelVisible("panel.remote") || (git_.repo && PanelVisible("panel.git"));
+    leftShown_ = false;
+    for (const auto& page : kToolPages) leftShown_ |= ToolPageAvailable(page.id);
     rightShown_ = PanelVisible("panel.tabs") || PanelVisible("panel.quick") || PanelVisible("panel.favorites") ||
                   PanelVisible("panel.pc") || PanelVisible("panel.network");
     bottomShown_ = PanelVisible("panel.terminal");
@@ -1566,13 +1589,17 @@ void Workbench::Layout(Renderer& renderer) {
     layoutDirty_ = false;
 }
 
+bool Workbench::ToolPageAvailable(std::string_view id) const {
+    return PanelVisible(id) && (git_.repo || !id.starts_with("panel.git"));
+}
+
 void Workbench::BuildPanels() {
     rows_.clear();
     remoteRetryRect_ = {};
-    leftScroll_.Arrange(leftRect_);
+    leftScroll_.Arrange(leftShown_ ? leftRect_.Deflate({0, kPageTitleH, 0, kPageTabH}) : Rect{});
     rightScroll_.Arrange(rightRect_);
     ScrollView* side = &leftScroll_;
-    float y = leftRect_.y + kPanelInset;
+    float y = leftScroll_.Bounds().y + 6;
     auto add = [&](PanelRow::Type type, std::wstring text, unsigned glyph = 0, float height = kRowH) -> PanelRow& {
         auto& row = rows_.emplace_back();
         const auto box = side->Bounds();
@@ -1616,7 +1643,37 @@ void Workbench::BuildPanels() {
     };
 
     if (leftShown_) {
-        if (PanelVisible("panel.toolbox") && section("panel.toolbox", L"工具箱")) {
+        std::array<const ToolPage*, std::size(kToolPages)> pages{};
+        size_t pageCount = 0;
+        for (const auto& page : kToolPages)
+            if (ToolPageAvailable(page.id)) pages[pageCount++] = &page;
+        const auto* active = pages.front();
+        for (size_t i = 0; i < pageCount; ++i) if (pages[i]->id == leftPage_) active = pages[i];
+        const bool switched = displayedPage_ != active->id;
+        if (switched) {
+            if (!displayedPage_.empty()) pageOffsets_[displayedPage_] = leftScroll_.Offset();
+            displayedPage_ = active->id;
+        }
+        auto& title = rows_.emplace_back();
+        title.type = PanelRow::PageTitle;
+        title.id = active->id;
+        title.text = active->title;
+        title.rect = leftRect_.WithHeight(kPageTitleH);
+        const auto count = displayedPage_ == "panel.remote" ? remoteConns_.size() :
+                           displayedPage_ == "panel.git" ? git_.changeCount :
+                           displayedPage_ == "panel.git.commits" ? git_.commits.size() : 0;
+        if (count) title.text += L"  (" + std::to_wstring(count) + L")";
+        const float width = leftRect_.w / pageCount;
+        for (size_t i = 0; i < pageCount; ++i) {
+            auto& tab = rows_.emplace_back();
+            tab.type = PanelRow::PageTab;
+            tab.id = pages[i]->id;
+            tab.text = pages[i]->title;
+            tab.trailing = pages[i]->compact;
+            tab.strong = pages[i] == active;
+            tab.rect = {leftRect_.x + width * i, leftRect_.B() - kPageTabH, width, kPageTabH};
+        }
+        if (displayedPage_ == "panel.toolbox") {
             static const char* const ids[] = {"folder.new", "folder.refresh", "file.rename", "file.delete",
                                               "file.selectAll", "folder.filter", "folder.address", "pane.copy", "pane.move"};
             for (const char* id : ids) {
@@ -1624,7 +1681,7 @@ void Workbench::BuildPanels() {
                 command(id);
             }
         }
-        if (PanelVisible("panel.remote") && section("panel.remote", L"远程文件", remoteConns_.size())) {
+        if (displayedPage_ == "panel.remote") {
             connections(false);
             if (!remotePending_.empty()) add(PanelRow::Info, L"正在连接 " + remotePending_ + L"…", 0xE823);
             if (!remoteNotice_.empty()) add(PanelRow::Info, remoteNotice_, 0xE946);
@@ -1634,8 +1691,8 @@ void Workbench::BuildPanels() {
                 row.detail = row.text + L"  连接失败：" + row.trailing;
             }
         }
-        if (git_.repo && PanelVisible("panel.git")) {
-            if (section("panel.git", L"Git 更改", git_.changeCount)) {
+        if (git_.repo) {
+            if (displayedPage_ == "panel.git") {
                 add(PanelRow::Branch, git_.branch.empty() ? L"(detached)" : git_.branch);
                 for (const auto& [code, change] : git_.changes) {
                     auto path = change;
@@ -1650,7 +1707,7 @@ void Workbench::BuildPanels() {
                     add(PanelRow::Info, L"另有 " + std::to_wstring(git_.changeCount - git_.changes.size()) + L" 项更改", 0xE712);
                 if (git_.changes.empty()) add(PanelRow::Info, L"工作区干净", 0xE73E);
             }
-            if (section("panel.git.commits", L"Git 提交")) {
+            if (displayedPage_ == "panel.git.commits") {
                 for (size_t i = 0; i < git_.commits.size(); ++i) {
                     const auto& commit = git_.commits[i];
                     const auto space = commit.find(L' ');
@@ -1662,7 +1719,8 @@ void Workbench::BuildPanels() {
                 if (git_.commits.empty()) add(PanelRow::Info, L"暂无提交");
             }
         }
-        leftScroll_.SetContentHeight(y - leftRect_.y + kPanelInset);
+        leftScroll_.SetContentHeight(y - leftScroll_.Bounds().y + 6);
+        if (switched) leftScroll_.ScrollTo(pageOffsets_[displayedPage_]);
         for (const auto& row : rows_)
             if (row.type == PanelRow::RemoteRetry) remoteRetryRect_ = row.VisibleRect();
     }
@@ -1743,7 +1801,7 @@ xgui::Control* Workbench::HitControl(xgui::Point point) {
     if (allPanelsClosed_ && restorePanelsButton_.Bounds().Contains(point) &&
         restorePanelsButton_.AcceptsPointer())
         return &restorePanelsButton_;
-    if (leftRect_.Contains(point)) return &leftScroll_;
+    if (leftScroll_.Bounds().Contains(point)) return &leftScroll_;
     if (rightRect_.Contains(point)) return &rightScroll_;
     if (OtherAt(point)) return otherFile_->view->HitTest(point);
     if (viewFrame_.Contains(point) || topRect_.Contains(point)) return ActiveView().HitTest(point);
@@ -1771,6 +1829,7 @@ Rect Workbench::PanelRow::VisibleRect() const {
 
 Rect Workbench::PanelRow::CloseRect() const {
     if (type == Close) return rect;
+    if (type == PageTitle) return {rect.R() - 32, rect.CY() - 12, 24, 24};
     if (type != Header && type != Favorite && type != RemoteConn) return {};
     const auto r = Bounds();
     return {r.R() - 26, r.CY() - 12, 24, 24};
@@ -1808,8 +1867,17 @@ int Workbench::HitSplitter(xgui::Point point) const {
 
 void Workbench::ActivateRow(const PanelRow& row, bool close) {
     switch (row.type) {
+    case PanelRow::PageTab:
+        if (leftPage_ != row.id) {
+            leftPage_ = row.id;
+            SaveLayout();
+        }
+        break;
+    case PanelRow::PageTitle:
+        if (close) TogglePanel(row.id);
+        break;
     case PanelRow::Header:
-        if (close) TogglePanel(row.id == "panel.git.commits" ? "panel.git" : row.id);
+        if (close) TogglePanel(row.id);
         else {
             collapsed_[row.id] = !row.collapsed;
             SaveLayout();
@@ -1980,6 +2048,7 @@ void Workbench::SubmitRemoteDialog() {
     }
     const std::wstring password = remotePassword_.Text();
     remotePending_ = target;
+    if (PanelVisible("panel.remote")) leftPage_ = "panel.remote";
     remoteNotice_.clear();
     remoteFailureTarget_.clear();
     remoteFailureReason_.clear();
@@ -2374,9 +2443,10 @@ void Workbench::Move(xgui::Point point) {
         std::wstring text = row->detail.empty() ? row->text : row->detail;
         if (row->type == PanelRow::Close) text = L"关闭终端";
         else if (row->type == PanelRow::Header) {
-            if (close) text = row->id.starts_with("panel.git") ? L"关闭 Git 更改与提交" : L"关闭" + row->text;
+            if (close) text = L"关闭" + row->text;
             else text = (row->collapsed ? L"展开" : L"折叠") + row->text;
-        } else if (row->type == PanelRow::Action && !row->trailing.empty()) text += L"　" + row->trailing;
+        } else if (row->type == PanelRow::PageTitle && close) text = L"关闭" + row->text;
+        else if (row->type == PanelRow::Action && !row->trailing.empty()) text += L"　" + row->trailing;
         else if (row->type == PanelRow::Favorite && close) text = L"取消收藏";
         else if (row->type == PanelRow::RemoteConn && close) text = L"断开连接";
         else if (row->type == PanelRow::Drive) text = row->text + L"\n" + row->path + L"　" + row->detail;
@@ -2463,7 +2533,7 @@ void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
     if (const auto* row = HitRow(point)) {
         if (!row->Clickable()) return;
         pressedRowClose_ = row->CloseRect().Contains(point);
-        if (pressedRowClose_ && row->type != PanelRow::Close && row->Key() != hotKey_) return;
+        if (pressedRowClose_ && row->type != PanelRow::Close && row->type != PanelRow::PageTitle && row->Key() != hotKey_) return;
         pressedRow_ = true;
         pressedRowData_ = *row;
         layoutDirty_ = true;
@@ -2948,7 +3018,11 @@ void Workbench::Paint(Renderer& renderer, Rect dirty) {
     if (allPanelsClosed_) restorePanelsButton_.Paint(renderer, draw_, restorePanelsButton_.Style());
     if (!fileTabBarRect_.Empty()) PaintTabs(renderer, ComputeTabs(false));
     if (bottomShown_) PaintTerminal(renderer);
-    if (leftShown_) draw_.FillRect(leftSplit_, base);
+    if (leftShown_) {
+        draw_.FillRect(leftSplit_, base);
+        for (const auto& row : rows_)
+            if (row.type == PanelRow::PageTitle || row.type == PanelRow::PageTab) PaintRow(renderer, row);
+    }
     if (rightShown_) draw_.FillRect(rightSplit_, base);
     for (auto* scroll : {&leftScroll_, &rightScroll_}) {
         const auto box = scroll->Bounds();
@@ -3307,15 +3381,22 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
     const bool pressed = pressedRow_ && hot && pressedRowData_.Key() == key && pressedRowClose_ == closeHot;
     const float opacity = row.Clickable() ? panelHover_.Opacity(key, hot) : 0.f;
     const auto face = r.Deflate({0, 1, 0, 1});
-    if (!closeOnly && (opacity > 0 || pressed)) {
+    const bool pageTitle = row.type == PanelRow::PageTitle;
+    const bool pageTab = row.type == PanelRow::PageTab;
+    if (pageTitle || pageTab) {
+        const float edge = pageTitle ? r.B() - 1.f / scale : r.y;
+        draw_.FillRect(r, theme_.ColorOf(row.strong ? "surface.card" : "surface.base", Color{}));
+        draw_.FillRect({r.x, snap(edge), r.w, 1.f / scale}, primary.WithAlpha(.14f));
+    }
+    if (!closeOnly && !pageTitle && (opacity > 0 || pressed)) {
         const float alpha = pressed && !closeHot ? .11f : (dark_ ? .075f : .052f) * opacity;
         draw_.FillRound(face, 5.f, primary.WithAlpha(alpha));
     }
-    if (row.strong) {
+    if (row.strong && !pageTab) {
         draw_.FillRound(face, 5.f, accent.WithAlpha(dark_ ? .14f : .10f));
         draw_.FillRound({r.x, cy - 8, 3, 16}, 1.5f, accent);
     }
-    if (!close.Empty() && (hot || closeOnly)) {
+    if (!close.Empty() && (hot || closeOnly || pageTitle)) {
         if (closeHot) draw_.FillRound(close.Inflate(-1), 4, primary.WithAlpha(pressed ? .15f : .08f));
         const auto ink = closeHot ? primary : secondary;
         const float x = snap(close.CX());
@@ -3332,6 +3413,19 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
     spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
     spec.size = 13;
     spec.weight = header || row.strong ? 600 : 400;
+    if (pageTitle) {
+        spec.weight = 600;
+        label(FitTitle(renderer, row.text, spec, close.x - r.x - 16), r.x + 12, primary);
+        return;
+    }
+    if (pageTab) {
+        spec.size = 12;
+        auto id = renderer.AddText(row.text, spec);
+        if (renderer.TextBounds(id).w > r.w - 12) id = FitTitle(renderer, row.trailing, spec, r.w - 6);
+        if (row.strong) draw_.FillRect({r.x, snap(r.y), r.w, 2}, accent);
+        label(id, r.CX() - renderer.TextBounds(id).w * .5f, row.strong ? accent : hot ? primary : secondary);
+        return;
+    }
     if (header) {
         if (row.rect.y > row.scroll->Bounds().y + kPanelInset)
             draw_.FillRect({r.x + 7, snap(r.y - kSectionGap * .5f), r.w - 14, 1.f / scale},

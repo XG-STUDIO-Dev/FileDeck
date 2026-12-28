@@ -1815,7 +1815,23 @@ void TestWorkbench() {
         Sleep(25);
     }
     workbench.Draw(renderer, renderer.ClientRect());
-    Check(renderer.SavePng(L"workbench-git.png"), "save workbench git");
+    const auto selectPage = [&](float x) {
+        const xgui::Point p{x, 783};
+        workbench.Move(p);
+        workbench.Press(p, false);
+        workbench.Release(p);
+        workbench.Draw(renderer, renderer.ClientRect());
+        std::ifstream file(layout);
+        return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    };
+    const auto changes = selectPage(162);
+    if (changes.find("\"leftPage\": \"panel.git\"") != std::string::npos) {
+        Check(renderer.SavePng(L"workbench-git.png"), "save workbench git");
+        Check(selectPage(227).find("\"leftPage\": \"panel.git.commits\"") != std::string::npos,
+              "switch from changes to commits");
+        Check(renderer.SavePng(L"workbench-commits.png"), "save git commits");
+    }
+    selectPage(32);
 
     workbench.SetDark(true);
     workbench.Tick(.016f);
@@ -1857,7 +1873,7 @@ void TestWorkbench() {
     xgui::PopupHost::Instance().CloseAll();
     xgui::PopupHost::Instance().Tick(.2f);
 
-    for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.tabs", "panel.quick",
+    for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.git.commits", "panel.tabs", "panel.quick",
                            "panel.favorites", "panel.pc", "panel.network", "panel.terminal"})
         workbench.TogglePanel(id);
     workbench.Draw(renderer, renderer.ClientRect());
@@ -1899,6 +1915,9 @@ void TestSidebars() {
         RemoteConnection conn;
         conn.id = id;
         conn.target = L"dev@server-" + std::to_wstring(id) + L".example.com:2222";
+        conn.host = L"server-" + std::to_wstring(id) + L".example.com";
+        conn.user = L"dev";
+        conn.port = 2222;
         connections.push_back(conn);
     }
     bench.SetRemoteConnections(connections);
@@ -1910,7 +1929,8 @@ void TestSidebars() {
         draw();
     };
     draw();
-    const xgui::Point left{50, 90}, right{710, 90}, path{710, 121};
+    const xgui::Point left{50, 135}, right{710, 90}, path{710, 121};
+    const xgui::Point toolbox{36, 413}, remote{112, 413}, title{50, 88};
     Check(bench.DropAt(path).directory.empty(), "navigation does not create a tag");
     auto parent = std::make_shared<Listing>();
     parent->path = L"C:\\Projects";
@@ -1946,35 +1966,32 @@ void TestSidebars() {
     draw();
     auto* tools = dynamic_cast<xgui::ScrollView*>(bench.HitTest(left));
     auto* places = dynamic_cast<xgui::ScrollView*>(bench.HitTest(right));
-    Check(tools && places && tools->MaxOffset() > 0 && places->MaxOffset() > 0, "both sidebars overflow");
+    Check(tools && places && tools->MaxOffset() == 0 && places->MaxOffset() > 0, "toolbox excludes remote rows");
     const auto initial = tools->MaxOffset();
     const auto pathHit = bench.DropAt(path);
     Check(pathHit.directory == listing->path && pathHit.highlight.Contains(path), "selected path accepts drops");
-    const xgui::Point close{tools->Bounds().R() - 28, left.y};
-    bench.Press(close, false);
-    bench.Release(close);
-    draw();
-    Check(bench.PanelVisible("panel.toolbox") && tools->MaxOffset() == initial, "hidden close is inert");
-    bench.Move(left);
-    bench.Press(left, false);
+    const xgui::Point close{tools->Bounds().R() - 20, title.y};
+    Check(!tools->Bounds().Contains(title) && !tools->Bounds().Contains(remote), "fixed page title and tabs");
+    bench.Move(title);
+    bench.Press(title, false);
     bench.Move(close);
     bench.Release(close);
     draw();
     Check(bench.PanelVisible("panel.toolbox") && tools->MaxOffset() == initial, "header drag does not close or fold");
-    click(left);
-    Check(bench.PanelVisible("panel.toolbox") && tools->MaxOffset() < initial, "fold toolbox without closing");
+    click(remote);
+    Check(bench.PanelVisible("panel.toolbox") && tools->MaxOffset() > 0, "switch to remote without closing toolbox");
     {
         Workbench restored([](std::wstring) {}, {}, {}, config.Layout());
         restored.SetRemoteConnections(connections);
         restored.Draw(renderer, renderer.ClientRect());
         auto* scroll = dynamic_cast<xgui::ScrollView*>(restored.HitTest(left));
-        Check(scroll && scroll->MaxOffset() == tools->MaxOffset(), "restore collapsed section");
+        Check(scroll && scroll->MaxOffset() == tools->MaxOffset(), "restore selected tool page");
         Check(restored.ContextMenu(path) && restored.FocusedInput() &&
               restored.FocusedInput()->Text() == L"review, done", "persist and deduplicate tags");
         Check(restored.KeyDown(VK_ESCAPE), "cancel tag edit");
     }
-    click(left);
-    Check(tools->MaxOffset() == initial, "expand toolbox");
+    click(toolbox);
+    Check(tools->MaxOffset() == initial, "return to toolbox");
     click(right);
     Check(bench.DropAt(path).directory.empty(), "collapsed path no longer accepts drops");
     click(right);
@@ -1996,14 +2013,20 @@ void TestSidebars() {
         opened.clear();
         click(last);
         Check(opened == L"sftp://8/", "bottom network location accessible");
+        click(remote);
         Check(bench.Wheel(left, -20), "left sidebar wheel");
         bench.Tick(1.f);
         draw();
         opened.clear();
-        click({left.x, last.y});
+        click({left.x, tools->Bounds().B() - 22});
         Check(opened == L"sftp://8/" && places->Offset() == places->MaxOffset(), "left scroll isolated");
         bench.Show(listing);
+        click(toolbox);
+        Check(tools->Offset() == 0 && tools->MaxOffset() == initial, "toolbox keeps its own scroll");
+        click(remote);
+        Check(tools->Offset() > 0 && tools->Offset() == tools->MaxOffset(), "remote scroll restored");
         tools->ScrollTo(0);
+        click(toolbox);
         places->ScrollTo(48);
         draw();
         const auto partial = bench.DropAt({path.x, places->Bounds().y + 2});
@@ -2018,7 +2041,7 @@ void TestSidebars() {
     draw();
     Check(renderer.SavePng(L"sidebar-hover-200.png"), "save hover target");
     click(close);
-    Check(!bench.PanelVisible("panel.toolbox"), "visible close button hides panel");
+    Check(!bench.PanelVisible("panel.toolbox") && tools->MaxOffset() > 0, "close selects remaining tool page");
     bench.TogglePanel("panel.toolbox");
     draw();
     Check(bench.PanelVisible("panel.toolbox") && tools->MaxOffset() == initial, "restore closed panel");

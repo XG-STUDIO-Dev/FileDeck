@@ -207,7 +207,7 @@ private:
         unsigned glyph;
     };
     struct PanelRow {
-        enum Type { Header, Action, Path, Tagged, Drive, Favorite, Info, Close, RemoteNew, RemoteRetry, RemoteConn,
+        enum Type { Header, PageTitle, PageTab, Action, Path, Tagged, Drive, Favorite, Info, Close, RemoteNew, RemoteRetry, RemoteConn,
                     Branch, Change, Commit } type = Info;
         xgui::Rect rect;
         float used = -1;
@@ -233,6 +233,7 @@ private:
     void LoadQuickFolders();
     void Layout(xgui::Renderer& renderer);
     void BuildPanels();
+    bool ToolPageAvailable(std::string_view id) const;
     void Paint(xgui::Renderer& renderer, xgui::Rect dirty);
     void PaintRow(xgui::Renderer& renderer, const PanelRow& row);
     void PaintCaption(xgui::Renderer& renderer);
@@ -352,6 +353,8 @@ private:
     int dragKind_ = 0;
 
     xgui::ScrollView leftScroll_, rightScroll_;
+    std::string leftPage_ = "panel.toolbox", displayedPage_;
+    std::map<std::string, float> pageOffsets_;
     std::vector<PanelRow> rows_;
     std::wstring hotKey_;
     HoverFade<std::wstring> panelHover_;
