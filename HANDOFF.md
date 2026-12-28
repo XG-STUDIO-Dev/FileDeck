@@ -1,8 +1,8 @@
 # XG STUDIO Anvil FileDeck 会话交接
 
-交接日期：2026-12-28 · 本地分支：`main` · 最新功能提交：`f7e2b7e`
+交接日期：2026-12-28 · 本地分支：`main` · 最新功能提交：`badd8d2`
 
-文件夹和终端保留连体标签，优化了圆角、选中标记和底边过渡，修复了局部重绘时活动标签遮住导航按钮上沿的问题。Release 构建、安装和 FileDeck **20/20** 项测试通过。开发约束见 [AGENTS.md](AGENTS.md)，后续计划见 [PLAN.md](PLAN.md)。
+已修复上下滚动时文件名与列标题、状态栏重叠的问题。Release 构建、安装和 FileDeck **20/20** 项测试通过。开发约束见 [AGENTS.md](AGENTS.md)，后续计划见 [PLAN.md](PLAN.md)。
 
 ## 从哪里继续
 
@@ -11,6 +11,11 @@
 3. 后续优先复核真实设备状态、复制或移动冲突和系统撤销，再按 [PLAN.md](PLAN.md) 的 P2 清单测量性能。`ui.terminal-ui` 已完成剪贴板隔离并纳入常规回归。
 
 ## 最近改动与代码入口
+
+### `badd8d2` · 滚动时的文件行裁剪
+
+- 首尾行还露出一小段时，文件名可能已经完全滚出列表。当前 UI Pro 会将空裁剪交集视为无裁剪，导致文件名越过列表边界。单独重绘表头或状态栏也能触发这个问题。
+- `Workbench::Paint` 将实际重绘区域传给 `FileView::Paint`。`DrawIcons` 按列表可见区域和重绘区域的交集绘制，文件名再按名称列内的文字框裁剪。交集为空时跳过绘制，部分可见时保留原文字位置。
 
 ### `f7e2b7e`、`f21bbe7` · 连体标签与导航按钮局部重绘
 
@@ -104,6 +109,7 @@ cmake --install .build --config Release --prefix .build/package
 | `ui.locations` | 100%、125%、150%、200% 下模拟未就绪设备、移除后刷新、错误重试、SFTP 根导航、只读徽章和操作限制 |
 | `ui.icons` | 同后缀复用、按路径取图、失败缓存、四种视图的 Shell 位图及远程条目 |
 | `ui.offscreen`、`ui.views` | 10 万行虚拟化、四种视图切换；`TestDetailColumns` 覆盖 252、360、410、520、840、1440 DIP，检查首帧对齐、整列头命中、排序和重命名边界 |
+| `ui.views`、`ui.dirty` | `TestScrollClipping` 在 100%、125%、150%、200% 下逐像素比对四种视图上下滚动前后的固定区域；工作台单独重绘表头和状态栏后与完整帧比对 |
 | `ui.tabs` | 同路径标签的操作回执、关闭后的迟到结果、后台快照与终端会话隔离；`CheckTabStrips` 在 100%、125%、150%、200% 检查连体接缝、底部圆弧、分隔线、四个导航按钮的局部重绘及刷新提示的显示和清除，另测选中中间项、窄栏切换和关闭按钮 |
 | `ui.terminal-ui` | `IsolateTerminalClipboard()` 在 COM 初始化前切到非交互窗口站和桌面，隔离失败则退出；覆盖滚动、拖选和复制 |
 | `ui.workbench` | 设置页离屏打开/关闭、主题设置持久化、工作台布局和 Git 面板；顶栏、面板、标签和弹窗视觉状态 |
@@ -112,7 +118,7 @@ cmake --install .build --config Release --prefix .build/package
 
 离屏预览位于 `.build/`，由相应测试生成：
 
-- 表头与文件行：`details-wide.png`（100%）、`details-compact-125.png`（125%）、`details-dark-150.png`（150%）。窄栏截图中可对比同名 `.pdf` 和 `.json` 的扩展名。
+- 表头与文件行：`details-scrolled.png`（首行滚出一半）、`details-wide.png`（100%）、`details-compact-125.png`（125%）、`details-dark-150.png`（150%）。窄栏截图中可对比同名 `.pdf` 和 `.json` 的扩展名。
 - 标签与工作台：`tabs-light.png`、`tabs-dark-150.png`、`tabs-middle-200.png`（选中中间项）、`tabs-narrow-150.png`、`tabs-navigation.png`（刷新提示）、`workbench-light.png`、`workbench-dark.png`。
 - 位置状态：`computer.png`、`computer-devices-150.png`、`remote-empty-200.png`。驱动器截图使用模拟卷信息。
 
