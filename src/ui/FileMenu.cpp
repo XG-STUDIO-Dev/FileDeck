@@ -1,4 +1,5 @@
 #include "ui/FileMenu.h"
+#include "ui/Typography.h"
 
 #include <algorithm>
 #include <cmath>
@@ -93,10 +94,10 @@ Size FileMenu::MeasurePopup(Renderer* renderer, const Rect& client) {
     pad_ = style.Number("menu.pad.y", 4);
     separator_ = style.Number("menu.sep.height", 9);
     label_.family = style.TextOf("font.family", L"Segoe UI");
-    label_.size = style.Number("menu.font.size", 14);
+    SetUiFont(label_, style.Number("menu.font.size", 14), *renderer);
     label_.ellipsis = true;
     hint_ = label_;
-    hint_.size = style.Number("menu.shortcut.size", 12);
+    SetUiFont(hint_, style.Number("menu.shortcut.size", 12), *renderer);
     iconFont_ = renderer->HasFontFamily(L"Segoe Fluent Icons") ? L"Segoe Fluent Icons" :
                 renderer->HasFontFamily(L"Segoe MDL2 Assets") ? L"Segoe MDL2 Assets" : L"";
     const float maxWidth = std::min(420.f, std::max(1.f, client.w - 16));

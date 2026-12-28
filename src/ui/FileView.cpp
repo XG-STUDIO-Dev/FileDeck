@@ -1,5 +1,6 @@
 #include "ui/FileView.h"
 #include "ui/DriveDisplay.h"
+#include "ui/Typography.h"
 #include "main/FileDrag.h"
 
 #include <xgui/packs/Fluent2.h>
@@ -723,8 +724,7 @@ void FileView::ColumnHeader::Paint(Renderer& renderer, DrawList& draw, const Sty
                      style.ColorOf("text.secondary", fg_).Mix(fg_, HoverT());
     TextSpec label;
     label.family = spec_.family;
-    label.size = fontSize;
-    label.weight = sorted ? 600 : 400;
+    SetUiFont(label, fontSize, renderer);
     label.lineHeight = fontSize + 6.f;
     const auto id = renderer.AddText(text_, label);
     const float width = renderer.TextBounds(id).w;
@@ -875,7 +875,7 @@ void FileView::PaintTooltip(Renderer& renderer, DrawList& out) {
     if (!tooltipVisible_ || tooltipText_.empty() || tooltipAnchor_.Empty() || bounds_.Empty()) return;
     TextSpec spec;
     spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-    spec.size = 12;
+    SetUiFont(spec, 12, renderer);
     spec.lineHeight = 16;
     spec.wrap = true;
     const float maxTextW = std::min(320.f, std::max(80.f, bounds_.w - 24.f));
@@ -1319,7 +1319,7 @@ void FileView::SetAnimations(bool enabled) {
 void FileView::SetDark(bool dark) {
     if (dark) ApplyFluent2Dark(theme_);
     else ApplyFluent2(theme_);
-    theme_.SetNumber("button.font.size", 13, Origin::Code);
+    ApplyButtonFont(theme_);
     theme_.SetNumber("checkbox.box.size", kCheckSize, Origin::Code);
     theme_.SetColor("button.subtle.stroke.disabled", Color::Transparent(), Origin::Code);
     theme_.SetNumber("menubar.padx", 10, Origin::Code);
@@ -1757,11 +1757,11 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl, Rect dirty) {
                            computer && details ? 32.f : 16.f;
     TextSpec nameSpec;
     nameSpec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-    nameSpec.size = display_.fontSize - (grid ? 1.f : 0.f);
+    SetUiFont(nameSpec, display_.fontSize - (grid ? 1.f : 0.f), renderer);
     nameSpec.align = grid ? 1 : 0;
     nameSpec.ellipsis = true;
     TextSpec detailSpec = nameSpec;
-    detailSpec.size = display_.fontSize - 2.f;
+    SetUiFont(detailSpec, display_.fontSize - 2.f, renderer);
     const float lineHeight = display_.fontSize + 6.f;
     if (details && !computer) {
         nameSpec.lineHeight = detailSpec.lineHeight = lineHeight;
@@ -1956,7 +1956,7 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
         out.FillRound(readOnlyBadge_, 5, accent.WithAlpha(dark_ ? .22f : .12f));
         TextSpec spec;
         spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-        spec.size = 12;
+        SetUiFont(spec, 12, renderer);
         spec.align = 1;
         const auto id = renderer.AddText(L"只读", spec, readOnlyBadge_.w);
         out.Text(id, {readOnlyBadge_.x, readOnlyBadge_.CY() - renderer.TextBounds(id).h / 2,
@@ -2003,13 +2003,11 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
         if (!state.folder.Empty()) DrawEmptyFolder(out, state.folder, dark_);
         TextSpec title;
         title.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-        title.size = state.detail.Empty() ? 13.f : state.folder.Empty() ? 15.f : 17.f;
-        title.weight = 600;
+        SetUiFont(title, state.detail.Empty() ? 13.f : state.folder.Empty() ? 15.f : 17.f, renderer);
         title.align = 1;
         title.ellipsis = true;
         TextSpec detail = title;
-        detail.size = 13;
-        detail.weight = 400;
+        SetUiFont(detail, 13, renderer);
         std::wstring titleText;
         std::wstring detailText;
         if (!current_) {
@@ -2044,7 +2042,7 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
     if (IsVisible(&rename_)) rename_.Paint(renderer, out, rename_.Style());
 
     TextSpec label;
-    label.size = 12;
+    SetUiFont(label, 12, renderer);
     auto write = [&](const std::wstring& value, float x, float y) {
         const auto id = renderer.AddText(value, label);
         out.Text(id, {x, y, renderer.TextBounds(id).w, 20}, text);

@@ -1,6 +1,7 @@
 #include "ui/Workbench.h"
 #include "ui/DriveDisplay.h"
 #include "ui/LogoBitmap.h"
+#include "ui/Typography.h"
 
 #include <xgui/packs/Fluent2.h>
 #include <xgui/Popup.h>
@@ -461,7 +462,7 @@ Workbench::~Workbench() {
 void Workbench::SetDark(bool dark) {
     if (dark) ApplyFluent2Dark(theme_);
     else ApplyFluent2(theme_);
-    theme_.SetNumber("button.font.size", 13, Origin::Code);
+    ApplyButtonFont(theme_);
     theme_.SetDark(dark);
     dark_ = dark;
     for (auto& tab : fileTabs_) tab->view->SetDark(dark);
@@ -3042,8 +3043,7 @@ void Workbench::Paint(Renderer& renderer, Rect dirty) {
         draw_.FillRect(status, base);
         draw_.FillRect(status, accent.WithAlpha(.12f));
         TextSpec label;
-        label.size = 13;
-        label.weight = 600;
+        SetUiFont(label, 13, renderer);
         const auto box = status.Deflate({14, 5, 14, 5});
         auto id = renderer.AddText(dropHint_ + dropDirectory_, label);
         if (renderer.TextBounds(id).w > box.w)
@@ -3099,8 +3099,7 @@ void Workbench::PaintCaption(Renderer& renderer) {
 
     TextSpec titleSpec;
     titleSpec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-    titleSpec.size = 12;
-    titleSpec.weight = 600;
+    SetUiFont(titleSpec, 12, renderer);
     titleSpec.ellipsis = true;
     const float titleW = std::max(40.f, captionRect_.w - 230.f);
     draw_.Text(renderer.AddText(L"Anvil FileDeck", titleSpec, titleW),
@@ -3202,7 +3201,7 @@ void Workbench::PaintTabs(Renderer& renderer, const TabStrip& strip) {
     }
     TextSpec spec;
     spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-    spec.size = 12;
+    SetUiFont(spec, 12, renderer);
     for (int i = strip.first; i < strip.end; ++i) {
         const auto r = strip.Tab(i);
         const bool active = i == strip.active;
@@ -3255,7 +3254,6 @@ void Workbench::PaintTabs(Renderer& renderer, const TabStrip& strip) {
                 if (git != GitStatus::None) draw_.Circle({iconX + 16.f, cy + 4.f}, 2.f, fg);
             }
         }
-        spec.weight = active ? 600 : 400;
         if (strip.terminal && renderer.TextBounds(renderer.AddText(title, spec)).w > textW)
             title = L"PS " + std::to_wstring(termTabs_[i]->id);
         const auto id = FitTitle(renderer, title, spec, textW);
@@ -3321,7 +3319,7 @@ void Workbench::PaintTooltip(Renderer& renderer) {
     if (!tooltipVisible_ || tooltipText_.empty() || tooltipAnchor_.Empty() || bounds_.Empty()) return;
     TextSpec spec;
     spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-    spec.size = 12;
+    SetUiFont(spec, 12, renderer);
     spec.lineHeight = 16;
     spec.wrap = true;
     const float maxTextW = std::min(340.f, std::max(80.f, bounds_.w - 24.f));
@@ -3401,15 +3399,13 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
     };
     TextSpec spec;
     spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-    spec.size = 13;
-    spec.weight = header || row.strong ? 600 : 400;
+    SetUiFont(spec, 13, renderer);
     if (pageTitle) {
-        spec.weight = 600;
         label(FitTitle(renderer, row.text, spec, close.x - r.x - 16), r.x + 12, primary);
         return;
     }
     if (pageTab) {
-        spec.size = 12;
+        SetUiFont(spec, 12, renderer);
         auto id = renderer.AddText(row.text, spec);
         if (renderer.TextBounds(id).w > r.w - 12) id = FitTitle(renderer, row.trailing, spec, r.w - 6);
         if (row.strong) draw_.FillRect({r.x, snap(r.y), r.w, 2}, accent);
@@ -3436,8 +3432,7 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
         label(FitTitle(renderer, row.text, spec, titleW), r.x + 24, primary);
         if (!row.trailing.empty()) {
             TextSpec count = spec;
-            count.size = 11;
-            count.weight = 400;
+            SetUiFont(count, 11, renderer);
             const auto id = renderer.AddText(row.trailing, count);
             const auto box = renderer.TextBounds(id);
             const Rect badge{badgeRight - box.w - 18, cy - 9, box.w + 18, 18};
@@ -3463,7 +3458,6 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
         TextSpec code;
         code.family = L"Consolas";
         code.size = 12;
-        code.weight = 600;
         const auto id = renderer.AddText(row.trailing, code);
         label(id, cx - renderer.TextBounds(id).w * .5f, GitStatusColor(row.git, dark_, muted));
     } else if (commit) {
@@ -3492,14 +3486,13 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
     } else {
         textX = r.x + 12;
     }
-    if (commit || change || retry || drive) spec.size = 12;
+    if (commit || change || retry || drive) SetUiFont(spec, 12, renderer);
     float right = close.Empty() ? r.R() - 8 : close.x - 4;
     const float textWidth = std::max(8.f, right - textX);
     if (row.type == PanelRow::Tagged) {
         spec.lineHeight = 17;
         label(FitTitle(renderer, row.text, spec, textWidth), textX, fg, r.y + 3);
-        spec.size = 12;
-        spec.weight = 400;
+        SetUiFont(spec, 12, renderer);
         label(FitTitle(renderer, row.trailing, spec, textWidth), textX, accent, r.y + 20);
         return;
     }
@@ -3511,7 +3504,7 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
             return;
         }
         label(title, textX, fg, r.y + kDrivePad);
-        spec.size = 11;
+        SetUiFont(spec, 11, renderer);
         auto space = renderer.AddText(row.detail, spec);
         if (renderer.TextBounds(space).w > textWidth) space = renderer.AddText(row.trailing, spec);
         label(space, textX, secondary, r.y + kDrivePad + kDriveLineH);
@@ -3523,8 +3516,7 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
     if (tall && (row.type == PanelRow::RemoteConn || retry)) {
         label(FitTitle(renderer, row.text, spec, textWidth), textX, fg, primaryY);
         TextSpec detailSpec = spec;
-        detailSpec.size = 11;
-        detailSpec.weight = 400;
+        SetUiFont(detailSpec, 11, renderer);
         const auto& detail = row.trailing.empty() ? row.detail : row.trailing;
         label(FitTitle(renderer, detail, detailSpec, textWidth), textX, secondary, r.y + 24);
         return;
@@ -3532,7 +3524,7 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
     if (!row.trailing.empty() && !change) {
         TextSpec hint;
         hint.family = commit ? L"Consolas" : spec.family;
-        hint.size = retry || commit ? 12.f : 11.f;
+        SetUiFont(hint, retry || commit ? 12.f : 11.f, renderer);
         const auto id = renderer.AddText(row.trailing, hint);
         const float x = right - renderer.TextBounds(id).w;
         const float required = commit ? 80.f : renderer.TextBounds(renderer.AddText(row.text, spec)).w;
@@ -3557,8 +3549,7 @@ void Workbench::PaintRemoteDialog(Renderer& renderer) {
     const std::wstring family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
     TextSpec title;
     title.family = family;
-    title.size = 14;
-    title.weight = 600;
+    SetUiFont(title, 14, renderer);
     const auto tid = renderer.AddText(L"新建 SFTP 连接", title, remoteDialogRect_.w - 32);
     draw_.Text(tid, {remoteDialogRect_.x + 16, remoteDialogRect_.y + 14, remoteDialogRect_.w - 32, 22}, primary);
     draw_.FillRect({remoteDialogRect_.x + 16, remoteDialogRect_.y + 40, remoteDialogRect_.w - 32, 1}, line);
@@ -3618,12 +3609,12 @@ void Workbench::PaintPalette(Renderer& renderer) {
     if (!tagTarget_.empty()) {
         TextSpec spec;
         spec.family = family;
-        spec.size = 13;
+        SetUiFont(spec, 13, renderer);
         const Rect row{paletteRect_.x + 6, listY, paletteRect_.w - 12, 30};
         draw_.FillRound(row, 4, accent.WithAlpha(.12f));
         const auto title = (tagSave_.valid() ? L"正在保存…  " : L"保存标签  ·  ") + FolderTabTitle(tagTarget_);
         draw_.Text(FitTitle(renderer, title, spec, row.w - 24), row.Deflate({12, 5, 12, 5}), primary);
-        spec.size = 11;
+        SetUiFont(spec, 11, renderer);
         const auto hint = tagError_.empty() ? L"逗号分隔多个标签，清空可移除   Enter 保存   Esc 取消" : tagError_;
         draw_.Text(FitTitle(renderer, hint, spec, row.w - 12), {row.x + 6, row.B() + 5, row.w - 12, 18}, tertiary);
         return;
@@ -3641,13 +3632,13 @@ void Workbench::PaintPalette(Renderer& renderer) {
         const bool enabled = action.enabled && action.enabled();
         TextSpec spec;
         spec.family = family;
-        spec.size = 13;
+        SetUiFont(spec, 13, renderer);
         spec.ellipsis = true;
         const auto id = renderer.AddText(action.title, spec, std::max(1.f, row.w - 130));
         draw_.Text(id, {row.x + 12, row.y + 5, std::max(1.f, row.w - 130), 20}, enabled ? primary : disabled);
         const std::wstring shortcut = ShortcutLabel(action.key);
         if (!shortcut.empty()) {
-            spec.size = 11;
+            SetUiFont(spec, 11, renderer);
             spec.align = 2;
             const auto sid = renderer.AddText(shortcut, spec, 104);
             draw_.Text(sid, {row.R() - 114, row.y + 6, 100, 18}, tertiary);
@@ -3670,8 +3661,7 @@ void Workbench::PaintSettings(Renderer& renderer) {
     TextSpec spec;
     spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
     const auto text = [&](const wchar_t* value, Rect rect, float size, bool heading = false) {
-        spec.size = size;
-        spec.weight = heading ? 600 : 400;
+        SetUiFont(spec, size, renderer);
         draw_.Text(renderer.AddText(value, spec, rect.w), rect, heading ? primary : secondary);
     };
     const Rect bar{bounds_.x, captionRect_.B(), bounds_.w, 48};
