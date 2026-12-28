@@ -91,6 +91,7 @@ public:
     void SetSort(SortColumn column);
     void SetViewMode(ViewMode mode);
     void SetDisplaySettings(DisplaySettings settings);
+    void SetMarqueeSelection(bool enabled) { marqueeSelection_ = enabled; }
     std::wstring DisplayName(const Entry& row) const;
     void SetPaneActions(PaneActions actions) { panes_ = std::move(actions); }
     void SetToolbarVisible(bool visible);
@@ -304,6 +305,7 @@ private:
     bool descending_ = false;
     ViewMode viewMode_ = ViewMode::Details;
     bool animations_ = true;
+    bool marqueeSelection_ = true;
     xgui::Motion viewPosition_;
     HoverFade<int> rowHover_;
     xgui::Rect rowHoverDamage_;

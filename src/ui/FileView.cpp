@@ -2197,7 +2197,7 @@ std::vector<std::wstring> FileView::TakeFileDrag(Point p) {
                       marquee_->delayedClick < 0)) return {};
     // Keep an ordinary drag inside this view for marquee selection; leave the view to drag files.
     // Ctrl / Shift explicitly requests a copy or move drag.
-    if (marquee_->delayedClick < 0 && bounds_.Contains(p) &&
+    if (marqueeSelection_ && marquee_->delayedClick < 0 && bounds_.Contains(p) &&
         !(marquee_->modifiers & (shortcut::Ctrl | shortcut::Shift)))
         return {};
     // When leaving the view, drag an unselected starting row as the only item.

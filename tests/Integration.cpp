@@ -2743,6 +2743,7 @@ void TestSettings() {
     Check(bench.SelectedCount() == 3, "legacy settings show every entry");
     bench.OpenSettings();
     bench.Tick(.25f);
+    Check(bench.MarqueeSelection(), "marquee selection is enabled by default");
     const auto draw = [&] { bench.Draw(renderer, renderer.ClientRect()); };
     draw();
     const auto click = [&](xgui::Point p) {
@@ -2751,10 +2752,12 @@ void TestSettings() {
         bench.Release(p);
         draw();
     };
-    click({64, 295});
-    click({375, 295});
-    click({626, 345});
-    click({537, 405});
+    click({375, 230});
+    Check(!bench.MarqueeSelection(), "marquee selection setting toggles");
+    click({64, 310});
+    click({375, 310});
+    click({626, 360});
+    click({537, 420});
     Check(!bench.Display().showHidden && !bench.Display().showExtensions && bench.Display().fontSize == 18,
           "settings apply immediately");
     Check(renderer.SavePng(L"settings-compact.png"), "save compact settings");
@@ -2774,7 +2777,8 @@ void TestSettings() {
     Workbench restored([](std::wstring) {}, {}, {}, config.Layout());
     restored.Show(listing);
     Check(!restored.Display().showHidden && !restored.Display().showExtensions && restored.Display().fontSize == 18 &&
-          restored.CurrentViewMode() == FileView::ViewMode::MediumIcons && restored.VisibleRows() == 1,
+          restored.CurrentViewMode() == FileView::ViewMode::MediumIcons && restored.VisibleRows() == 1 &&
+          !restored.MarqueeSelection(),
           "display preferences restored");
     FileView view([](std::wstring) {});
     view.SetDisplaySettings(restored.Display());

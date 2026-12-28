@@ -42,6 +42,7 @@ public:
     ThemePreference Theme() const { return settings_.theme; }
     bool GitDecorations() const { return settings_.gitDecorations; }
     bool AnimationsEnabled() const { return settings_.animations; }
+    bool MarqueeSelection() const { return settings_.marqueeSelection; }
     void OpenFolders(std::wstring initial, std::function<void(std::wstring)> openRight);
     void ShowPane(Snapshot snapshot, bool right);
     void Show(Snapshot snapshot);
@@ -263,6 +264,7 @@ private:
     void UpdateSettingsControls();
     void ApplyDisplaySettings();
     void SetGitDecorations(bool enabled);
+    void SetMarqueeSelection(bool enabled);
     void SetAnimations(bool enabled);
     void ApplyAnimations();
     void FocusNextSettingsControl(bool reverse);
@@ -295,10 +297,10 @@ private:
     std::wstring iconFamily_;
     xgui::Button paletteButton_, moreButton_, restorePanelsButton_, btnNew_, btnRefresh_, btnRename_, btnDelete_, btnSplit_;
     xgui::Button settingsSystem_, settingsLight_, settingsDark_, settingsClose_;
-    xgui::Checkbox settingsAnimations_, settingsGit_, settingsHidden_, settingsExtensions_;
+    xgui::Checkbox settingsAnimations_, settingsGit_, settingsMarquee_, settingsHidden_, settingsExtensions_;
     std::array<xgui::Button, 4> settingsSizes_, settingsViews_;
-    std::array<xgui::Control*, 16> settingsControls_{
-        &settingsSystem_, &settingsLight_, &settingsDark_, &settingsAnimations_, &settingsGit_,
+    std::array<xgui::Control*, 17> settingsControls_{
+        &settingsSystem_, &settingsLight_, &settingsDark_, &settingsAnimations_, &settingsGit_, &settingsMarquee_,
         &settingsHidden_, &settingsExtensions_,
         &settingsSizes_[0], &settingsSizes_[1], &settingsSizes_[2], &settingsSizes_[3],
         &settingsViews_[0], &settingsViews_[1], &settingsViews_[2], &settingsViews_[3], &settingsClose_};
@@ -376,6 +378,7 @@ private:
         ThemePreference theme = ThemePreference::System;
         bool gitDecorations = true;
         bool animations = true;
+        bool marqueeSelection = true;
         FileView::DisplaySettings display;
         FileView::ViewMode defaultView = FileView::ViewMode::Details;
     } settings_;

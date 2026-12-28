@@ -363,6 +363,7 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
     settingsClose_.SetText(L"←  返回工作台");
     settingsAnimations_.SetLabel(L"启用界面动画");
     settingsGit_.SetLabel(L"在文件列表和导航中显示 Git 状态颜色");
+    settingsMarquee_.SetLabel(L"拖动时优先框选");
     settingsHidden_.SetLabel(L"显示隐藏文件");
     settingsExtensions_.SetLabel(L"显示文件扩展名");
     settingsHidden_.SetOnChange([this](bool enabled) {
@@ -395,6 +396,7 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
     settingsClose_.SetOnPress([this] { CloseSettings(); });
     settingsAnimations_.SetOnChange([this](bool enabled) { SetAnimations(enabled); });
     settingsGit_.SetOnChange([this](bool enabled) { SetGitDecorations(enabled); });
+    settingsMarquee_.SetOnChange([this](bool enabled) { SetMarqueeSelection(enabled); });
     UpdateSettingsControls();
     ApplyAnimations();
     LoadQuickFolders(quick_);
@@ -449,6 +451,15 @@ void Workbench::SetGitDecorations(bool enabled) {
     layoutDirty_ = true;
 }
 
+void Workbench::SetMarqueeSelection(bool enabled) {
+    if (settings_.marqueeSelection == enabled) return;
+    settings_.marqueeSelection = enabled;
+    settingsMarquee_.SetChecked(enabled);
+    for (auto& tab : fileTabs_) tab->view->SetMarqueeSelection(enabled);
+    SaveSettings();
+    layoutDirty_ = true;
+}
+
 void Workbench::SetAnimations(bool enabled) {
     if (settings_.animations == enabled) return;
     settings_.animations = enabled;
@@ -468,7 +479,7 @@ void Workbench::ApplyAnimations() {
         panelHover_.Finish();
         for (auto* indicator : {&fileIndicator_, &termIndicator_})
             indicator->center.Jump(indicator->center.Target());
-        for (auto* box : {&settingsAnimations_, &settingsGit_, &settingsHidden_, &settingsExtensions_})
+        for (auto* box : {&settingsAnimations_, &settingsGit_, &settingsMarquee_, &settingsHidden_, &settingsExtensions_})
             box->Tick(kFinishMotionSeconds);
     }
 }
@@ -479,6 +490,7 @@ void Workbench::UpdateSettingsControls() {
     settingsDark_.SetVariant(settings_.theme == ThemePreference::Dark ? "primary" : "secondary");
     settingsAnimations_.SetChecked(settings_.animations);
     settingsGit_.SetChecked(settings_.gitDecorations);
+    settingsMarquee_.SetChecked(settings_.marqueeSelection);
     settingsHidden_.SetChecked(settings_.display.showHidden);
     settingsExtensions_.SetChecked(settings_.display.showExtensions);
     for (int i = 0; i < 4; ++i) {
@@ -515,6 +527,7 @@ std::unique_ptr<Workbench::FileTab> Workbench::MakeFileTab(const std::wstring& p
                                    [this] { OpenSettings(); });
     tab->view->SetGitDecorations(settings_.gitDecorations);
     tab->view->SetAnimations(settings_.animations);
+    tab->view->SetMarqueeSelection(settings_.marqueeSelection);
     tab->view->SetDisplaySettings(settings_.display);
     tab->view->SetViewMode(settings_.defaultView);
     tab->view->SetPaneActions({[this] { ToggleSplit(); }, [this] { FocusOther(); },
@@ -944,6 +957,7 @@ void Workbench::LoadSettings() {
     };
     settings_.gitDecorations = readBool(L"\"gitDecorations\"", settings_.gitDecorations);
     settings_.animations = readBool(L"\"animations\"", settings_.animations);
+    settings_.marqueeSelection = readBool(L"\"marqueeSelection\"", settings_.marqueeSelection);
     settings_.display.showHidden = readBool(L"\"showHidden\"", settings_.display.showHidden);
     settings_.display.showExtensions = readBool(L"\"showExtensions\"", settings_.display.showExtensions);
     const auto readNumber = [&](const wchar_t* key) {
@@ -967,6 +981,7 @@ void Workbench::SaveSettings() const {
                            settings_.theme == ThemePreference::Dark ? L"dark" : L"system";
     const std::wstring text = L"{\n  \"theme\": \"" + std::wstring(theme) +
                               L"\",\n  \"animations\": " + (settings_.animations ? L"true" : L"false") +
+                              L",\n  \"marqueeSelection\": " + (settings_.marqueeSelection ? L"true" : L"false") +
                               L",\n  \"showHidden\": " + (settings_.display.showHidden ? L"true" : L"false") +
                               L",\n  \"showExtensions\": " + (settings_.display.showExtensions ? L"true" : L"false") +
                               L",\n  \"fontSize\": " + std::to_wstring(settings_.display.fontSize) +
@@ -1351,7 +1366,7 @@ void Workbench::Layout(Renderer& renderer) {
         const float sx = settingsRect_.x + 20.f, right = settingsRect_.R() - 20.f;
         const float themeY = y + (compactSettings_ ? 48 : 98);
         const float togglesY = y + (compactSettings_ ? 99 : 157);
-        const float filesY = y + (compactSettings_ ? 180 : 267);
+        const float filesY = y + (compactSettings_ ? 198 : 267);
         const float half = width * .5f - 20;
         arrange(settingsClose_, {client.x + 16, captionRect_.B() + 8, 128, 32});
         arrange(settingsSystem_, {right - 288, themeY, 112, 34});
@@ -1359,6 +1374,7 @@ void Workbench::Layout(Renderer& renderer) {
         arrange(settingsDark_, {right - 80, themeY, 80, 34});
         arrange(settingsAnimations_, {sx, togglesY, half, 28});
         arrange(settingsGit_, {sx + half, togglesY, half, 28});
+        arrange(settingsMarquee_, {sx + half, togglesY + 30, half, 28});
         arrange(settingsHidden_, {sx, filesY + 12, half, 28});
         arrange(settingsExtensions_, {sx + half, filesY + 12, half, 28});
         for (int i = 0; i < 4; ++i) {
@@ -3385,14 +3401,14 @@ void Workbench::PaintSettings(Renderer& renderer) {
     };
     text(L"设置", {x, y, w, 36}, 26, true);
     if (!compactSettings_) text(L"外观", {x, y + 54, w, 22}, 15, true);
-    section(compactSettings_ ? 40.f : 84.f, compactSettings_ ? 98.f : 134.f);
+    section(compactSettings_ ? 40.f : 84.f, compactSettings_ ? 130.f : 134.f);
     text(L"应用主题", {x + 20, settingsSystem_.Bounds().y + 7, w - 350, 22}, 14, true);
     draw_.FillRect({x + 20, settingsAnimations_.Bounds().y - 10, w - 40, 1}, line);
     if (!compactSettings_) {
         text(L"平滑切换标签和视图，启用滚动过渡。", {x + 48, y + 186, w / 2 - 56, 22}, 12);
         text(L"用颜色区分新增、修改、删除和冲突等状态。", {x + w / 2 + 28, y + 186, w / 2 - 48, 22}, 12);
     }
-    const float files = compactSettings_ ? 180.f : 267.f;
+    const float files = compactSettings_ ? 198.f : 267.f;
     text(L"文件浏览", {x, y + files - 28, w, 22}, 15, true);
     section(files, h - files);
     for (float dy : {52.f, 105.f}) draw_.FillRect({x + 20, y + files + dy, w - 40, 1}, line);
