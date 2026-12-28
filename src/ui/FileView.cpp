@@ -2195,8 +2195,13 @@ std::vector<std::wstring> FileView::TakeFileDrag(Point p) {
     const int index = ItemAt(start);
     if (index < 0 || (viewMode_ == ViewMode::Details && start.x >= sortName_.Bounds().R() &&
                       marquee_->delayedClick < 0)) return {};
-    // 拖动时 Ctrl / Shift 指定复制或移动，不能把按下时临时扩大的选区一起带走。
-    if (marquee_->delayedClick < 0 && marquee_->modifiers) SelectRow(index);
+    // Keep an ordinary drag inside this view for marquee selection; leave the view to drag files.
+    // Ctrl / Shift explicitly requests a copy or move drag.
+    if (marquee_->delayedClick < 0 && bounds_.Contains(p) &&
+        !(marquee_->modifiers & (shortcut::Ctrl | shortcut::Shift)))
+        return {};
+    // When leaving the view, drag an unselected starting row as the only item.
+    if (marquee_->delayedClick < 0) SelectRow(index);
     FinishMarquee(true);
     Release({-1, -1});
     Move({-1, -1});

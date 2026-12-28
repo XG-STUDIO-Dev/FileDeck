@@ -1765,6 +1765,18 @@ void TestFileDrag() {
     const auto click = [&](xgui::Point p, int mods = 0) { bench.Press(p, false, mods); bench.Release(p); };
     click(row(1));
     click(row(2), shortcut::Ctrl);
+    bench.Press(row(0), false);
+    Check(bench.TakeFileDrag(row(2)).empty(), "ordinary drag from an unselected row starts a marquee");
+    bench.Move(row(2));
+    Check(bench.SelectedCount() >= 2, "marquee from an unselected row previews selection");
+    bench.CancelPointer();
+    Check(bench.SelectedCount() == 2, "cancelled marquee keeps the previous selection");
+    bench.Press(row(0), false);
+    bench.Move(row(2));
+    bench.Release(row(2));
+    Check(bench.SelectedCount() == 3, "ordinary drag from an unselected row commits the marquee");
+    click(row(1));
+    click(row(2), shortcut::Ctrl);
     bench.Press(row(1), false);
     Check(bench.SelectedCount() == 2 && bench.TakeFileDrag({row(1).x + 1, row(1).y}).empty(),
           "keep multi-selection until drag threshold");
