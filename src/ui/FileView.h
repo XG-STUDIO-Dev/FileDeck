@@ -186,7 +186,7 @@ private:
     void UpdateRowHeight();
     void RebuildRows();
     void Layout(xgui::Renderer& renderer);
-    void DrawIcons(xgui::Renderer& renderer, xgui::DrawList& dl);
+    void DrawIcons(xgui::Renderer& renderer, xgui::DrawList& dl, xgui::Rect dirty);
     void PaintTooltip(xgui::Renderer& renderer, xgui::DrawList& out);
     void UpdateTooltip(xgui::Control* target);
     void ClearTooltip();

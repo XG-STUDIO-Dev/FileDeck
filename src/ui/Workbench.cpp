@@ -2361,12 +2361,12 @@ void Workbench::Draw(Renderer& renderer, xgui::Rect dirty) {
     if (NeedsLayout()) dirty = dirty.Union(bounds_);
     Layout(renderer);
     draw_.Reset();
-    Paint(renderer);
+    Paint(renderer, dirty);
     xgui::PopupHost::Instance().Paint(renderer, draw_);
     renderer.Draw(draw_, dirty);
 }
 
-void Workbench::Paint(Renderer& renderer) {
+void Workbench::Paint(Renderer& renderer, Rect dirty) {
     const auto base = theme_.ColorOf("surface.base", Color{});
     const auto card = theme_.ColorOf("surface.card", Color{});
     const auto line = theme_.ColorOf("stroke.subtle", Color{});
@@ -2383,7 +2383,7 @@ void Workbench::Paint(Renderer& renderer) {
         draw_.FillRect({rightRect_.x, rightRect_.y, 1.f, rightRect_.h}, line);
     }
     if (bottomShown_) draw_.FillRect(bottomRect_, card);
-    ActiveView().Paint(renderer, draw_, bounds_);
+    ActiveView().Paint(renderer, draw_, dirty);
     if (allPanelsClosed_) restorePanelsButton_.Paint(renderer, draw_, restorePanelsButton_.Style());
     if (!fileTabBarRect_.Empty()) PaintTabs(renderer, ComputeTabs(false));
     if (bottomShown_) PaintTerminal(renderer);

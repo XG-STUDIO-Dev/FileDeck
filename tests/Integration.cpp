@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -1312,8 +1313,78 @@ void TestDetailColumns() {
     }
 }
 
+void TestScrollClipping() {
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(640, 408), "scroll clipping renderer");
+    auto listing = std::make_shared<Listing>();
+    listing->path = L"C:\\Projects\\Anvil";
+    listing->complete = listing->watching = true;
+    for (int i = 0; i < 60; ++i)
+        listing->rows.push_back(std::make_shared<Entry>(
+            L"文件名滚动边界测试-very-long-document-" + std::to_wstring(i) + L".json", 1024, false, 133900000000000000ull));
+
+    using Mode = FileView::ViewMode;
+    for (int dpi : {96, 120, 144, 192}) {
+        renderer.Resize(MulDiv(640, dpi, 96), MulDiv(408, dpi, 96), static_cast<float>(dpi));
+        FileView view([](std::wstring) {});
+        view.SetDark(dpi == 120 || dpi == 192);
+        view.Show(listing);
+        for (auto mode : {Mode::Details, Mode::List, Mode::MediumIcons, Mode::LargeIcons}) {
+            view.SetViewMode(mode);
+            const auto full = renderer.ClientRect();
+            view.Draw(renderer, full);
+            const xgui::Point point{100, 160};
+            auto* scroll = dynamic_cast<xgui::ScrollView*>(view.HitTest(point));
+            Check(scroll && scroll->MaxOffset() > 72, "scrollable file viewport");
+            const auto box = scroll->Bounds();
+            std::vector<uint8_t> initial, frame;
+            int w = 0, h = 0;
+            Check(renderer.ReadPixels(&initial, &w, &h), "read fixed bars before scrolling");
+            const float scale = renderer.Scale();
+            const int top = static_cast<int>(box.y * scale) * w * 4;
+            const int bottom = static_cast<int>(std::ceil(box.B() * scale)) * w * 4;
+            const auto checkBars = [&] {
+                Check(renderer.ReadPixels(&frame, &w, &h), "read scrolled frame");
+                Check(std::equal(initial.begin(), initial.begin() + top, frame.begin()), "rows stay below the header");
+                Check(std::equal(initial.begin() + bottom, initial.end(), frame.begin() + bottom),
+                      "rows stay above the status bar");
+            };
+            if (mode == Mode::Details && dpi == 96) {
+                scroll->ScrollTo(18);
+                view.Draw(renderer, full);
+                checkBars();
+                // 首行滚出一半后，剩余的字形仍应与原位置的下半行一致。
+                for (int y = 0; y < 10; ++y) {
+                    const int dst = top + y * w * 4;
+                    const auto src = initial.begin() + dst + 18 * w * 4;
+                    Check(std::equal(src, src + 200 * 4, frame.begin() + dst), "keep partially visible filename");
+                }
+                Check(renderer.SavePng(L"details-scrolled.png"), "save clipped file rows");
+            }
+            // 详细信息行高 36，偏移 30 时首尾行都露出一小段，但两个文件名均在视口外。
+            scroll->ScrollTo(30);
+            view.Draw(renderer, full);
+            checkBars();
+            for (float step : {-1.f, 1.f}) {
+                Check(view.Wheel(point, step), "wheel in file viewport");
+                for (float dt : {.016f, .032f, .4f}) {
+                    const auto dirty = view.Tick(dt);
+                    Check(!dirty.Empty(), "wheel produces scroll frames");
+                    // 与 InvalidateRect / WM_PAINT 一致，脏区向外取整到物理像素。
+                    view.Draw(renderer, xgui::Rect::LTRB(std::floor(dirty.x * scale) / scale,
+                                                        std::floor(dirty.y * scale) / scale,
+                                                        std::ceil(dirty.R() * scale) / scale,
+                                                        std::ceil(dirty.B() * scale) / scale));
+                    checkBars();
+                }
+            }
+        }
+    }
+}
+
 void TestViews() {
     TestDetailColumns();
+    TestScrollClipping();
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(840, 520), "views renderer");
     auto& popups = xgui::PopupHost::Instance();
@@ -2012,7 +2083,8 @@ void TestDirty() {
         auto listing = std::make_shared<Listing>();
         listing->path = L"C:\\Projects\\Anvil";
         listing->complete = true;
-        listing->rows.push_back(std::make_shared<Entry>(L"alpha.txt", 10, false));
+        for (int i = 0; i < 40; ++i)
+            listing->rows.push_back(std::make_shared<Entry>(L"alpha-" + std::to_wstring(i) + L".txt", 10, false));
         workbench.Show(listing);
         auto drawDirty = [&](xgui::Rect clip) { workbench.Draw(renderer, clip); };
         drawDirty(renderer.ClientRect());
@@ -2022,6 +2094,16 @@ void TestDirty() {
             drawDirty(renderer.ClientRect());
         }
         drawDirty(renderer.ClientRect());
+        {
+            auto* scroll = dynamic_cast<xgui::ScrollView*>(workbench.HitTest({400, 250}));
+            Check(scroll && scroll->MaxOffset() > 20, "scrollable workbench");
+            scroll->ScrollTo(20);
+            drawDirty(renderer.ClientRect());
+            const auto box = scroll->Bounds();
+            drawDirty({box.x, box.y - 32, box.w, 32});
+            drawDirty({box.x, box.B(), box.w, 32});
+            compareScene(renderer, drawDirty, "scroll-header-status");
+        }
         {
             const xgui::Rect t = workbench.TerminalRect();
             const xgui::Rect client = renderer.ClientRect();

@@ -1554,9 +1554,12 @@ bool FileView::IsSortControl(const Control* control) const {
     return control == &sortName_ || control == &sortType_ || control == &sortTime_ || control == &sortSize_;
 }
 
-void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
+void FileView::DrawIcons(Renderer& renderer, DrawList& dl, Rect dirty) {
     if (!list_->ItemCount()) return;
     const auto viewport = scroll_.Bounds();
+    const float width = scroll_.MaxOffset() > 0.f ? std::max(1.f, viewport.w - 16.f) : viewport.w;
+    const auto clip = viewport.WithWidth(width).Intersect(dirty);
+    if (clip.Empty()) return;
     const auto accent = theme_.ColorOf("surface.accent", Color{});
     const auto primary = theme_.ColorOf("text.primary", Color{});
     const auto secondary = theme_.ColorOf("text.secondary", Color{});
@@ -1584,13 +1587,12 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
         const auto id = renderer.AddText(value, spec, w);
         dl.Text(id, {x, y, w, 20}, color);
     };
-    Rect contentViewport = viewport;
-    if (scroll_.MaxOffset() > 0.f) contentViewport.w = std::max(1.f, contentViewport.w - 16.f);
-    dl.PushClip(contentViewport);
+    dl.PushClip(clip);
     const int end = std::min(VisibleRows(), list_->LastLast() * columns_);
     const int hot = ItemAt(pointer_);
     for (int i = list_->LastFirst() * columns_; i < end; ++i) {
         const auto box = ItemBounds(i);
+        if (!box.Intersects(clip)) continue;
         const float x = grid ? std::round(box.CX() - iconSize / 2) : viewport.x + 14;
         const float rowY = box.y;
         const float y = std::round(grid ? rowY + 10.f : box.CY() - iconSize / 2);
@@ -1652,8 +1654,10 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
         if (details) {
             const float ty = std::round(rowY + 8);
             const Rect name{sortName_.content.x, ty, sortName_.content.w, 20};
-            if (!name.Empty()) {
-                dl.PushClip(name);
+            // 首尾行可见时文字可能已完全滚出。UI Pro 会把空裁剪交集当成无裁剪。
+            const auto nameClip = name.Intersect(clip);
+            if (!nameClip.Empty()) {
+                dl.PushClip(nameClip);
                 dl.Text(FileNameLayout(renderer, row, nameSpec, name.w), name, nameColor);
                 dl.PopClip();
             }
@@ -1714,7 +1718,7 @@ void FileView::Draw(Renderer& renderer, Rect dirty) {
     renderer.Draw(draw_, dirty);
 }
 
-void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
+void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
     Layout(renderer);
     const auto base = theme_.ColorOf("surface.base", Color{});
     const auto card = theme_.ColorOf("surface.card", Color{});
@@ -1785,8 +1789,10 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
         out.StrokeRound(navGroup, 8.f, 1.f, line.WithAlpha(.75f));
     }
     // VirtualList 在 Paint 中更新本帧可见行范围，文件单元格随后按该范围绘制。
-    if (IsVisible(&scroll_)) scroll_.Paint(renderer, out, scroll_.Style());
-    DrawIcons(renderer, out);
+    if (IsVisible(&scroll_) && scroll_.Bounds().Intersects(dirty)) {
+        scroll_.Paint(renderer, out, scroll_.Style());
+        DrawIcons(renderer, out, dirty);
+    }
     for (auto* control : controls_) {
         if (control == &scroll_ || !IsVisible(control)) continue;
         if (control == &crumbs_) out.PushClip(crumbs_.Bounds());

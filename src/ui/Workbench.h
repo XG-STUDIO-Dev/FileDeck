@@ -186,7 +186,7 @@ private:
 
     void Layout(xgui::Renderer& renderer);
     void BuildPanels();
-    void Paint(xgui::Renderer& renderer);
+    void Paint(xgui::Renderer& renderer, xgui::Rect dirty);
     void PaintSectionTitle(xgui::Renderer& renderer, const PanelSection& section);
     void PaintRow(xgui::Renderer& renderer, const PanelRow& row);
     void PaintCaption(xgui::Renderer& renderer);
