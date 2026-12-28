@@ -112,6 +112,7 @@ if(BUILD_TESTING)
     add_test(NAME ui.locations COMMAND FileDeckTests locations)
     add_test(NAME ui.operations COMMAND FileDeckTests editing)
     add_test(NAME ui.context COMMAND FileDeckTests context)
+    add_test(NAME ui.checkboxes COMMAND FileDeckTests checkboxes)
     add_test(NAME ui.marquee COMMAND FileDeckTests marquee)
     add_test(NAME ui.filedrag COMMAND FileDeckTests filedrag)
     add_test(NAME ui.panes COMMAND FileDeckTests panes)
@@ -129,7 +130,7 @@ if(BUILD_TESTING)
     add_test(NAME ui.terminal COMMAND FileDeckTests terminal)
     add_test(NAME core.remote COMMAND FileDeckTests remote)
     set_tests_properties(core.local core.operations core.shellmenu ui.navigation ui.locations ui.operations ui.context
-                         ui.marquee ui.filedrag ui.panes ui.settings ui.offscreen ui.views ui.workbench ui.animations ui.icons
+                         ui.checkboxes ui.marquee ui.filedrag ui.panes ui.settings ui.offscreen ui.views ui.workbench ui.animations ui.icons
                          ui.composition ui.dirty ui.terminal-ui ui.tabs ui.titlebar PROPERTIES TIMEOUT 60)
     set_tests_properties(ui.terminal core.remote PROPERTIES TIMEOUT 90)
     if(GO_EXECUTABLE)

@@ -2,7 +2,7 @@
 
 交接日期：2026-12-28 · 本地分支：`main`
 
-本轮增加文件拖放、文件显示设置、标签排序和双栏视图。Release 已构建并安装，24 项测试通过，其中 `core.shellmenu` 需要重试。开发约束见 [AGENTS.md](AGENTS.md)，快捷键及使用方法见 [PLAN.md](PLAN.md)。
+四种文件视图均支持逐项勾选，详细信息表头支持全选和取消全选。开发约束见 [AGENTS.md](AGENTS.md)，快捷键及使用方法见 [PLAN.md](PLAN.md)。
 
 ## 从哪里继续
 
@@ -11,6 +11,11 @@
 3. 后续优先复核真实设备状态、复制或移动冲突和系统撤销，再按 [PLAN.md](PLAN.md) 的 P2 清单测量性能。`ui.terminal-ui` 已完成剪贴板隔离并纳入常规回归。
 
 ## 最近改动与代码入口
+
+### 文件复选框
+
+- `FileView::DrawIcons` 复用已勾选和未勾选两种 UI Pro `Checkbox` 外观。`RowHighlighted` 同时决定勾选和行高亮，`SyncCheckAll` 根据选中数量更新表头的空、半选和全选状态。
+- `CheckBounds` 统一绘制和命中位置。按下和松开须在同一复选框内，期间不启动拖放或框选。目录更新、切换视图、失去捕获或按 `Esc` 会取消未完成的勾选。
 
 ### 文件拖放、双栏和显示设置
 
@@ -98,7 +103,7 @@
 
 ## 验证记录
 
-2026-12-28 在上述工作区完成 Release 构建和安装。以下命令选中全部 24 项 FileDeck 测试。工作区中 `core.shellmenu` 首次失败、单独复测通过。另将暂存区源码导出到 `.build/verify-src`，复用现有依赖库、单独构建主程序和测试，运行 `ctest` 时加 `--repeat until-pass:2`，24 项均通过，仅 `core.shellmenu` 需要重试。默认构建不生成 UI Pro 的测试程序。
+2026-12-28 在上述工作区完成 Release 构建。以下命令选中全部 25 项 FileDeck 测试。首轮 `core.shellmenu` 动态子菜单检查、`core.remote` 等待 sidecar 就绪检查失败，运行 `ctest --test-dir .build -C Release --rerun-failed --output-on-failure` 时两项均通过。默认构建不生成 UI Pro 的测试程序。
 
 ```powershell
 cmake --build .build --config Release --parallel 2
@@ -117,6 +122,7 @@ cmake --install .build --config Release --prefix .build/package
 | `ui.navigation` | 模拟卷信息、面包屑点击、前进后退、根目录返回、按卷标筛选、操作禁用、宽度 252 和 420 下的首项点击 |
 | `ui.locations` | 100%、125%、150%、200% 下模拟未就绪设备、移除后刷新、错误重试、SFTP 根导航、只读徽章和操作限制 |
 | `ui.icons` | 同后缀复用、按路径取图、失败缓存、四种视图的 Shell 位图及远程条目 |
+| `ui.checkboxes` | 四种视图在 100%、125%、150%、200% 下逐项勾选、批量复制目标、表头三态、筛选和排序、取消点击与目录变更 |
 | `ui.offscreen`、`ui.views` | 10 万行虚拟化、四种视图切换；`TestDetailColumns` 覆盖 252、360、410、520、840、1440 DIP，检查首帧对齐、整列头命中、排序和重命名边界 |
 | `ui.views`、`ui.dirty` | `TestScrollClipping` 在 100%、125%、150%、200% 下逐像素比对四种视图上下滚动前后的固定区域；工作台单独重绘表头和状态栏后与完整帧比对 |
 | `ui.tabs` | 同路径标签的操作回执、关闭后的迟到结果、后台快照与终端会话隔离；`CheckTabStrips` 在 100%、125%、150%、200% 检查连体接缝、底部圆弧、分隔线、四个导航按钮的局部重绘及刷新提示的显示和清除，另测选中中间项、窄栏切换和关闭按钮 |
@@ -127,6 +133,7 @@ cmake --install .build --config Release --prefix .build/package
 
 离屏预览位于 `.build/`，由相应测试生成：
 
+- 逐项勾选：`checkboxes.png`（同时勾选文件夹和文件，表头半选）、`view-medium.png`（深色图标视图）。
 - 表头与文件行：`details-scrolled.png`（首行滚出一半）、`details-wide.png`（100%）、`details-compact-125.png`（125%）、`details-dark-150.png`（150%）。窄栏截图中可对比同名 `.pdf` 和 `.json` 的扩展名。
 - 标签与工作台：`tabs-light.png`、`tabs-dark-150.png`、`tabs-middle-200.png`（选中中间项）、`tabs-narrow-150.png`、`tabs-navigation.png`（刷新提示）、`workbench-light.png`、`workbench-dark.png`。
 - 位置状态：`computer.png`、`computer-devices-150.png`、`remote-empty-200.png`。驱动器截图使用模拟卷信息。

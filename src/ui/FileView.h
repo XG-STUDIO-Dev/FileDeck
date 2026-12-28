@@ -9,6 +9,7 @@
 
 #include <xgui/components/BreadcrumbBar.h>
 #include <xgui/components/Button.h>
+#include <xgui/components/Checkbox.h>
 #include <xgui/components/Dialog.h>
 #include <xgui/components/Input.h>
 #include <xgui/components/Menu.h>
@@ -184,6 +185,10 @@ private:
     void UpdateMarquee(xgui::Point point);
     void FinishMarquee(bool commit);
     bool RowHighlighted(int index) const;
+    bool Selecting() const { return marquee_ || pressedCheck_ >= 0 || pressed_ == &checkAll_; }
+    void SyncCheckAll();
+    xgui::Rect CheckBounds(xgui::Rect item) const;
+    int CheckAt(xgui::Point point) const;
     bool IconGrid() const { return viewMode_ == ViewMode::MediumIcons || viewMode_ == ViewMode::LargeIcons; }
     int ItemAt(xgui::Point point) const;
     xgui::Rect ItemBounds(int index) const;
@@ -263,6 +268,8 @@ private:
     xgui::Theme theme_;
     xgui::DrawList draw_;
     xgui::Button back_, forward_, up_, refresh_, retry_, clearFilter_, emptyAction_;
+    xgui::Checkbox checkAll_, uncheckedRow_, checkedRow_;
+    int pressedCheck_ = -1;
     ColumnHeader sortName_, sortType_, sortTime_, sortSize_;
     xgui::Button viewDetails_, viewList_, viewMedium_, viewLarge_;
     xgui::MenuBar menuBar_;
@@ -283,10 +290,10 @@ private:
     bool revealSelection_ = false;
     bool icons_ = false;
     xgui::VirtualList* list_;
-    std::array<xgui::Control*, 20> controls_{
+    std::array<xgui::Control*, 21> controls_{
         &menuBar_, &back_, &forward_, &up_, &refresh_, &crumbs_, &address_, &filter_,
         &retry_, &clearFilter_, &emptyAction_,
-        &sortName_, &sortType_, &sortTime_, &sortSize_,
+        &checkAll_, &sortName_, &sortType_, &sortTime_, &sortSize_,
         &viewDetails_, &viewList_, &viewMedium_, &viewLarge_, &scroll_};
     xgui::Control* hover_ = nullptr;
     xgui::Control* pressed_ = nullptr;

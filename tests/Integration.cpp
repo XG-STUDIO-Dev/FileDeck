@@ -1007,6 +1007,117 @@ void TestContext() {
     popups.Attach(nullptr, {});
 }
 
+void TestCheckboxes() {
+    using Mode = FileView::ViewMode;
+    using xgui::Point;
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(840, 520), "checkbox renderer");
+    auto listing = std::make_shared<Listing>();
+    listing->path = L"C:\\Projects";
+    listing->complete = listing->watching = true;
+    listing->rows = {std::make_shared<Entry>(L"assets", 0, true), std::make_shared<Entry>(L"alpha.txt", 15, false),
+                     std::make_shared<Entry>(L"beta.txt", 12, false), std::make_shared<Entry>(L"notes.md", 27, false)};
+    std::vector<std::wstring> copied;
+    FileView view([](std::wstring) { Check(false, "checkbox opened a folder"); }, {},
+                  [](FileOperationRequest) { Check(false, "checkbox started a file operation"); });
+    view.SetClipboardHooks({[&](const auto& paths, bool) { copied = paths; return true; }});
+    const auto draw = [&] { view.Draw(renderer, renderer.ClientRect()); };
+    const auto click = [&](Point p, bool twice = false) {
+        view.Move(p);
+        view.Press(p, twice);
+        view.Release(p);
+    };
+    const Point header{24, 92}, folder{24, 128}, file{24, 164};
+    view.Show(listing);
+    draw();
+    auto* all = dynamic_cast<xgui::Checkbox*>(view.HitTest(header));
+    Check(all && !all->Checked() && !all->Indeterminate(), "empty header checkbox");
+    view.Move(folder);
+    Check(view.Cursor() == 1, "checkbox has a hand cursor");
+    click(folder);
+    click(file);
+    Check(view.SelectedCount() == 2 && all->Indeterminate() && view.Invoke("file.copy") &&
+          copied == std::vector<std::wstring>{L"C:\\Projects\\assets", L"C:\\Projects\\alpha.txt"},
+          "independent folder and file checks drive batch commands");
+    draw();
+    Check(renderer.SavePng(L"checkboxes.png"), "save mixed selection");
+    click(folder, true);
+    Check(view.SelectedCount() == 1 && view.Invoke("file.copy") &&
+          copied == std::vector<std::wstring>{L"C:\\Projects\\alpha.txt"}, "double click only toggles the checkbox");
+    click(header);
+    Check(view.SelectedCount() == 4 && all->Checked() && !all->Indeterminate() && view.VisibleRow(1) == listing->rows[1],
+          "mixed header selects all without sorting");
+    click(header);
+    Check(!view.SelectedCount() && !all->Checked() && !all->Indeterminate(), "checked header clears selection");
+    view.SetFilter(L".txt");
+    draw();
+    click(header);
+    Check(view.SelectedCount() == 2 && all->Checked(), "select all is limited to matching items");
+    view.SetFilter({});
+    click({80, 92});
+    Check(all->Indeterminate() && view.VisibleRow(1) == listing->rows.back() && view.Invoke("file.copy") &&
+          copied == std::vector<std::wstring>{L"C:\\Projects\\beta.txt", L"C:\\Projects\\alpha.txt"},
+          "checked names follow filter and sort");
+    click({80, 92});
+    view.Press(file, false);
+    Check(view.TakeFileDrag({900, 200}).empty(), "checkbox does not start a file drag");
+    view.Move(folder);
+    view.Release(folder);
+    Check(view.SelectedCount() == 2, "release on a different checkbox cancels without a marquee");
+    view.Press(header, false);
+    view.CancelPointer();
+    view.Press(folder, false);
+    Check(view.KeyDown(VK_ESCAPE), "escape cancels pending check");
+    view.Release(folder);
+    Check(view.SelectedCount() == 2, "cancel leaves checks unchanged");
+    view.Press(file, false);
+    auto changed = std::make_shared<Listing>(*listing);
+    changed->rows.insert(changed->rows.begin() + 1, std::make_shared<Entry>(L"added.txt", 1, false));
+    view.Show(changed);
+    view.Release(file);
+    Check(view.SelectedCount() == 2 && view.Invoke("file.copy") &&
+          copied == std::vector<std::wstring>{L"C:\\Projects\\alpha.txt", L"C:\\Projects\\beta.txt"},
+          "a watch update cannot toggle a replacement row");
+    view.SetFilter(L"missing");
+    draw();
+    click(header);
+    Check(!view.SelectedCount() && all->Disabled() && !view.HitTest(header), "empty list disables select all");
+    view.SetFilter({});
+    view.Show(listing);
+
+    for (int dpi : {96, 120, 144, 192}) {
+        renderer.Resize(MulDiv(840, dpi, 96), MulDiv(520, dpi, 96), static_cast<float>(dpi));
+        view.SetDark(dpi >= 144);
+        view.SetAnimations(dpi != 120);
+        for (Mode mode : {Mode::Details, Mode::List, Mode::MediumIcons, Mode::LargeIcons}) {
+            view.SetViewMode(mode);
+            view.Tick(.25f);
+            draw();
+            const bool grid = mode == Mode::MediumIcons || mode == Mode::LargeIcons;
+            const float y = mode == Mode::Details ? 128.f : grid ? 94.f : 93.f;
+            const float pitch = mode == Mode::MediumIcons ? 822.f / 7 : 822.f / 6;
+            const Point first{24, y}, second = grid ? Point{24 + pitch, y} :
+                Point{24, y + (mode == Mode::Details ? 36.f : 30.f)};
+            click(first);
+            click(second);
+            Check(view.SelectedCount() == 2 && view.Invoke("file.copy") && copied.back() == L"C:\\Projects\\alpha.txt",
+                  "checkbox hit matches visible item across modes and scales");
+            draw();
+            std::vector<uint8_t> pixels;
+            int w = 0, h = 0;
+            Check(renderer.ReadPixels(&pixels, &w, &h), "read checkbox pixels");
+            for (Point p : {first, second}) {
+                const int x = int(p.x * renderer.Scale()), top = int((p.y - 5) * renderer.Scale());
+                const size_t pos = (top * w + x) * 4;
+                Check(pixels.at(pos) > pixels.at(pos + 2) + 60, "checked box has accent fill");
+            }
+            click(second);
+            click(first);
+            Check(!view.SelectedCount(), "independent uncheck in all views");
+        }
+    }
+}
+
 void TestMarquee() {
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(840, 520), "marquee renderer");
@@ -1036,13 +1147,16 @@ void TestMarquee() {
     };
     const std::wstring path = L"C:\\Marquee";
     show(path, 6);
+    auto* all = dynamic_cast<xgui::Checkbox*>(view.HitTest({24, 92}));
+    Check(all && !all->Indeterminate(), "marquee header starts empty");
     view.Press(row(1), false);
     view.Move({122, 166});
     view.Release({122, 166});
     checkRows({1}, "small movement remains a click");
     view.Press({650, 400}, false);
     view.Move(row(2));
-    Check(view.SelectedCount() == 4 && !view.Tick(.016f).Empty(), "upward preview from whitespace");
+    Check(view.SelectedCount() == 4 && all->Indeterminate() && view.Tick(.016f).Contains({24, 92}),
+          "upward preview from whitespace updates the mixed header");
     Check(!view.ContextMenu() && view.KeyDown(VK_DELETE) && !popups.ModalBlocking(), "block actions during drag");
     view.Draw(renderer, renderer.ClientRect());
     auto hasBox = [&] {
@@ -1226,6 +1340,19 @@ void TestOffscreen() {
     Check(view.KeyDown('A', shortcut::Ctrl), "select large directory");
     view.Draw(renderer, renderer.ClientRect());
     Check(view.LiveRows() < 24, "multi selection stays virtualized");
+    view.Press({24, 92}, false);
+    view.Release({24, 92});
+    Check(!view.SelectedCount() && view.LiveRows() < 24, "header clears all 100000 rows after scrolling");
+    auto* scroll = dynamic_cast<xgui::ScrollView*>(view.HitTest({100, 128}));
+    Check(scroll && scroll->MaxOffset() > 1000, "large directory scroll range");
+    scroll->ScrollTo(36 * 21 + 7);
+    view.Draw(renderer, renderer.ClientRect());
+    view.Press({24, 121}, false);
+    view.Release({24, 121});
+    Check(view.SelectedCount() == 1 && view.LiveRows() < 24, "scrolled checkbox still uses a virtual row");
+    const auto selectedName = view.VisibleRow(21)->name;
+    view.SetFilter(selectedName);
+    Check(view.SelectedCount() == 1 && view.VisibleRow(0)->name == selectedName, "checked the scrolled item");
     std::printf("100000 items, %d live rows, Fluent=%d, MDL2=%d\n", view.LiveRows(),
                 renderer.HasFontFamily(L"Segoe Fluent Icons"), renderer.HasFontFamily(L"Segoe MDL2 Assets"));
 
@@ -1267,7 +1394,8 @@ void TestDetailColumns() {
         view.SetDark(width == 840);
         draw();
         std::vector<xgui::Rect> headers;
-        for (float x = 0; x < width;) {
+        Check(dynamic_cast<xgui::Checkbox*>(view.HitTest({24, 92})), "select all before sortable headers");
+        for (float x = 40; x < width;) {
             auto* header = dynamic_cast<xgui::Button*>(view.HitTest({x + 1, 92}));
             Check(header && header->Bounds().x == x && header->Bounds().R() > x, "continuous header hit areas");
             headers.push_back(header->Bounds());
@@ -1277,7 +1405,7 @@ void TestDetailColumns() {
         const int count = width >= 520 ? 4 : width >= 410 ? 3 : width >= 260 ? 2 : 1;
         Check(headers.size() == count && headers.back().R() == width, "columns reflow within viewport");
         if (count != 4) continue;
-        Check(headers[0].w > width * .32f && headers[0].w < width * .44f && headers[2].w >= 140,
+        Check(headers[0].R() > width * .32f && headers[0].R() < width * .44f && headers[2].w >= 140,
               "name column shares extra width and full timestamps fit");
         if (width == 1440) {
             std::vector<uint8_t> pixels;
@@ -1289,7 +1417,7 @@ void TestDetailColumns() {
                         if (pixels[(y * w + i) * 4 + 2] < 180) return true;
                 return false;
             };
-            for (int x : {44, int(headers[1].x) + 12, int(headers[2].x) + 12, width - 46})
+            for (int x : {64, int(headers[1].x) + 12, int(headers[2].x) + 12, width - 46})
                 Check(hasInk(x, 92) && hasInk(x, 128), "first row aligns with all four headers on first paint");
             Check(renderer.SavePng(L"details-wide.png"), "save wide columns");
             click(headers[0].R() - 6);
@@ -2830,6 +2958,20 @@ void TestPanes() {
     };
     Check(bench.HitTest(row(false)) && bench.HitTest(row(true)) &&
           bench.HitTest(row(false)) != bench.HitTest(row(true)), "separate list controls");
+    const auto check = [&](bool right) {
+        const xgui::Point p{bench.PaneRect(right).x + 24, row(right).y};
+        bench.Press(p, false);
+        bench.Release(p);
+        draw();
+    };
+    check(false);
+    Check(!bench.RightFocused() && bench.SelectedCount() == 1, "checkbox focuses and selects in left pane");
+    check(true);
+    Check(bench.RightFocused() && bench.SelectedCount() == 1, "checkbox focuses and selects in right pane");
+    check(false);
+    Check(!bench.SelectedCount() && bench.KeyDown(VK_F6) && bench.SelectedCount() == 1,
+          "unchecking left pane preserves right pane selection");
+    check(true);
     bench.Press(row(false), false);
     auto paths = bench.TakeFileDrag(row(true));
     Check(!bench.RightFocused() && paths == std::vector<std::wstring>{L"C:\\Alpha\\alpha.txt"} &&
@@ -3289,6 +3431,7 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "locations") TestLocations();
         else if (std::string_view(argv[1]) == "editing") TestEditing();
         else if (std::string_view(argv[1]) == "context") TestContext();
+        else if (std::string_view(argv[1]) == "checkboxes") TestCheckboxes();
         else if (std::string_view(argv[1]) == "marquee") TestMarquee();
         else if (std::string_view(argv[1]) == "filedrag") TestFileDrag();
         else if (std::string_view(argv[1]) == "panes") TestPanes();
