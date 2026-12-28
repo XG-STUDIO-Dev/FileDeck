@@ -2,7 +2,7 @@
 
 交接日期：2026-12-28 · 本地分支：`main`
 
-四种文件视图均支持逐项勾选，详细信息表头支持全选和取消全选。开发约束见 [AGENTS.md](AGENTS.md)，快捷键及使用方法见 [PLAN.md](PLAN.md)。
+左右侧栏支持分组折叠和独立滚动。四种文件视图均支持逐项勾选，详细信息表头支持全选和取消全选。开发约束见 [AGENTS.md](AGENTS.md)，快捷键及使用方法见 [PLAN.md](PLAN.md)。
 
 ## 从哪里继续
 
@@ -11,6 +11,12 @@
 3. 后续优先复核真实设备状态、复制或移动冲突和系统撤销，再按 [PLAN.md](PLAN.md) 的 P2 清单测量性能。`ui.terminal-ui` 已完成剪贴板隔离并纳入常规回归。
 
 ## 最近改动与代码入口
+
+### 左右侧栏
+
+- `Workbench::BuildPanels` 按内容高度排布两侧的标题和列表。标题带数量徽标和强调线，远程连接、磁盘和 Git 提交使用双层文字；`DriveDisplay.h` 与文件区共用磁盘容量格式和占用条绘制。各自的 UI Pro `ScrollView` 负责滚动和滚动条，`PanelRow::Bounds`、`VisibleRect`、`CloseRect` 统一绘制、提示、点击和拖放坐标。标题、收藏和连接行的关闭按钮仅在悬停时显示。
+- `layout.json` 的 `collapsed` 保存折叠状态，`panels` 继续保存面板显隐。Git 更改与提交分别折叠，共用“视图”菜单开关。
+- `Main.cpp` 另启一个本地目录 worker 读取驱动器快照，启动时和 `WM_DEVICECHANGE` 后更新右侧“此电脑”分组；真实目录快照到达时也会复用同一份数据。
 
 ### 文件复选框
 
@@ -62,7 +68,7 @@
 ### `8cb10e6` · 工作台视觉层级优化
 
 - 标题栏增加窗口按钮分隔线；顶栏的文件操作按钮归入统一的圆角操作组。
-- 文件夹标签和终端标签统一活动态、悬停态、关闭按钮反馈；活动面板行增加强调条；左右栏增加边界和分区标题色条。
+- 文件夹标签和终端标签统一活动态、悬停态、关闭按钮反馈。侧栏使用内缩的分隔线，当前路径显示强调条。
 - 文件列表增加导航按钮组、当前排序列提示、列表行分隔线、视图按钮悬停态和更清晰的选中态。
 - 空目录、筛选无结果、读取失败和加载状态使用独立卡片，按钮绘制在卡片上层；状态栏的 Watch 提示改为轻量徽章。
 - 终端内容区、SFTP 对话框、命令面板和设置页补充分隔线、边框和错误提示颜色。
@@ -103,7 +109,7 @@
 
 ## 验证记录
 
-2026-12-28 在上述工作区完成 Release 构建。以下命令选中全部 25 项 FileDeck 测试。首轮 `core.shellmenu` 动态子菜单检查、`core.remote` 等待 sidecar 就绪检查失败，运行 `ctest --test-dir .build -C Release --rerun-failed --output-on-failure` 时两项均通过。默认构建不生成 UI Pro 的测试程序。
+2026-12-28 在上述工作区完成 Release 构建。`ctest --test-dir .build -C Release -R '^(core\.|ui\.|remote\.)' --output-on-failure` 选中的 26 项 FileDeck 测试全部通过。完整 CTest 列表还包含默认构建不生成的 UI Pro 检查程序；`core.shellmenu` 首轮偶发失败，单独重跑通过。
 
 ```powershell
 cmake --build .build --config Release --parallel 2
@@ -128,6 +134,7 @@ cmake --install .build --config Release --prefix .build/package
 | `ui.tabs` | 同路径标签的操作回执、关闭后的迟到结果、后台快照与终端会话隔离；`CheckTabStrips` 在 100%、125%、150%、200% 检查连体接缝、底部圆弧、分隔线、四个导航按钮的局部重绘及刷新提示的显示和清除，另测选中中间项、窄栏切换和关闭按钮 |
 | `ui.terminal-ui` | `IsolateTerminalClipboard()` 在 COM 初始化前切到非交互窗口站和桌面，隔离失败则退出；覆盖滚动、拖选和复制 |
 | `ui.workbench` | 设置页离屏打开/关闭、主题设置持久化、工作台布局和 Git 面板；顶栏、面板、标签和弹窗视觉状态 |
+| `ui.sidebars` | 左右侧栏独立滚动、分组折叠、关闭按钮命中、远程连接行、拖放高亮裁剪和 100%、125%、150%、200% 离屏状态 |
 | `core.operations`、`ui.operations` | 多源文件和嵌套目录复制、单文件移动、剪贴板替身及输入框焦点；空目录、筛选无结果和读取失败恢复入口 |
 | `core.remote` | sidecar 握手、连接失败事件，以及远程面板重新连接入口 |
 
@@ -136,6 +143,7 @@ cmake --install .build --config Release --prefix .build/package
 - 逐项勾选：`checkboxes.png`（同时勾选文件夹和文件，表头半选）、`view-medium.png`（深色图标视图）。
 - 表头与文件行：`details-scrolled.png`（首行滚出一半）、`details-wide.png`（100%）、`details-compact-125.png`（125%）、`details-dark-150.png`（150%）。窄栏截图中可对比同名 `.pdf` 和 `.json` 的扩展名。
 - 标签与工作台：`tabs-light.png`、`tabs-dark-150.png`、`tabs-middle-200.png`（选中中间项）、`tabs-narrow-150.png`、`tabs-navigation.png`（刷新提示）、`workbench-light.png`、`workbench-dark.png`。
+- 侧栏：`sidebar-narrow.png`、`sidebar-dark-125.png`、`sidebar-hover-200.png`。
 - 位置状态：`computer.png`、`computer-devices-150.png`、`remote-empty-200.png`。驱动器截图使用模拟卷信息。
 - 双栏、设置与拖放：`split.png`、`split-compact.png`、`settings-compact.png`、`workbench-settings.png`、`filedrag-folder.png`、`filedrag-tab.png`。
 

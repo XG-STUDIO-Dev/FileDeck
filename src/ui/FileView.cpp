@@ -1,4 +1,5 @@
 #include "ui/FileView.h"
+#include "ui/DriveDisplay.h"
 #include "main/FileDrag.h"
 
 #include <xgui/packs/Fluent2.h>
@@ -41,29 +42,6 @@ std::wstring RemoteRoot(std::wstring_view path) {
 std::wstring RemoteJoin(const std::wstring& base, std::wstring_view name) {
     if (base.ends_with(L"/")) return base + std::wstring(name);
     return base + L"/" + std::wstring(name);
-}
-
-std::wstring SizeLabel(uint64_t bytes) {
-    constexpr const wchar_t* units[] = {L"B", L"KB", L"MB", L"GB", L"TB", L"PB", L"EB"};
-    size_t unit = 0;
-    double size = static_cast<double>(bytes);
-    while (size >= 1024) {
-        size /= 1024;
-        ++unit;
-    }
-    wchar_t text[32];
-    swprintf_s(text, unit && size < 10 ? L"%.1f %s" : L"%.0f %s", size, units[unit]);
-    return text;
-}
-
-std::wstring DriveSpace(const DriveInfo& drive, uint64_t total) {
-    if (total) return SizeLabel(drive.freeBytes) + L" 可用，共 " + SizeLabel(total);
-    switch (drive.state) {
-    case DriveInfo::State::Network: return L"未查询网络驱动器容量";
-    case DriveInfo::State::NoDisc: return L"光驱未就绪，请检查光盘";
-    case DriveInfo::State::NotReady: return L"设备未就绪，请检查介质";
-    default: return L"容量不可用";
-    }
 }
 
 std::wstring ReadFailure(const Listing& listing) {
@@ -373,7 +351,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
         {"file.delete", L"删除", 0xE74D, VK_DELETE,
             [this] { return !selection_.empty() && CanOperate(); }, [this] { ConfirmDelete(); }},
         {"file.selectAll", L"全选", 0xE8B3, shortcut::Ctrl | 'A',
-            [this] { return !focused_ && !visible_.empty(); }, [this] { SelectAll(); }},
+            [this] { return !focused_ && !Rows().empty(); }, [this] { SelectAll(); }},
         {"folder.new", L"新建文件夹", 0xE710, shortcut::Ctrl | shortcut::Shift | 'N',
             [this] { return CanOperate() && focused_ != &rename_; },
             [this] {
@@ -975,7 +953,7 @@ void FileView::ConfirmDelete() {
         request.names.reserve(rows.size());
         const auto types = RowTypes(rows);
         for (int index : selection_) {
-            const auto& selected = visible_[index];
+            const auto& selected = Rows()[index];
             const auto it = types.find(selected->name);
             if (it == types.end() || it->second != selected->directory) return;
             request.names.push_back(selected->name);
@@ -1110,7 +1088,7 @@ void FileView::OperationFinished(const FileOperationResult& result) {
     if (navigating_) return;
     if (!request.names.empty() && !selection_.empty()) {
         std::unordered_set<std::wstring_view> affected(request.names.begin(), request.names.end());
-        std::erase_if(selection_, [&](int i) { return affected.contains(visible_[i]->name); });
+        std::erase_if(selection_, [&](int i) { return affected.contains(Rows()[i]->name); });
         if (!std::binary_search(selection_.begin(), selection_.end(), focusIndex_))
             focusIndex_ = selection_.empty() ? -1 : selection_.front();
         rangeAnchor_ = focusIndex_;
@@ -1127,10 +1105,11 @@ void FileView::OperationFinished(const FileOperationResult& result) {
 void FileView::SelectResult() {
     // 监听快照和操作回执可能以任意顺序到达；用户已切换焦点时不抢回选择。
     if (followUp_ == FollowUp::None || selectName_.empty() || !current_->complete) return;
-    const auto found = std::find_if(visible_.begin(), visible_.end(),
+    const auto& rows = Rows();
+    const auto found = std::find_if(rows.begin(), rows.end(),
         [this](const Row& row) { return row->name == selectName_; });
-    if (found == visible_.end()) return;
-    SelectRow(static_cast<int>(found - visible_.begin()));
+    if (found == rows.end()) return;
+    SelectRow(static_cast<int>(found - rows.begin()));
     revealSelection_ = true;
     layoutDirty_ = true;
     if (followUp_ == FollowUp::Edit) BeginRename();
@@ -1166,7 +1145,7 @@ void FileView::SelectRow(int index, int modifiers) {
 
 void FileView::SelectAll() {
     followUp_ = FollowUp::None;
-    selection_.resize(visible_.size());
+    selection_.resize(Rows().size());
     std::iota(selection_.begin(), selection_.end(), 0);
     rangeAnchor_ = focusIndex_ = std::max(0, focusIndex_);
     SyncCheckAll();
@@ -1187,7 +1166,7 @@ void FileView::SyncCheckAll() {
 std::vector<Row> FileView::SelectedRows() const {
     std::vector<Row> rows;
     rows.reserve(selection_.size());
-    for (int index : selection_) rows.push_back(visible_[index]);
+    for (int index : selection_) rows.push_back(Rows()[index]);
     return rows;
 }
 
@@ -1322,12 +1301,11 @@ void FileView::SetClipboardHooks(ClipboardHooks hooks) {
 }
 
 Row FileView::Selected() const {
-    const int i = focusIndex_;
-    return i >= 0 && i < static_cast<int>(visible_.size()) ? visible_[i] : nullptr;
+    return VisibleRow(focusIndex_);
 }
 
 Row FileView::VisibleRow(int index) const {
-    return index >= 0 && index < static_cast<int>(visible_.size()) ? visible_[index] : nullptr;
+    return index >= 0 && index < VisibleRows() ? Rows()[index] : nullptr;
 }
 
 void FileView::SetFilter(std::wstring filter) {
@@ -1394,18 +1372,23 @@ void FileView::RebuildRows() {
     const auto selected = Selected();
     const auto anchor = VisibleRow(rangeAnchor_);
     const auto previous = SelectedRows();
-    visible_.clear();
+    visibleSnapshot_.reset();
+    projected_.clear();
     if (current_ && !current_->error) {
         const std::wstring_view query = filter_.Text();
-        if (query.empty() && display_.showHidden) {
-            visible_ = current_->rows;
+        const bool ordered = current_->sortedByName && sortColumn_ == SortColumn::Name && !descending_;
+        const bool all = query.empty() && display_.showHidden;
+        if (all && ordered) {
+            visibleSnapshot_ = current_;
+        } else if (all) {
+            projected_ = current_->rows;
         } else {
             for (const auto& row : current_->rows) {
                 if (!display_.showHidden && ((row->attributes & FILE_ATTRIBUTE_HIDDEN) ||
                     (AtRemote() && row->name.starts_with(L'.')))) continue;
                 if (query.empty() || ContainsInsensitive(row->name, query) ||
                     (AtComputer() && ContainsInsensitive(current_->drives.at(row->name).title, query)))
-                    visible_.push_back(row);
+                    projected_.push_back(row);
             }
         }
 
@@ -1423,8 +1406,7 @@ void FileView::RebuildRows() {
             const int order = CompareNames(a->name, b->name);
             return descending_ ? order == CSTR_GREATER_THAN : order == CSTR_LESS_THAN;
         };
-        if (!current_->sortedByName || sortColumn_ != SortColumn::Name || descending_)
-            std::stable_sort(visible_.begin(), visible_.end(), before);
+        if (!ordered) std::stable_sort(projected_.begin(), projected_.end(), before);
     }
 
     list_->SetItemCount((VisibleRows() + columns_ - 1) / columns_);
@@ -1434,8 +1416,8 @@ void FileView::RebuildRows() {
     if (!previous.empty()) {
         // 监听可能更新大小并改变排序；用名称和类型恢复选区，避免把操作套到原行号的新项目上。
         const auto names = RowTypes(previous);
-        for (int i = 0; i < static_cast<int>(visible_.size()); ++i) {
-            const auto& row = visible_[i];
+        for (int i = 0; i < VisibleRows(); ++i) {
+            const auto& row = Rows()[i];
             const auto it = names.find(row->name);
             if (it == names.end() || it->second != row->directory) continue;
             selection_.push_back(i);
@@ -1707,9 +1689,9 @@ bool FileView::IsVisible(const Control* control) const {
     if (control == &crumbs_) return focused_ != &address_;
     if (control == &retry_) return current_ && current_->complete && current_->error;
     if (control == &clearFilter_)
-        return current_ && current_->complete && !current_->error && visible_.empty() && !filter_.Text().empty();
+        return current_ && current_->complete && !current_->error && Rows().empty() && !filter_.Text().empty();
     if (control == &emptyAction_)
-        return current_ && current_->complete && !current_->error && visible_.empty() && filter_.Text().empty();
+        return current_ && current_->complete && !current_->error && Rows().empty() && filter_.Text().empty();
     if (control == &rename_) return focused_ == &rename_;
     if (control == &checkAll_) return viewMode_ == ViewMode::Details;
     if (IsSortControl(control)) return viewMode_ == ViewMode::Details && control->Bounds().w > 0;
@@ -1782,7 +1764,7 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl, Rect dirty) {
         auto& checkbox = selected ? checkedRow_ : uncheckedRow_;
         checkbox.Arrange(check);
         checkbox.Paint(renderer, dl, checkbox.Style());
-        const auto& row = *visible_[i];
+        const auto& row = *Rows()[i];
         const GitStatus git = current_ && !computer
             ? GitStatusForPath((std::filesystem::path(current_->path) / row.name).wstring())
             : GitStatus::None;
@@ -1803,11 +1785,7 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl, Rect dirty) {
         if (computer) {
             const auto& drive = current_->drives.at(row.name);
             const auto meter = [&](Rect track) {
-                if (!row.size || track.w <= 0) return;
-                const float free = std::min(1.f, static_cast<float>(drive.freeBytes) / row.size);
-                dl.FillRound(track, 2, secondary.WithAlpha(.18f));
-                track.w *= 1.f - free;
-                if (track.w > 0) dl.FillRound(track, 2, free < .1f ? Color::Hex(0xFFE04B46) : accent);
+                DrawDriveUsage(dl, track, DriveUsage(drive, row.size), secondary, accent);
             };
             if (grid) {
                 meter({box.x + 20, box.B() - lineHeight - 13, box.w - 40, 3});
@@ -2010,7 +1988,7 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
             detailText = L"正在读取目录内容，请稍候。";
         } else if (!current_->complete) {
             titleText = L"正在读取…";
-            detailText = visible_.empty() ? L"正在准备文件列表，请稍候。" : L"已显示部分结果，仍在读取目录。";
+            detailText = Rows().empty() ? L"正在准备文件列表，请稍候。" : L"已显示部分结果，仍在读取目录。";
         } else if (error) {
             titleText = L"无法读取此位置";
             detailText = ReadFailure(*current_);
@@ -2238,7 +2216,7 @@ void FileView::Press(Point p, bool doubleClick, int modifiers) {
             scroll_.ScrollTo(scroll_.Offset());
             return;
         }
-        if (!doubleClick && !navigating_ && !visible_.empty()) {
+        if (!doubleClick && !navigating_ && !Rows().empty()) {
             scroll_.ScrollTo(scroll_.Offset());
             const int index = ItemAt(p);
             const bool selected = CanOperate() && std::binary_search(selection_.begin(), selection_.end(), index);

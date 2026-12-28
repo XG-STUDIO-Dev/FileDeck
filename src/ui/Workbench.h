@@ -10,6 +10,7 @@
 #include <xgui/components/Input.h>
 #include <xgui/components/Menu.h>
 #include <xgui/components/MenuBar.h>
+#include <xgui/components/ScrollView.h>
 
 #include <array>
 #include <functional>
@@ -46,6 +47,7 @@ public:
     void OpenFolders(std::wstring initial, std::function<void(std::wstring)> openRight);
     void ShowPane(Snapshot snapshot, bool right);
     void Show(Snapshot snapshot);
+    void SetDrives(Snapshot snapshot);
     void SaveLayout() const;
     void ToggleSplit();
     bool Split() const { return otherFile_ != nullptr; }
@@ -186,6 +188,7 @@ private:
         std::wstring root;
         bool repo = false;
         std::wstring branch;
+        size_t changeCount = 0;
         std::vector<std::pair<std::wstring, std::wstring>> changes;
         std::vector<std::wstring> commits;
         GitStatusMap statuses;
@@ -197,31 +200,39 @@ private:
         uint64_t generation = 0;
         GitInfo info;
     };
+    struct QuickFolder {
+        std::wstring path;
+        const wchar_t* name;
+        unsigned glyph;
+    };
     struct PanelRow {
-        enum Type { Action, Path, Favorite, FavAdd, Info, Close, RemoteNew, RemoteRetry, RemoteConn } type = Info;
+        enum Type { Header, Action, Path, Drive, Favorite, Info, Close, RemoteNew, RemoteRetry, RemoteConn,
+                    Branch, Change, Commit } type = Info;
         xgui::Rect rect;
+        float used = -1;
+        const xgui::ScrollView* scroll = nullptr;
         std::wstring text;
         std::wstring trailing;
+        std::wstring detail;
         std::string id;
         std::wstring path;
         unsigned glyph = 0;
         int index = -1;
         bool enabled = true;
-        bool accent = false;
         bool strong = false;
+        bool collapsed = false;
         GitStatus git = GitStatus::None;
         std::wstring Key() const;
-    };
-    struct PanelSection {
-        xgui::Rect header;
-        std::string panel;
-        std::wstring title;
+        xgui::Rect Bounds() const;
+        xgui::Rect VisibleRect() const;
+        xgui::Rect CloseRect() const;
+        bool Clickable() const { return enabled && type != Info && type != Change && type != Commit && type != Branch; }
     };
 
+    void LoadQuickFolders();
     void Layout(xgui::Renderer& renderer);
     void BuildPanels();
     void Paint(xgui::Renderer& renderer, xgui::Rect dirty);
-    void PaintSectionTitle(xgui::Renderer& renderer, const PanelSection& section);
     void PaintRow(xgui::Renderer& renderer, const PanelRow& row);
     void PaintCaption(xgui::Renderer& renderer);
     void PaintTopBar(xgui::Renderer& renderer);
@@ -244,7 +255,7 @@ private:
     void QueryGit(const std::wstring& path);
     void ApplyGitToViews();
     GitStatus GitStatusForPath(const std::wstring& path) const;
-    void ActivateRow(const PanelRow& row, float pointX);
+    void ActivateRow(const PanelRow& row, bool close);
     void RemoveFavorite(int index);
     bool AddFavoriteCurrent();
     void RestorePanels();
@@ -337,8 +348,8 @@ private:
     float dragStartX_ = 0.f, dragStartY_ = 0.f, dragStartSize_ = 0.f;
     int dragKind_ = 0;
 
+    xgui::ScrollView leftScroll_, rightScroll_;
     std::vector<PanelRow> rows_;
-    std::vector<PanelSection> sections_;
     std::wstring hotKey_;
     HoverFade<std::wstring> panelHover_;
     xgui::Rect hotRowRect_, panelHoverDamage_;
@@ -348,7 +359,7 @@ private:
     xgui::Control* keyboardFocus_ = nullptr;
     bool pressedRow_ = false;
     PanelRow pressedRowData_;
-    xgui::Point pressedRowPoint_{};
+    bool pressedRowClose_ = false;
     bool viewPressed_ = false;
     xgui::Rect dropHighlight_;
     std::wstring dropHint_, dropDirectory_;
@@ -383,11 +394,11 @@ private:
         FileView::ViewMode defaultView = FileView::ViewMode::Details;
     } settings_;
     bool systemDark_ = false;
-    std::map<std::string, bool> panels_;
+    std::map<std::string, bool> panels_, collapsed_;
     std::vector<std::wstring> favorites_;
     std::vector<std::wstring> tabs_;
-    std::vector<std::pair<std::wstring, std::wstring>> quick_;
-    std::vector<std::pair<std::wstring, std::wstring>> drives_;
+    std::vector<QuickFolder> quick_;
+    Snapshot drives_;
     std::wstring lastPath_;
 
     std::wstring tooltipKey_;

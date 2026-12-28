@@ -32,6 +32,7 @@ constexpr UINT menuReady = WM_APP + 3;
 constexpr UINT iconsReady = WM_APP + 4;
 constexpr UINT terminalReady = WM_APP + 5;
 constexpr UINT remoteReady = WM_APP + 6;
+constexpr UINT drivesReady = WM_APP + 7;
 
 struct RemoteTarget {
     uint32_t connId = 0;
@@ -75,6 +76,7 @@ public:
     explicit Window(HWND hwnd)
         : hwnd_(hwnd), directory_([hwnd] { PostMessageW(hwnd, listingReady, 0, 0); }),
           rightDirectory_([hwnd] { PostMessageW(hwnd, listingReady, 1, 0); }),
+          drives_([hwnd] { PostMessageW(hwnd, drivesReady, 0, 0); }),
           operations_([hwnd] { PostMessageW(hwnd, operationReady, 0, 0); }, hwnd),
           shellMenu_(hwnd, menuReady),
           icons_([hwnd] { PostMessageW(hwnd, iconsReady, 0, 0); }),
@@ -131,6 +133,7 @@ public:
         auto args = CommandLineToArgvW(GetCommandLineW(), &argc);
         view_.OpenFolders(args && argc > 1 ? args[1] : L"",
                           [this](std::wstring path) { OpenPane(true, std::move(path)); });
+        drives_.Open(filedeck::kComputerPath);
         LocalFree(args);
         auto target = filedeck::CreateFileDropTarget(hwnd_, view_, *renderer_);
         dropRegistered_ = target && SUCCEEDED(RegisterDragDrop(hwnd_, target.Get()));
@@ -183,6 +186,15 @@ public:
             Animate();
             return 0;
         }
+        case WM_DEVICECHANGE:
+            drives_.Open(filedeck::kComputerPath);
+            break;
+        case drivesReady:
+            if (auto snapshot = drives_.Take()) {
+                view_.SetDrives(std::move(snapshot));
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
         case listingReady:
             if (auto snapshot = (wp ? rightDirectory_ : directory_).Take()) {
                 view_.ShowPane(std::move(snapshot), wp != 0);
@@ -493,7 +505,7 @@ private:
     }
 
     HWND hwnd_;
-    filedeck::LocalDirectory directory_, rightDirectory_;
+    filedeck::LocalDirectory directory_, rightDirectory_, drives_;
     filedeck::FileOperationQueue operations_;
     filedeck::ShellMenu shellMenu_;
     filedeck::ShellIcons icons_;

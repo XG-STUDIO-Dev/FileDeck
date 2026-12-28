@@ -1,4 +1,5 @@
 #include "ui/Workbench.h"
+#include "ui/DriveDisplay.h"
 #include "ui/LogoBitmap.h"
 
 #include <xgui/packs/Fluent2.h>
@@ -24,8 +25,11 @@ namespace {
 using namespace xgui;
 
 constexpr float kSideBand = 6.f;
-constexpr float kRowH = 25.f;
-constexpr float kSectionH = 28.f;
+constexpr float kRowH = 30.f;
+constexpr float kSectionH = 32.f;
+constexpr float kSectionPadding = 4.f;
+constexpr float kSectionGap = 8.f + 2 * kSectionPadding;
+constexpr float kPanelInset = 10.f;
 constexpr float kCaptionH = 30.f;
 constexpr float kTabBarH = 36.f;
 constexpr float kTabInset = 4.f;
@@ -64,6 +68,17 @@ std::wstring FolderTabTitle(const std::wstring& path) {
     while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
     const std::wstring leaf = std::filesystem::path(p).filename().wstring();
     return leaf.empty() ? p : leaf;
+}
+
+uint32_t FitTitle(Renderer& renderer, const std::wstring& title, const TextSpec& spec, float width) {
+    const auto id = renderer.AddText(title, spec);
+    if (renderer.TextBounds(id).w <= width) return id;
+    // UI Pro 的字形渲染器跳过 DirectWrite 内联对象，省略号需作为普通文本绘制。
+    const float limit = std::max(0.f, width - renderer.TextBounds(renderer.AddText(L"…", spec)).w);
+    int cut = renderer.TextIndexAt(id, limit);
+    if (cut > 0 && renderer.TextCaretX(id, cut) > limit) --cut;
+    if (cut > 0 && IS_HIGH_SURROGATE(title[cut - 1])) --cut;
+    return renderer.AddText(title.substr(0, cut) + L'…', spec, width);
 }
 
 std::string Utf8(const std::wstring& text) {
@@ -165,33 +180,11 @@ std::vector<std::wstring> SplitLines(const std::wstring& text) {
     return lines;
 }
 
-void LoadQuickFolders(std::vector<std::pair<std::wstring, std::wstring>>& out) {
-    struct Known { KNOWNFOLDERID id; const wchar_t* name; };
-    const Known known[] = {
-        {FOLDERID_Desktop, L"桌面"}, {FOLDERID_Downloads, L"下载"}, {FOLDERID_Documents, L"文档"},
-        {FOLDERID_Pictures, L"图片"}, {FOLDERID_Music, L"音乐"}, {FOLDERID_Videos, L"视频"},
-    };
-    for (const auto& entry : known) {
-        PWSTR path = nullptr;
-        if (FAILED(SHGetKnownFolderPath(entry.id, KF_FLAG_DONT_VERIFY, nullptr, &path)) || !path) continue;
-        std::wstring value = path;
-        CoTaskMemFree(path);
-        if (GetFileAttributesW(value.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
-        out.emplace_back(std::move(value), entry.name);
-    }
-}
-
-void LoadDrives(std::vector<std::pair<std::wstring, std::wstring>>& out) {
-    const DWORD mask = GetLogicalDrives();
-    for (int i = 0; i < 26; ++i) {
-        if (!(mask & (1u << i))) continue;
-        const wchar_t letter = static_cast<wchar_t>(L'A' + i);
-        const wchar_t root[4] = {letter, L':', L'\\', 0};
-        const UINT type = GetDriveTypeW(root);
-        if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE && type != DRIVE_REMOTE) continue;
-        const wchar_t* kind = type == DRIVE_REMOVABLE ? L"可移动磁盘" : type == DRIVE_REMOTE ? L"网络驱动器" : L"本地磁盘";
-        out.emplace_back(root, std::wstring(kind) + L" (" + letter + L":)");
-    }
+void DrawFolder(DrawList& draw, float x, float cy, bool dark) {
+    const auto back = Color::Hex(dark ? 0xFFE8A139 : 0xFFC17B12);
+    draw.FillRect({x, cy - 6, 6, 3}, back);
+    draw.FillRect({x, cy - 4, 14, 10}, back);
+    draw.FillRect({x, cy - 2, 14, 8}, Color::Hex(dark ? 0xFFFFD36F : 0xFFF1AC2E));
 }
 
 std::wstring Trim(const std::wstring& text) {
@@ -219,6 +212,23 @@ Color GitStatusColor(GitStatus status, bool dark, const Color& fallback) {
     }
 }
 
+}
+
+void Workbench::LoadQuickFolders() {
+    struct Known { KNOWNFOLDERID id; const wchar_t* name; unsigned glyph; };
+    const Known known[] = {
+        {FOLDERID_Desktop, L"桌面", 0xE7F4}, {FOLDERID_Downloads, L"下载", 0xE896},
+        {FOLDERID_Documents, L"文档", 0xE8A5}, {FOLDERID_Pictures, L"图片", 0xEB9F},
+        {FOLDERID_Music, L"音乐", 0xE8D6}, {FOLDERID_Videos, L"视频", 0xE714},
+    };
+    for (const auto& entry : known) {
+        PWSTR path = nullptr;
+        if (FAILED(SHGetKnownFolderPath(entry.id, KF_FLAG_DONT_VERIFY, nullptr, &path)) || !path) continue;
+        std::wstring value = path;
+        CoTaskMemFree(path);
+        if (GetFileAttributesW(value.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        quick_.push_back({std::move(value), entry.name, entry.glyph});
+    }
 }
 
 struct Workbench::TabStrip {
@@ -314,6 +324,10 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
     controls_.insert(controls_.end(), settingsControls_.begin(), settingsControls_.end());
     topButtons_ = {&paletteButton_, &moreButton_, &btnNew_, &btnRefresh_, &btnRename_, &btnDelete_, &btnSplit_};
     for (auto* control : controls_) control->AttachTheme(&theme_);
+    for (auto* scroll : {&leftScroll_, &rightScroll_}) {
+        scroll->AttachTheme(&theme_);
+        scroll->SetCard(false);
+    }
     paletteButton_.SetVariant("secondary");
     paletteButton_.SetOnPress([this] { OpenPalette(); });
     moreButton_.SetText(L"更多操作");
@@ -399,8 +413,7 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
     settingsMarquee_.SetOnChange([this](bool enabled) { SetMarqueeSelection(enabled); });
     UpdateSettingsControls();
     ApplyAnimations();
-    LoadQuickFolders(quick_);
-    LoadDrives(drives_);
+    LoadQuickFolders();
     LoadLayout();
     SetDark(settings_.theme == ThemePreference::Dark);
 }
@@ -424,6 +437,7 @@ void Workbench::SetDark(bool dark) {
     for (auto& tab : fileTabs_) tab->view->SetDark(dark);
     for (auto& tab : termTabs_) tab->term->SetDark(dark);
     for (auto* control : controls_) control->InvalidateStyle();
+    for (auto* scroll : {&leftScroll_, &rightScroll_}) scroll->InvalidateStyle();
     if (themeNotify_) themeNotify_(dark_);
     layoutDirty_ = true;
 }
@@ -783,7 +797,14 @@ void Workbench::ShowPane(Snapshot snapshot, bool right) {
     if (snapshot && tab && providerTab_[right] == tab->id) ShowTab(*tab, std::move(snapshot));
 }
 
+void Workbench::SetDrives(Snapshot snapshot) {
+    if (!snapshot || snapshot->path != kComputerPath || !snapshot->complete) return;
+    drives_ = std::move(snapshot);
+    layoutDirty_ = true;
+}
+
 void Workbench::ShowTab(FileTab& tab, Snapshot snapshot) {
+    if (snapshot->path == kComputerPath) SetDrives(snapshot);
     tab.view->Show(snapshot);
     tab.requested = snapshot->path;
     tab.refreshOnActivate = false;
@@ -814,6 +835,9 @@ void Workbench::RestorePanels() {
     for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.tabs", "panel.quick",
                            "panel.favorites", "panel.pc", "panel.network", "panel.terminal"})
         panels_[id] = true;
+    collapsed_.clear();
+    leftScroll_.ScrollTo(0);
+    rightScroll_.ScrollTo(0);
     termFocused_ = false;
     ActiveTerm().SetFocused(false);
     SaveLayout();
@@ -888,6 +912,7 @@ void Workbench::QueryGit(const std::wstring& path) {
                     if (next == parent || next.empty()) break;
                     parent = next;
                 }
+                ++info.changeCount;
                 if (info.changes.size() < 8)
                     info.changes.emplace_back(std::move(code), std::move(displayPath));
             }
@@ -1013,8 +1038,9 @@ void Workbench::LoadLayout() {
     if (const auto value = number(L"right")) rightW_ = std::clamp(*value, 170.f, 460.f);
     if (const auto value = number(L"bottom")) bottomH_ = std::clamp(*value, 90.f, 400.f);
     if (const auto value = number(L"splitRatio")) splitRatio_ = std::clamp(*value, .2f, .8f);
-    const auto panels = text.find(L"\"panels\"");
-    if (panels != std::wstring::npos) {
+    auto readFlags = [&](const wchar_t* key, auto& flags) {
+        const auto panels = text.find(key);
+        if (panels == std::wstring::npos) return;
         const auto open = text.find(L'{', panels);
         const auto close = text.find(L'}', open == std::wstring::npos ? panels : open);
         if (open != std::wstring::npos && close != std::wstring::npos) {
@@ -1028,12 +1054,14 @@ void Workbench::LoadLayout() {
                 if (colon == std::wstring::npos) break;
                 size_t value = colon + 1;
                 while (value < body.size() && (body[value] == L' ' || body[value] == L'\t')) ++value;
-                if (body.compare(value, 4, L"true") == 0) panels_[id] = true;
-                else if (body.compare(value, 5, L"false") == 0) panels_[id] = false;
+                if (body.compare(value, 4, L"true") == 0) flags[id] = true;
+                else if (body.compare(value, 5, L"false") == 0) flags[id] = false;
                 pos = value;
             }
         }
-    }
+    };
+    readFlags(L"\"panels\"", panels_);
+    readFlags(L"\"collapsed\"", collapsed_);
     const auto favorites = text.find(L"\"favorites\"");
     if (favorites != std::wstring::npos) {
         const auto open = text.find(L'[', favorites);
@@ -1124,13 +1152,18 @@ void Workbench::SaveLayout() const {
     text += L"  \"left\": " + std::to_wstring(leftW_) + L",\n";
     text += L"  \"right\": " + std::to_wstring(rightW_) + L",\n";
     text += L"  \"bottom\": " + std::to_wstring(bottomH_) + L",\n";
-    text += L"  \"panels\": {\n";
-    size_t index = 0;
-    for (const auto& [id, visible] : panels_) {
-        text += L"    \"" + Wide(id) + L"\": " + (visible ? L"true" : L"false");
-        text += ++index < panels_.size() ? L",\n" : L"\n";
-    }
-    text += L"  },\n  \"favorites\": [";
+    auto writeFlags = [&](const wchar_t* key, const auto& flags) {
+        text += L"  \"" + std::wstring(key) + L"\": {\n";
+        size_t index = 0;
+        for (const auto& [id, value] : flags) {
+            text += L"    \"" + Wide(id) + L"\": " + (value ? L"true" : L"false");
+            text += ++index < flags.size() ? L",\n" : L"\n";
+        }
+        text += L"  },\n";
+    };
+    writeFlags(L"panels", panels_);
+    writeFlags(L"collapsed", collapsed_);
+    text += L"  \"favorites\": [";
     for (size_t i = 0; i < favorites_.size(); ++i) {
         std::wstring escaped;
         for (const wchar_t ch : favorites_[i]) {
@@ -1515,229 +1548,157 @@ void Workbench::Layout(Renderer& renderer) {
 
 void Workbench::BuildPanels() {
     rows_.clear();
-    sections_.clear();
     remoteRetryRect_ = {};
-    auto addSection = [&](float& y, float x, float w, float bottom, std::string panel, std::wstring title, bool closable) {
-        if (y + kSectionH > bottom) return false;
-        PanelSection section;
-        section.panel = std::move(panel);
-        section.title = std::move(title);
-        section.header = {x, y, w, kSectionH};
-        if (closable) {
-            PanelRow close;
-            close.type = PanelRow::Close;
-            close.rect = {x + w - 22, y + 3, 22, 22};
-            close.id = section.panel;
-            rows_.push_back(close);
+    leftScroll_.Arrange(leftRect_);
+    rightScroll_.Arrange(rightRect_);
+    ScrollView* side = &leftScroll_;
+    float y = leftRect_.y + kPanelInset;
+    auto add = [&](PanelRow::Type type, std::wstring text, unsigned glyph = 0, float height = kRowH) -> PanelRow& {
+        auto& row = rows_.emplace_back();
+        const auto box = side->Bounds();
+        row.scroll = side;
+        row.type = type;
+        row.text = std::move(text);
+        row.glyph = glyph;
+        row.rect = {box.x + kPanelInset, y, box.w - 2 * kPanelInset, height};
+        y += row.rect.h;
+        return row;
+    };
+    auto section = [&](const char* id, const wchar_t* title, size_t count = 0) {
+        if (y > side->Bounds().y + kPanelInset) y += kSectionGap;
+        auto& row = add(PanelRow::Header, title, 0, kSectionH);
+        row.id = id;
+        if (count) row.trailing = std::to_wstring(count);
+        row.collapsed = collapsed_.contains(id) && collapsed_.at(id);
+        return !row.collapsed;
+    };
+    auto command = [&](const char* id) {
+        const auto& action = ActiveView().Command(id);
+        auto& row = add(PanelRow::Action, action.title, action.glyph);
+        row.id = id;
+        row.trailing = ShortcutLabel(action.key);
+        row.enabled = action.enabled();
+    };
+    auto connections = [&](bool network) {
+        auto& create = add(PanelRow::RemoteNew, network ? L"添加网络位置" : L"新建 SFTP 连接", 0xE710);
+        create.enabled = static_cast<bool>(remoteConnect_);
+        for (const auto& conn : remoteConns_) {
+            auto& row = add(PanelRow::RemoteConn, conn.host.empty() ? conn.target : conn.host,
+                            0xE968, conn.host.empty() ? kRowH : 44.f);
+            row.index = static_cast<int>(conn.id);
+            row.path = L"sftp://" + std::to_wstring(conn.id) + L"/";
+            row.strong = lastPath_.starts_with(row.path);
+            if (!conn.host.empty()) {
+                row.trailing = conn.user + L"  ·  " + std::to_wstring(conn.port);
+                row.detail = conn.target.empty() ? conn.user + L"@" + conn.host + L":" + std::to_wstring(conn.port) : conn.target;
+            }
         }
-        sections_.push_back(std::move(section));
-        y += kSectionH;
-        return true;
     };
-    auto addRow = [&](float& y, float x, float w, float bottom, PanelRow row) {
-        if (y + kRowH > bottom) return false;
-        row.rect = {x, y, w, kRowH};
-        rows_.push_back(std::move(row));
-        y += kRowH;
-        return true;
-    };
-    auto gap = [&](float& y) { y += 6.f; };
 
     if (leftShown_) {
-        const float x = leftRect_.x + 6, w = leftRect_.w - 12, bottom = leftRect_.B();
-        float y = leftRect_.y + 4;
-        if (PanelVisible("panel.toolbox") && addSection(y, x, w, bottom, "panel.toolbox", L"工具箱", true)) {
+        if (PanelVisible("panel.toolbox") && section("panel.toolbox", L"工具箱")) {
             static const char* const ids[] = {"folder.new", "folder.refresh", "file.rename", "file.delete",
                                               "file.selectAll", "folder.filter", "folder.address", "pane.copy", "pane.move"};
             for (const char* id : ids) {
                 if (!Split() && std::string_view(id).starts_with("pane.")) continue;
-                const auto& action = ActiveView().Command(id);
-                PanelRow row;
-                row.type = PanelRow::Action;
-                row.id = id;
-                row.text = action.title;
-                row.glyph = action.glyph;
-                row.trailing = ShortcutLabel(action.key);
-                row.enabled = action.enabled();
-                if (!addRow(y, x, w, bottom, row)) break;
+                command(id);
             }
-            gap(y);
         }
-        if (PanelVisible("panel.remote") && addSection(y, x, w, bottom, "panel.remote", L"远程文件", true)) {
-            PanelRow add;
-            add.type = PanelRow::RemoteNew;
-            add.text = L"＋ 新建 SFTP 连接";
-            add.enabled = static_cast<bool>(remoteConnect_);
-            addRow(y, x, w, bottom, add);
-            auto addConnection = [&](const RemoteConnection& conn) {
-                PanelRow row;
-                row.type = PanelRow::RemoteConn;
-                row.index = static_cast<int>(conn.id);
-                row.path = L"sftp://" + std::to_wstring(conn.id) + L"/";
-                row.text = conn.target.empty() ? conn.user + L"@" + conn.host : conn.target;
-                row.trailing = L"×";
-                row.strong = lastPath_.starts_with(row.path);
-                addRow(y, x, w, bottom, row);
-            };
-            for (const auto& conn : remoteConns_) addConnection(conn);
-            if (!remotePending_.empty()) {
-                PanelRow row;
-                row.type = PanelRow::Info;
-                row.text = L"正在连接 " + remotePending_ + L"…";
-                addRow(y, x, w, bottom, row);
-            }
-            if (!remoteNotice_.empty()) {
-                PanelRow row;
-                row.type = PanelRow::Info;
-                row.text = remoteNotice_;
-                addRow(y, x, w, bottom, row);
-            }
+        if (PanelVisible("panel.remote") && section("panel.remote", L"远程文件", remoteConns_.size())) {
+            connections(false);
+            if (!remotePending_.empty()) add(PanelRow::Info, L"正在连接 " + remotePending_ + L"…", 0xE823);
+            if (!remoteNotice_.empty()) add(PanelRow::Info, remoteNotice_, 0xE946);
             if (!remoteFailureTarget_.empty()) {
-                PanelRow row;
-                row.type = PanelRow::RemoteRetry;
-                row.text = remoteFailureTarget_ + L" 连接失败：" + remoteFailureReason_;
-                row.trailing = L"重试";
-                row.accent = true;
-                const Rect retryRect{x, y, w, kRowH};
-                if (addRow(y, x, w, bottom, row)) remoteRetryRect_ = retryRect;
+                auto& row = add(PanelRow::RemoteRetry, remoteFailureTarget_, 0xE7BA, 44.f);
+                row.trailing = remoteFailureReason_.empty() ? L"连接失败" : remoteFailureReason_;
+                row.detail = row.text + L"  连接失败：" + row.trailing;
             }
-            if (remoteConns_.empty() && remotePending_.empty() && remoteNotice_.empty() &&
-                remoteFailureTarget_.empty()) {
-                PanelRow row;
-                row.type = PanelRow::Info;
-                row.text = L"尚未连接 SFTP";
-                addRow(y, x, w, bottom, row);
-            }
-            gap(y);
         }
         if (git_.repo && PanelVisible("panel.git")) {
-            if (addSection(y, x, w, bottom, "panel.git", L"Git 更改", false)) {
-                PanelRow branch;
-                branch.type = PanelRow::Info;
-                branch.accent = true;
-                branch.text = git_.branch.empty() ? L"(detached)" : git_.branch;
-                addRow(y, x, w, bottom, branch);
-                int count = 0;
-                for (const auto& change : git_.changes) {
-                    if (count++ >= 6) break;
-                    PanelRow row;
-                    row.type = PanelRow::Info;
-                    row.text = change.first + L"  " + change.second;
-                    if (!git_.root.empty()) {
-                        std::wstring path = change.second;
-                        if (const auto arrow = path.find(L" -> "); arrow != std::wstring::npos)
-                            path = path.substr(arrow + 4);
-                        row.git = GitStatusForPath((std::filesystem::path(git_.root) / path).wstring());
-                    }
-                    if (!addRow(y, x, w, bottom, row)) break;
+            if (section("panel.git", L"Git 更改", git_.changeCount)) {
+                add(PanelRow::Branch, git_.branch.empty() ? L"(detached)" : git_.branch);
+                for (const auto& [code, change] : git_.changes) {
+                    auto path = change;
+                    if (const auto arrow = path.find(L" -> "); arrow != std::wstring::npos)
+                        path.erase(0, arrow + 4);
+                    auto& row = add(PanelRow::Change, LeafName(path), 0, 26);
+                    row.detail = change;
+                    row.trailing = code;
+                    if (settings_.gitDecorations) row.git = GitStatusFromCode(code);
                 }
-                if (git_.changes.empty()) {
-                    PanelRow clean;
-                    clean.type = PanelRow::Info;
-                    clean.text = L"工作区干净";
-                    addRow(y, x, w, bottom, clean);
-                }
-                gap(y);
+                if (git_.changeCount > git_.changes.size())
+                    add(PanelRow::Info, L"另有 " + std::to_wstring(git_.changeCount - git_.changes.size()) + L" 项更改", 0xE712);
+                if (git_.changes.empty()) add(PanelRow::Info, L"工作区干净", 0xE73E);
             }
-            if (addSection(y, x, w, bottom, "panel.git", L"Git 提交", true)) {
-                for (size_t i = 0; i < git_.commits.size() && i < 5; ++i) {
-                    PanelRow row;
-                    row.type = PanelRow::Info;
-                    row.text = git_.commits[i];
-                    if (!addRow(y, x, w, bottom, row)) break;
+            if (section("panel.git.commits", L"Git 提交")) {
+                for (size_t i = 0; i < git_.commits.size(); ++i) {
+                    const auto& commit = git_.commits[i];
+                    const auto space = commit.find(L' ');
+                    auto& row = add(PanelRow::Commit, space == std::wstring::npos ? commit : commit.substr(space + 1), 0, 42);
+                    row.index = static_cast<int>(i);
+                    if (space != std::wstring::npos) row.trailing = commit.substr(0, space);
+                    row.detail = commit;
                 }
-                gap(y);
+                if (git_.commits.empty()) add(PanelRow::Info, L"暂无提交");
             }
         }
+        leftScroll_.SetContentHeight(y - leftRect_.y + kPanelInset);
+        for (const auto& row : rows_)
+            if (row.type == PanelRow::RemoteRetry) remoteRetryRect_ = row.VisibleRect();
     }
 
     if (rightShown_) {
-        const float x = rightRect_.x + 6, w = rightRect_.w - 12, bottom = rightRect_.B();
-        float y = rightRect_.y + 4;
-        if (PanelVisible("panel.tabs") && addSection(y, x, w, bottom, "panel.tabs", L"标签", true)) {
+        side = &rightScroll_;
+        y = rightRect_.y + kPanelInset;
+        auto place = [&](const std::wstring& path, const std::wstring& name, unsigned glyph) -> PanelRow& {
+            auto& row = add(PanelRow::Path, name, glyph);
+            row.path = path;
+            row.git = GitStatusForPath(path);
+            return row;
+        };
+        if (PanelVisible("panel.tabs") && section("panel.tabs", L"标签", tabs_.size())) {
             for (const auto& path : tabs_) {
-                PanelRow row;
-                row.type = PanelRow::Path;
-                row.path = path;
-                row.text = LeafName(path);
+                auto& row = place(path, FolderTabTitle(path), path.starts_with(L"sftp://") ? 0xE968 : 0xE8B7);
                 row.strong = path == lastPath_;
-                row.git = GitStatusForPath(path);
-                if (!addRow(y, x, w, bottom, row)) break;
             }
-            gap(y);
         }
-        if (PanelVisible("panel.quick") && addSection(y, x, w, bottom, "panel.quick", L"快速访问", true)) {
-            for (const auto& [path, name] : quick_) {
-                PanelRow row;
-                row.type = PanelRow::Path;
-                row.path = path;
-                row.text = name;
-                row.git = GitStatusForPath(path);
-                if (!addRow(y, x, w, bottom, row)) break;
-            }
-            gap(y);
+        if (PanelVisible("panel.quick") && section("panel.quick", L"快速访问")) {
+            for (const auto& folder : quick_) place(folder.path, folder.name, folder.glyph);
         }
-        if (PanelVisible("panel.favorites") && addSection(y, x, w, bottom, "panel.favorites", L"收藏夹", true)) {
-            PanelRow add;
-            add.type = PanelRow::FavAdd;
-            add.text = L"＋ 收藏当前文件夹";
-            add.enabled = !lastPath_.empty() && lastPath_ != kComputerPath;
-            addRow(y, x, w, bottom, add);
+        if (PanelVisible("panel.favorites") && section("panel.favorites", L"收藏夹", favorites_.size())) {
+            const auto key = PathCompareKey(lastPath_);
+            if (std::none_of(favorites_.begin(), favorites_.end(), [&](const auto& path) { return PathCompareKey(path) == key; }))
+                command("favorite.add");
             for (int i = 0; i < static_cast<int>(favorites_.size()); ++i) {
-                PanelRow row;
+                auto& row = place(favorites_[i], FolderTabTitle(favorites_[i]), 0xE735);
                 row.type = PanelRow::Favorite;
                 row.index = i;
-                row.path = favorites_[i];
-                row.text = LeafName(favorites_[i]);
-                if (!favorites_[i].starts_with(L"sftp://") &&
-                    GetFileAttributesW(favorites_[i].c_str()) == INVALID_FILE_ATTRIBUTES)
+                if (ActiveView().Current() && ActiveView().Current()->error && PathCompareKey(row.path) == key)
                     row.text += L"（路径不可用）";
-                row.trailing = L"×";
-                row.git = GitStatusForPath(row.path);
-                if (!addRow(y, x, w, bottom, row)) break;
             }
-            gap(y);
         }
-        if (PanelVisible("panel.pc") && addSection(y, x, w, bottom, "panel.pc", L"此电脑", true)) {
-            for (const auto& [path, name] : drives_) {
-                PanelRow row;
-                row.type = PanelRow::Path;
-                row.path = path;
-                row.text = name;
-                if (!addRow(y, x, w, bottom, row)) break;
+        if (PanelVisible("panel.pc") && section("panel.pc", L"此电脑", drives_ ? drives_->rows.size() : 0)) {
+            if (!drives_) add(PanelRow::Info, L"正在读取磁盘…", 0xE823);
+            else if (drives_->rows.empty()) add(PanelRow::Info, drives_->error ? L"无法读取磁盘" : L"暂无驱动器", 0xE946);
+            else for (const auto& entry : drives_->rows) {
+                const auto& drive = drives_->drives.at(entry->name);
+                auto& row = add(PanelRow::Drive, drive.title, drive.state == DriveInfo::State::Network ? 0xE968 : 0xEDA2,
+                                entry->size ? 38.f : kRowH);
+                row.path = entry->name;
+                row.used = DriveUsage(drive, entry->size);
+                row.detail = DriveSpace(drive, entry->size);
+                if (entry->size) row.trailing = SizeLabel(drive.freeBytes) + L" 可用";
             }
-            gap(y);
         }
-        if (PanelVisible("panel.network") && addSection(y, x, w, bottom, "panel.network", L"网络位置", true)) {
-            PanelRow add;
-            add.type = PanelRow::RemoteNew;
-            add.text = L"＋ 新建 SFTP 连接";
-            add.enabled = static_cast<bool>(remoteConnect_);
-            addRow(y, x, w, bottom, add);
-            for (const auto& conn : remoteConns_) {
-                PanelRow row;
-                row.type = PanelRow::RemoteConn;
-                row.index = static_cast<int>(conn.id);
-                row.path = L"sftp://" + std::to_wstring(conn.id) + L"/";
-                row.text = L"SFTP · " + (conn.target.empty() ? conn.user + L"@" + conn.host : conn.target);
-                row.trailing = L"×";
-                row.strong = lastPath_.starts_with(row.path);
-                if (!addRow(y, x, w, bottom, row)) break;
-            }
-            if (remoteConns_.empty()) {
-                PanelRow row;
-                row.type = PanelRow::Info;
-                row.text = L"暂无网络位置";
-                addRow(y, x, w, bottom, row);
-            }
-            gap(y);
-        }
+        if (PanelVisible("panel.network") && section("panel.network", L"网络位置", remoteConns_.size())) connections(true);
+        rightScroll_.SetContentHeight(y - rightRect_.y + kPanelInset);
     }
 
     if (bottomShown_) {
-        const float x = bottomRect_.x + 10, w = bottomRect_.w - 20, bottom = bottomRect_.B();
-        float y = termTabBarRect_.CY() + (kTabInset - kSectionH) * .5f;
-        addSection(y, x, w, bottom, "panel.terminal", L"终端", true);
+        auto& row = rows_.emplace_back();
+        row.type = PanelRow::Close;
+        row.id = "panel.terminal";
+        row.rect = {bottomRect_.R() - 32, termTabBarRect_.CY() + kTabInset * .5f - 11, 22, 22};
     }
 }
 
@@ -1758,6 +1719,8 @@ xgui::Control* Workbench::HitControl(xgui::Point point) {
     if (allPanelsClosed_ && restorePanelsButton_.Bounds().Contains(point) &&
         restorePanelsButton_.AcceptsPointer())
         return &restorePanelsButton_;
+    if (leftRect_.Contains(point)) return &leftScroll_;
+    if (rightRect_.Contains(point)) return &rightScroll_;
     if (OtherAt(point)) return otherFile_->view->HitTest(point);
     if (viewFrame_.Contains(point) || topRect_.Contains(point)) return ActiveView().HitTest(point);
     return nullptr;
@@ -1765,7 +1728,28 @@ xgui::Control* Workbench::HitControl(xgui::Point point) {
 
 std::wstring Workbench::PanelRow::Key() const {
     return std::to_wstring(type) + L"|" + Wide(id) + L"|" + path + L"|" +
-           std::to_wstring(index) + L"|" + std::to_wstring(static_cast<int>(rect.y));
+           std::to_wstring(index) + L"|" + std::to_wstring(static_cast<int>(rect.x)) + L"|" +
+           std::to_wstring(static_cast<int>(rect.y));
+}
+
+Rect Workbench::PanelRow::Bounds() const {
+    Rect r = rect;
+    if (scroll) {
+        r.y -= std::round(scroll->Offset());
+        if (scroll->MaxOffset() > 0) r.w -= 6;
+    }
+    return r;
+}
+
+Rect Workbench::PanelRow::VisibleRect() const {
+    return scroll ? Bounds().Intersect(scroll->Bounds()) : rect;
+}
+
+Rect Workbench::PanelRow::CloseRect() const {
+    if (type == Close) return rect;
+    if (type != Header && type != Favorite && type != RemoteConn) return {};
+    const auto r = Bounds();
+    return {r.R() - 26, r.CY() - 12, 24, 24};
 }
 
 void Workbench::SetPanelHover(const PanelRow* row, int split) {
@@ -1773,7 +1757,7 @@ void Workbench::SetPanelHover(const PanelRow* row, int split) {
     if (key != hotKey_) {
         panelHover_.Change(hotKey_, key, settings_.animations);
         hotKey_ = std::move(key);
-        const auto next = row ? row->rect : Rect{};
+        const auto next = row ? row->VisibleRect() : Rect{};
         panelHoverDamage_ = hotRowRect_.Union(next);
         hotRowRect_ = next;
         layoutDirty_ = true;
@@ -1785,10 +1769,8 @@ void Workbench::SetPanelHover(const PanelRow* row, int split) {
 }
 
 const Workbench::PanelRow* Workbench::HitRow(xgui::Point point) const {
-    for (const auto& row : rows_) {
-        if (row.type == PanelRow::Info) continue;
-        if (row.rect.Contains(point)) return &row;
-    }
+    for (const auto& row : rows_)
+        if (row.VisibleRect().Contains(point)) return &row;
     return nullptr;
 }
 
@@ -1800,21 +1782,26 @@ int Workbench::HitSplitter(xgui::Point point) const {
     return 0;
 }
 
-void Workbench::ActivateRow(const PanelRow& row, float pointX) {
+void Workbench::ActivateRow(const PanelRow& row, bool close) {
     switch (row.type) {
+    case PanelRow::Header:
+        if (close) TogglePanel(row.id == "panel.git.commits" ? "panel.git" : row.id);
+        else {
+            collapsed_[row.id] = !row.collapsed;
+            SaveLayout();
+        }
+        break;
     case PanelRow::Action:
         ActiveView().Invoke(row.id);
         layoutDirty_ = true;
         break;
     case PanelRow::Path:
+    case PanelRow::Drive:
         ActiveView().OpenFolder(row.path);
         break;
     case PanelRow::Favorite:
-        if (pointX >= row.rect.R() - 24) RemoveFavorite(row.index);
+        if (close) RemoveFavorite(row.index);
         else ActiveView().OpenFolder(row.path);
-        break;
-    case PanelRow::FavAdd:
-        AddFavoriteCurrent();
         break;
     case PanelRow::RemoteNew:
         OpenRemoteDialog();
@@ -1823,7 +1810,7 @@ void Workbench::ActivateRow(const PanelRow& row, float pointX) {
         OpenRemoteDialog(remoteFailureTarget_);
         break;
     case PanelRow::RemoteConn:
-        if (pointX >= row.rect.R() - 24) {
+        if (close) {
             if (remoteDisconnect_) remoteDisconnect_(static_cast<uint32_t>(row.index));
         } else {
             ActiveView().OpenFolder(row.path);
@@ -2239,6 +2226,10 @@ void Workbench::Move(xgui::Point point) {
         if (paletteInputRect_.Contains(point)) paletteInput_.OnPointerMove(point);
         return;
     }
+    for (auto* scroll : {&leftScroll_, &rightScroll_}) {
+        if (scroll->Bounds().Contains(point)) scroll->OnPointerMove(point);
+        else scroll->OnPointerLeave();
+    }
     if (otherFile_) otherFile_->view->Move(OtherAt(point) ? point : Point{-1, -1});
     if (fileTabBarRect_.Contains(point) || termTabBarRect_.Contains(point)) {
         ActiveView().Move({-1, -1});
@@ -2304,16 +2295,21 @@ void Workbench::Move(xgui::Point point) {
     const int split = HitSplitter(point);
     SetPanelHover(row, split);
     if (row) {
-        std::wstring text = row->text;
-        if (row->type == PanelRow::Close)
-            text = std::wstring(L"关闭") + (row->id == "panel.terminal" ? L"终端" : L"面板");
-        else if (row->type == PanelRow::Favorite) text = row->path;
-        else if (row->type == PanelRow::Path) text = row->path;
-        else if (row->type == PanelRow::FavAdd) text = L"将当前文件夹添加到收藏夹";
+        const bool close = row->CloseRect().Contains(point);
+        std::wstring text = row->detail.empty() ? row->text : row->detail;
+        if (row->type == PanelRow::Close) text = L"关闭终端";
+        else if (row->type == PanelRow::Header) {
+            if (close) text = row->id.starts_with("panel.git") ? L"关闭 Git 更改与提交" : L"关闭" + row->text;
+            else text = (row->collapsed ? L"展开" : L"折叠") + row->text;
+        } else if (row->type == PanelRow::Action && !row->trailing.empty()) text += L"　" + row->trailing;
+        else if (row->type == PanelRow::Favorite && close) text = L"取消收藏";
+        else if (row->type == PanelRow::RemoteConn && close) text = L"断开连接";
+        else if (row->type == PanelRow::Path || row->type == PanelRow::Favorite || row->type == PanelRow::Drive) text = row->path;
         else if (row->type == PanelRow::RemoteNew) text = L"新建 SFTP 连接";
-        else if (row->type == PanelRow::RemoteRetry) text = row->text + L"；点击重新连接";
-        UpdateTooltip(L"panel-row-" + hotKey_, row->rect, std::move(text), row->rect.x < bounds_.w * .5f ? 2 : 3);
-    } else if (!split) {
+        else if (row->type == PanelRow::RemoteRetry) text += L"；点击重新连接";
+        UpdateTooltip(L"panel-row-" + hotKey_ + (close ? L"-close" : L""), row->VisibleRect(),
+                      std::move(text), row->rect.x < bounds_.w * .5f ? 2 : 3);
+    } else {
         ClearTooltip();
     }
 }
@@ -2382,9 +2378,11 @@ void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
         return;
     }
     if (const auto* row = HitRow(point)) {
+        if (!row->Clickable()) return;
+        pressedRowClose_ = row->CloseRect().Contains(point);
+        if (pressedRowClose_ && row->type != PanelRow::Close && row->Key() != hotKey_) return;
         pressedRow_ = true;
         pressedRowData_ = *row;
-        pressedRowPoint_ = point;
         layoutDirty_ = true;
         return;
     }
@@ -2454,10 +2452,14 @@ void Workbench::Release(xgui::Point point) {
         return;
     }
     if (pressedRow_) {
-        const auto row = pressedRowData_;
         pressedRow_ = false;
         const auto* hit = HitRow(point);
-        if (hit && hit->Key() == row.Key()) ActivateRow(row, point.x);
+        if (hit && hit->Clickable() && hit->Key() == pressedRowData_.Key() &&
+            hit->CloseRect().Contains(point) == pressedRowClose_) {
+            ActivateRow(pressedRowData_, pressedRowClose_);
+            SetPanelHover(nullptr);
+            ClearTooltip();
+        }
         layoutDirty_ = true;
         return;
     }
@@ -2481,6 +2483,7 @@ void Workbench::CancelPointer() {
         layoutDirty_ = true;
     }
     if (pressedCtl_) {
+        if (pressedCtl_ == &leftScroll_ || pressedCtl_ == &rightScroll_) pressedCtl_->OnPointerUp(mouse_);
         pressedCtl_->SetStateBit(ControlState::Pressed, false);
         pressedCtl_ = nullptr;
     }
@@ -2521,8 +2524,9 @@ FileDropLocation Workbench::DropAt(Point point) const {
         return {tab->requested, strip.Tab(hit.index)};
     }
     if (const auto* row = HitRow(point); row && row->enabled &&
-        (row->type == PanelRow::Path || (row->type == PanelRow::Favorite && point.x < row->rect.R() - 24)))
-        return {row->path, row->rect};
+        (row->type == PanelRow::Path || row->type == PanelRow::Drive ||
+         (row->type == PanelRow::Favorite && !row->CloseRect().Contains(point))))
+        return {row->path, row->VisibleRect()};
     return ActiveView().DropAt(point);
 }
 
@@ -2584,7 +2588,16 @@ void Workbench::Blur() {
 bool Workbench::Wheel(xgui::Point point, float steps) {
     if (settingsOpen_ || remoteOpen_ || paletteOpen_) return true;
     if (bottomShown_ && terminalRect_.Contains(point)) return ActiveTerm().Wheel(steps);
-    if (leftRect_.Contains(point) || rightRect_.Contains(point) || bottomRect_.Contains(point)) return true;
+    for (auto* scroll : {&leftScroll_, &rightScroll_}) {
+        if (!scroll->Bounds().Contains(point)) continue;
+        if (scroll->OnWheel(point, steps)) {
+            ClearTooltip();
+            SetPanelHover(nullptr);
+            if (!settings_.animations) scroll->Tick(kFinishMotionSeconds);
+        }
+        return true;
+    }
+    if (bottomRect_.Contains(point)) return true;
     if (OtherAt(point) && !viewPressed_) return otherFile_->view->Wheel(point, steps);
     return ActiveView().Wheel(point, steps);
 }
@@ -2603,7 +2616,8 @@ int Workbench::Cursor() const {
     if (OtherAt(mouse_)) return otherFile_->view->Cursor();
     if (viewFrame_.Contains(mouse_) || topRect_.Contains(mouse_)) return ActiveView().Cursor();
     if (bottomShown_ && terminalRect_.Contains(mouse_)) return 2;
-    return hotKey_.empty() ? 0 : 1;
+    if (auto* row = HitRow(mouse_)) return row->Clickable() ? 1 : 0;
+    return leftScroll_.CursorKind() || rightScroll_.CursorKind() ? 1 : 0;
 }
 
 bool Workbench::KeyDown(int key, int modifiers) {
@@ -2772,6 +2786,19 @@ xgui::Rect Workbench::Tick(float seconds) {
     if (fileIndicator_.center.Tick(seconds)) dirty = dirty.Union(fileTabBarRect_);
     if (termIndicator_.center.Tick(seconds)) dirty = dirty.Union(termTabBarRect_);
     if (panelHover_.Tick(seconds)) dirty = dirty.Union(panelHoverDamage_);
+    if (!settingsOpen_) {
+        for (auto* scroll : {&leftScroll_, &rightScroll_}) {
+            if (scroll->Bounds().Empty()) continue;
+            const float offset = scroll->Offset();
+            if (scroll->Tick(settings_.animations ? seconds : kFinishMotionSeconds))
+                dirty = dirty.Union(scroll->Bounds());
+            if (offset != scroll->Offset() && scroll->Bounds().Contains(mouse_) &&
+                !pressedCtl_ && !dragKind_ && !viewPressed_ && !paletteOpen_ && !remoteOpen_) {
+                ClearTooltip();
+                SetPanelHover(HitRow(mouse_));
+            }
+        }
+    }
     if (!tooltipKey_.empty() && !tooltipVisible_) {
         tooltipWait_ += seconds;
         if (tooltipWait_ >= .7f) {
@@ -2805,7 +2832,6 @@ void Workbench::Draw(Renderer& renderer, xgui::Rect dirty) {
 void Workbench::Paint(Renderer& renderer, Rect dirty) {
     const auto base = theme_.ColorOf("surface.base", Color{});
     const auto card = theme_.ColorOf("surface.card", Color{});
-    const auto line = theme_.ColorOf("stroke.subtle", Color{});
     draw_.FillRect(bounds_, base);
     PaintCaption(renderer);
     if (settingsOpen_) {
@@ -2813,15 +2839,6 @@ void Workbench::Paint(Renderer& renderer, Rect dirty) {
         return;
     }
     PaintTopBar(renderer);
-    const auto rail = Color::Hex(dark_ ? 0xFF202124 : 0xFFF4F5F8);
-    if (leftShown_) {
-        draw_.FillRect(leftRect_, rail);
-        draw_.FillRect({leftRect_.R() - 1.f, leftRect_.y, 1.f, leftRect_.h}, line);
-    }
-    if (rightShown_) {
-        draw_.FillRect(rightRect_, rail);
-        draw_.FillRect({rightRect_.x, rightRect_.y, 1.f, rightRect_.h}, line);
-    }
     if (bottomShown_) draw_.FillRect(bottomRect_, card);
     if (otherFile_) otherFile_->view->Paint(renderer, draw_, dirty);
     ActiveView().Paint(renderer, draw_, dirty);
@@ -2835,10 +2852,20 @@ void Workbench::Paint(Renderer& renderer, Rect dirty) {
     if (bottomShown_) PaintTerminal(renderer);
     if (leftShown_) draw_.FillRect(leftSplit_, base);
     if (rightShown_) draw_.FillRect(rightSplit_, base);
-    for (const auto& section : sections_)
-        if (section.panel != "panel.terminal") PaintSectionTitle(renderer, section);
-    for (const auto& row : rows_) PaintRow(renderer, row);
+    for (auto* scroll : {&leftScroll_, &rightScroll_}) {
+        const auto box = scroll->Bounds();
+        const auto clip = box.Intersect(dirty);
+        if (clip.Empty()) continue;
+        draw_.FillRect(box, Color::Hex(dark_ ? 0xFF202124 : 0xFFF7F8FA));
+        draw_.PushClip(clip);
+        for (const auto& row : rows_)
+            if (row.scroll == scroll && row.Bounds().Inflate(kSectionGap).Intersects(clip)) PaintRow(renderer, row);
+        draw_.PopClip();
+        scroll->Paint(renderer, draw_, scroll->Style());
+    }
     if (bottomShown_) {
+        for (const auto& row : rows_)
+            if (row.type == PanelRow::Close) PaintRow(renderer, row);
         const float y = bottomSplit_.y + kSideBand * .5f;
         draw_.FillRect({bottomSplit_.x, y, bottomSplit_.w, 1}, base);
     }
@@ -3067,21 +3094,9 @@ void Workbench::PaintTabs(Renderer& renderer, const TabStrip& strip) {
             }
         }
         spec.weight = active ? 600 : 400;
-        auto id = renderer.AddText(title, spec);
-        if (renderer.TextBounds(id).w > textW) {
-            if (strip.terminal) {
-                title = L"PS " + std::to_wstring(termTabs_[i]->id);
-            } else {
-                // UI Pro 的字形渲染器跳过 DirectWrite 内联对象，省略号需作为普通文本绘制。
-                const float limit = textW - renderer.TextBounds(renderer.AddText(L"…", spec)).w;
-                int cut = renderer.TextIndexAt(id, limit);
-                if (cut > 0 && renderer.TextCaretX(id, cut) > limit) --cut;
-                if (cut > 0 && IS_HIGH_SURROGATE(title[cut - 1])) --cut;
-                title.resize(cut);
-                title += L'…';
-            }
-            id = renderer.AddText(title, spec, textW);
-        }
+        if (strip.terminal && renderer.TextBounds(renderer.AddText(title, spec)).w > textW)
+            title = L"PS " + std::to_wstring(termTabs_[i]->id);
+        const auto id = FitTitle(renderer, title, spec, textW);
         const float h = renderer.TextBounds(id).h;
         draw_.PushClip({textX, r.y, textW, r.h});
         draw_.Text(id, {textX, snap(cy - h * .5f), textW, h}, fg);
@@ -3175,102 +3190,156 @@ void Workbench::PaintTooltip(Renderer& renderer) {
     draw_.Text(handle, {tooltipRect_.x + 9.f, tooltipRect_.y + 5.f, width - 18.f, textBounds.h}, fg);
 }
 
-void Workbench::PaintSectionTitle(Renderer& renderer, const PanelSection& section) {
-    TextSpec spec;
-    spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-    spec.size = 12;
-    spec.weight = 600;
-    spec.ellipsis = true;
-    const auto color = theme_.ColorOf("text.primary", Color{});
-    const auto& header = section.header;
-    draw_.FillRect({header.x - 6, header.y, header.w + 12, header.h},
-                   Color::Hex(dark_ ? 0xFF292B2F : 0xFFE9ECF2));
-    draw_.FillRect({header.x - 6, header.y, 3.f, header.h},
-                   theme_.ColorOf("surface.accent", Color{}).WithAlpha(.72f));
-    draw_.FillRect({header.x - 6, header.B() - 1.f, header.w + 12, 1.f},
-                   theme_.ColorOf("stroke.subtle", Color{}).WithAlpha(.65f));
-    const auto id = renderer.AddText(section.title, spec, std::max(1.f, section.header.w - 38));
-    draw_.Text(id, {header.x + 8, header.y + 5, std::max(1.f, header.w - 38), 18}, color);
-}
-
 void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
     const auto primary = theme_.ColorOf("text.primary", Color{});
     const auto secondary = theme_.ColorOf("text.secondary", Color{});
-    const auto tertiary = theme_.ColorOf("text.tertiary", Color{});
-    const auto disabled = theme_.ColorOf("text.disabled", Color{});
+    const auto muted = Color::Hex(dark_ ? 0xFFAAAFB9 : 0xFF626B77);
+    const auto disabled = primary.WithAlpha(dark_ ? .40f : .38f);
     const auto accent = theme_.ColorOf("surface.accent", Color{});
-    const auto hover = theme_.ColorOf("item.hover", Color{});
-    const auto line = theme_.ColorOf("stroke.subtle", Color{});
+    const auto r = row.Bounds();
+    const float scale = renderer.Scale();
+    const auto snap = [scale](float v) { return std::round(v * scale) / scale; };
+    const float cy = snap(r.CY());
+    const bool header = row.type == PanelRow::Header;
+    const bool closeOnly = row.type == PanelRow::Close;
     const auto key = row.Key();
-    const bool hot = row.type != PanelRow::Info && !hotKey_.empty() && key == hotKey_;
-    const float opacity = panelHover_.Opacity(key, hot);
-    const auto fill = hover.WithAlpha(hover.a * opacity);
-    const bool pressed = pressedRow_ && hot && mouse_.x >= row.rect.x && mouse_.x < row.rect.R();
+    const bool hot = row.Clickable() && key == hotKey_ && r.Contains(mouse_);
+    const auto close = row.CloseRect();
+    const bool closeHot = hot && close.Contains(mouse_);
+    const bool pressed = pressedRow_ && hot && pressedRowData_.Key() == key && pressedRowClose_ == closeHot;
+    const float opacity = row.Clickable() ? panelHover_.Opacity(key, hot) : 0.f;
+    const auto face = r.Deflate({0, 1, 0, 1});
+    if (!closeOnly && (opacity > 0 || pressed)) {
+        const float alpha = pressed && !closeHot ? .11f : (dark_ ? .075f : .052f) * opacity;
+        draw_.FillRound(face, 5.f, primary.WithAlpha(alpha));
+    }
+    if (row.strong) {
+        draw_.FillRound(face, 5.f, accent.WithAlpha(dark_ ? .14f : .10f));
+        draw_.FillRound({r.x, cy - 8, 3, 16}, 1.5f, accent);
+    }
+    if (!close.Empty() && (hot || closeOnly)) {
+        if (closeHot) draw_.FillRound(close.Inflate(-1), 4, primary.WithAlpha(pressed ? .15f : .08f));
+        const auto ink = closeHot ? primary : secondary;
+        const float x = snap(close.CX());
+        draw_.Line({x - 4, cy - 4}, {x + 4, cy + 4}, 1.2f, ink);
+        draw_.Line({x - 4, cy + 4}, {x + 4, cy - 4}, 1.2f, ink);
+    }
+    if (closeOnly) return;
+
+    auto label = [&](uint32_t id, float x, Color ink, float top = -1.f) {
+        const auto size = renderer.TextBounds(id);
+        draw_.Text(id, {snap(x), snap(top >= 0 ? top : cy - size.h * .5f), size.w, size.h}, ink);
+    };
     TextSpec spec;
     spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-    spec.size = 12;
-    spec.ellipsis = true;
-    if (row.type == PanelRow::Close) {
-        if (opacity > 0.f) draw_.FillRound(row.rect, 4, fill);
-        const float x = row.rect.CX(), y = row.rect.CY();
-        draw_.Line({x - 4, y - 4}, {x + 4, y + 4}, 1.2f, hot ? primary : secondary);
-        draw_.Line({x - 4, y + 4}, {x + 4, y - 4}, 1.2f, hot ? primary : secondary);
+    spec.size = 13;
+    spec.weight = header || row.strong ? 600 : 400;
+    if (header) {
+        if (row.rect.y > row.scroll->Bounds().y + kPanelInset)
+            draw_.FillRect({r.x + 7, snap(r.y - kSectionGap * .5f), r.w - 14, 1.f / scale},
+                           primary.WithAlpha(dark_ ? .11f : .095f));
+        const float x = snap(r.x + 9);
+        const auto ink = hot ? primary : secondary;
+        const auto marker = accent.WithAlpha(hot ? 1.f : .72f);
+        draw_.FillRound({r.x, cy - 7, 3, 14}, 1.5f, marker);
+        if (row.collapsed) {
+            draw_.Line({x - 1, cy - 4}, {x + 3, cy}, 1.35f, ink);
+            draw_.Line({x + 3, cy}, {x - 1, cy + 4}, 1.35f, ink);
+        } else {
+            draw_.Line({x - 3, cy - 1}, {x + 1, cy + 3}, 1.35f, ink);
+            draw_.Line({x + 1, cy + 3}, {x + 5, cy - 1}, 1.35f, ink);
+        }
+        const auto badgeRight = close.Empty() ? r.R() - 8 : close.x - 4;
+        const auto titleW = std::max(8.f, badgeRight - (r.x + 24) - (row.trailing.empty() ? 0.f : 30.f));
+        label(FitTitle(renderer, row.text, spec, titleW), r.x + 24, primary);
+        if (!row.trailing.empty()) {
+            TextSpec count = spec;
+            count.size = 11;
+            count.weight = 400;
+            const auto id = renderer.AddText(row.trailing, count);
+            const auto box = renderer.TextBounds(id);
+            const Rect badge{badgeRight - box.w - 18, cy - 9, box.w + 18, 18};
+            draw_.FillRound(badge, 9, accent.WithAlpha(dark_ ? .16f : .10f));
+            label(id, badge.x + 9, secondary);
+        }
         return;
     }
-    if (pressed || opacity > 0.f)
-        draw_.FillRound({row.rect.x, row.rect.y + 1, row.rect.w, row.rect.h - 2}, 5, pressed ? line : fill);
-    if (row.strong) {
-        draw_.FillRound({row.rect.x, row.rect.y + 1, row.rect.w, row.rect.h - 2}, 5, accent.WithAlpha(.15f));
-        draw_.FillRound({row.rect.x + 3.f, row.rect.y + 6.f, 3.f, row.rect.h - 12.f}, 1.5f, accent);
-    }
-    Color fg = row.type == PanelRow::Info ? secondary : primary;
-    if (row.git != GitStatus::None) fg = GitStatusColor(row.git, dark_, fg);
-    if (row.accent) fg = accent;
-    if (row.type == PanelRow::RemoteRetry)
-        fg = Color::Hex(dark_ ? 0xFFFF9B94 : 0xFFC42B1C);
+
+    const bool change = row.type == PanelRow::Change;
+    const bool commit = row.type == PanelRow::Commit;
+    const bool retry = row.type == PanelRow::RemoteRetry;
+    const bool drive = row.type == PanelRow::Drive;
+    const bool tall = r.h > kRowH + 1;
+    Color fg = row.type == PanelRow::Info || commit ? secondary : primary;
+    if (row.type == PanelRow::Branch) fg = accent;
+    if (!change) fg = GitStatusColor(row.git, dark_, fg);
+    if (retry) fg = Color::Hex(dark_ ? 0xFFFF9B94 : 0xFFC42B1C);
     if (!row.enabled) fg = disabled;
-    const bool action = row.type == PanelRow::Action;
-    const bool folder = row.type == PanelRow::Path || row.type == PanelRow::Favorite;
-    float indent = 8.f;
-    if (folder) {
-        const float x = row.rect.x + 9, y = row.rect.y + 7;
-        const auto ink = row.git != GitStatus::None ? GitStatusColor(row.git, dark_, secondary) :
-                         row.strong ? accent : secondary;
-        draw_.StrokeRound({x + .5f, y + 2.5f, 13, 9}, 1, 1, ink);
-        draw_.FillRect({x + 1, y, 6, 2}, ink);
-        indent = 30;
+    const float cx = snap(r.x + 18);
+    float textX = r.x + 36;
+    if (change) {
+        TextSpec code;
+        code.family = L"Consolas";
+        code.size = 12;
+        code.weight = 600;
+        const auto id = renderer.AddText(row.trailing, code);
+        label(id, cx - renderer.TextBounds(id).w * .5f, GitStatusColor(row.git, dark_, muted));
+    } else if (commit) {
+        draw_.Circle({cx, cy}, 3.f, muted);
+    } else if (row.type == PanelRow::Branch) {
+        draw_.Line({cx - 4, cy - 5}, {cx - 4, cy + 5}, 1.4f, fg);
+        draw_.Line({cx - 4, cy + 2}, {cx + 4, cy - 2}, 1.4f, fg);
+        draw_.Circle({cx - 4, cy - 5}, 2.f, fg);
+        draw_.Circle({cx - 4, cy + 5}, 2.f, fg);
+        draw_.Circle({cx + 4, cy - 2}, 2.f, fg);
     } else if (row.glyph && !iconFamily_.empty()) {
+        auto ink = muted;
+        if (row.strong || row.type == PanelRow::RemoteNew || row.type == PanelRow::Path) ink = accent;
+        switch (row.glyph) {
+        case 0xE896: case 0xEB9F: ink = Color::Hex(dark_ ? 0xFF68D4C1 : 0xFF067969); break;
+        case 0xE8D6: case 0xE714: ink = Color::Hex(dark_ ? 0xFFC0ADFF : 0xFF7456AC); break;
+        case 0xE734: case 0xE735: ink = Color::Hex(dark_ ? 0xFFFFD36F : 0xFFA46300); break;
+        case 0xEDA2: ink = muted; break;
+        }
+        if (retry || !row.enabled) ink = fg;
         TextSpec icon;
         icon.family = iconFamily_;
-        icon.size = 14;
-        draw_.Text(renderer.AddText(std::wstring(1, wchar_t(row.glyph)), icon, 18),
-                   {row.rect.x + 8, row.rect.y + 5, 18, 18}, row.enabled ? secondary : disabled);
-        indent = 30;
+        icon.size = 16;
+        const auto id = renderer.AddText(std::wstring(1, wchar_t(row.glyph)), icon);
+        label(id, cx - renderer.TextBounds(id).w * .5f, ink);
+    } else {
+        textX = r.x + 12;
     }
-    const bool showShortcut = row.rect.w >= 182;
-    const bool trailingButton = row.type == PanelRow::Favorite || row.type == PanelRow::RemoteConn ||
-                                row.type == PanelRow::RemoteRetry;
-    const float trailW = row.trailing.empty() ? 0.f :
-                         action ? (showShortcut ? 68.f : 0.f) :
-                         trailingButton ? (row.type == PanelRow::RemoteRetry ? 50.f : 24.f) : 24.f;
-    const float textW = std::max(1.f, row.rect.w - indent - 8 - trailW);
-    const auto id = renderer.AddText(row.text, spec, textW);
-    draw_.Text(id, {row.rect.x + indent, row.rect.y + 3, textW, 19}, fg);
-    if (trailW > 0) {
-        const bool removeButton = row.type == PanelRow::Favorite || row.type == PanelRow::RemoteConn;
-        const bool trailHot = trailingButton && hot && mouse_.x >= row.rect.R() - trailW;
-        Color trailColor = tertiary;
-        if (trailHot) trailColor = row.type == PanelRow::RemoteRetry
-            ? Color::Hex(dark_ ? 0xFFFF9B94 : 0xFFC42B1C) : accent;
-        if (row.type == PanelRow::Action || row.type == PanelRow::Favorite) spec.size = 11;
-        spec.align = 2;
-        const float tw = row.type == PanelRow::RemoteRetry ? 42.f : removeButton ? 22.f : 78.f;
-        const auto tid = renderer.AddText(row.trailing, spec, tw);
-        if (trailHot)
-            draw_.FillRound({row.rect.R() - trailW + 2.f, row.rect.y + 2, trailW - 4.f, row.rect.h - 4},
-                            4, hover);
-        draw_.Text(tid, {row.rect.R() - 8 - tw, row.rect.y + (removeButton ? 4.f : 5.f), tw, 18}, trailColor);
+    if (commit || change || retry || drive) spec.size = 12;
+    float right = close.Empty() ? r.R() - 8 : close.x - 4;
+    const float primaryY = tall ? r.y + 7 : cy - renderer.TextBounds(renderer.AddText(row.text, spec)).h * .5f;
+    const float textWidth = std::max(8.f, right - textX);
+    if (tall && (row.type == PanelRow::RemoteConn || retry || drive)) {
+        label(FitTitle(renderer, row.text, spec, textWidth), textX, fg, primaryY);
+        TextSpec detailSpec = spec;
+        detailSpec.size = 11;
+        detailSpec.weight = 400;
+        const std::wstring detail = row.type == PanelRow::Drive ? row.detail :
+            (row.trailing.empty() ? row.detail : row.trailing);
+        label(FitTitle(renderer, detail, detailSpec, textWidth), textX, secondary, r.y + 24);
+        if (row.type == PanelRow::Drive && row.used >= 0)
+            DrawDriveUsage(draw_, {textX, r.B() - 6, textWidth, 3}, row.used, secondary, accent);
+        return;
     }
+    if (!row.trailing.empty() && !change) {
+        TextSpec hint;
+        hint.family = commit ? L"Consolas" : spec.family;
+        hint.size = retry || commit ? 12.f : 11.f;
+        const auto id = renderer.AddText(row.trailing, hint);
+        const float x = right - renderer.TextBounds(id).w;
+        const float required = commit ? 80.f : renderer.TextBounds(renderer.AddText(row.text, spec)).w;
+        if (retry || x - textX >= required + 8) {
+            label(id, x, !row.enabled ? disabled : retry ? accent : muted);
+            right = x - 8;
+        }
+    }
+    label(FitTitle(renderer, row.text, spec, std::max(8.f, right - textX)), textX, fg,
+          tall ? primaryY : cy - renderer.TextBounds(renderer.AddText(row.text, spec)).h * .5f);
 }
 
 void Workbench::PaintRemoteDialog(Renderer& renderer) {

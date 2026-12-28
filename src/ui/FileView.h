@@ -140,7 +140,7 @@ public:
     xgui::Control* HitTest(xgui::Point point) { return Hit(point); }
     bool NeedsLayout() const { return layoutDirty_; }
     int LiveRows() const { return list_->LiveRows(); }
-    int VisibleRows() const { return static_cast<int>(visible_.size()); }
+    int VisibleRows() const { return static_cast<int>(Rows().size()); }
     int SelectedCount() const;
     Row VisibleRow(int index) const;
     const std::wstring& OperationStatus() const { return operationStatus_; }
@@ -222,6 +222,7 @@ private:
     void FocusInput(xgui::Input& input, bool selectAll);
     bool IsVisible(const xgui::Control* control) const;
     void UpdateRowHeight();
+    const std::vector<Row>& Rows() const { return visibleSnapshot_ ? visibleSnapshot_->rows : projected_; }
     void RebuildRows();
     void Layout(xgui::Renderer& renderer);
     void DrawIcons(xgui::Renderer& renderer, xgui::DrawList& dl, xgui::Rect dirty);
@@ -256,7 +257,9 @@ private:
         [] { return HasClipboardFiles(); },
     };
     Snapshot current_;
-    std::vector<Row> visible_;
+    // 默认顺序直接引用快照；更新 current_ 后，旧快照仍须保留到选区映射完成。
+    Snapshot visibleSnapshot_;
+    std::vector<Row> projected_;
     std::vector<int> selection_;
     int rangeAnchor_ = -1;
     std::optional<Marquee> marquee_;

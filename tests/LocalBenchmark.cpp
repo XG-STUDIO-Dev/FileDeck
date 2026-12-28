@@ -50,10 +50,13 @@ void Measure(const std::wstring& dir, bool withIcons) {
     Workbench workbench([&](std::wstring path) { provider.Open(std::move(path)); }, {}, {},
                         xgfs::Join(dir, L"layout.json"), icons.get());
     std::vector<uint8_t> pixels;
-    auto frame = [&] {
-        workbench.Draw(renderer, renderer.ClientRect());
+    auto readback = [&] {
         int w = 0, h = 0;
         Check(renderer.ReadPixels(&pixels, &w, &h) && w == 1320 && h == 800, "read back offscreen frame");
+    };
+    auto frame = [&] {
+        workbench.Draw(renderer, renderer.ClientRect());
+        readback();
     };
     const auto open = Clock::now();
     provider.Open(dir);
@@ -97,20 +100,28 @@ void Measure(const std::wstring& dir, bool withIcons) {
     };
     settle();
     Memory("one file tab + one terminal");
-    std::vector<double> times;
+    std::vector<double> drawTimes, times;
     constexpr int frames = 120;
+    drawTimes.reserve(frames);
     times.reserve(frames);
     for (int i = 0; i < frames; ++i) {
         const auto before = Clock::now();
         Check(workbench.Wheel({550, 300}, -3.f), "scroll rejected");
         workbench.Tick(1.f / 60.f);
-        frame();
+        workbench.Draw(renderer, renderer.ClientRect());
+        drawTimes.push_back(Elapsed(before));
+        readback();
         times.push_back(Elapsed(before));
     }
-    std::sort(times.begin(), times.end());
-    const auto over = std::count_if(times.begin(), times.end(), [](double ms) { return ms > 1000. / 60; });
-    std::printf("scroll + readback: p50 %.2f ms, p95 %.2f ms, max %.2f ms, over 16.67 ms %d/%d, icon results %d\n",
-                times[frames / 2 - 1], times[frames * 95 / 100 - 1], times.back(), int(over), frames, iconResults.load());
+    auto report = [](const char* stage, std::vector<double>& samples) {
+        std::sort(samples.begin(), samples.end());
+        const auto over = std::count_if(samples.begin(), samples.end(), [](double ms) { return ms > 1000. / 60; });
+        std::printf("%s: p50 %.2f ms, p95 %.2f ms, max %.2f ms, over 16.67 ms %d/%d\n", stage,
+                    samples[frames / 2 - 1], samples[frames * 95 / 100 - 1], samples.back(), int(over), frames);
+    };
+    report("scroll to Draw return", drawTimes);
+    report("scroll + readback", times);
+    std::printf("icon results %d\n", iconResults.load());
     Memory("after scroll");
     for (int i = 1; i < 3; ++i) {
         workbench.NewFileTab(dir);

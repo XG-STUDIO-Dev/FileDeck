@@ -1309,8 +1309,22 @@ void TestOffscreen() {
     view.Show(sorted);
     Check(view.VisibleRow(0)->name == L"folder" && view.VisibleRow(1)->name == L"large.txt",
           "name sort");
+    sorted = std::make_shared<Listing>(*sorted);
     sorted->rows = {view.VisibleRow(0), view.VisibleRow(1), view.VisibleRow(2), view.VisibleRow(3)};
     sorted->sortedByName = true;
+    view.Show(sorted);
+    Check(sorted->rows.back().use_count() == 1, "default view does not duplicate the row array");
+    Check(view.KeyDown(VK_DOWN) && view.KeyDown(VK_DOWN), "select large.txt in provider order");
+    const std::weak_ptr<const Listing> old = sorted;
+    sorted = std::make_shared<Listing>(*sorted);
+    sorted->rows.insert(sorted->rows.begin() + 1, std::make_shared<Entry>(L"added.txt", 1, false));
+    view.Show(sorted);
+    Check(old.expired() && view.SelectedCount() == 1, "release previous snapshot after remapping selection");
+    view.SetFilter(L"large.txt");
+    Check(view.SelectedCount() == 1 && view.VisibleRows() == 1, "selection follows its name after insertion");
+    view.SetFilter({});
+    sorted = std::make_shared<Listing>(*sorted);
+    sorted->rows.erase(sorted->rows.begin() + 1);
     view.Show(sorted);
     view.SetSort(FileView::SortColumn::Name);
     Check(view.VisibleRow(0)->directory && view.VisibleRow(1)->name == L"small.txt", "reverse provider order");
@@ -1763,6 +1777,8 @@ void TestWorkbench() {
           "workbench sort by modified time");
 
     // 关闭工具箱
+    workbench.Move({190, 88});
+    workbench.Draw(renderer, renderer.ClientRect());
     workbench.Press({190, 88}, false);
     workbench.Release({190, 88});
     Check(!workbench.PanelVisible("panel.toolbox"), "close panel");
@@ -1863,6 +1879,114 @@ struct TemporarySettings {
     ~TemporarySettings() { xgfs::Remove(directory, true); }
     std::wstring Layout() const { return xgfs::Join(directory, L"layout.json"); }
 };
+
+void TestSidebars() {
+    TemporarySettings config;
+    std::ofstream(std::filesystem::path(config.Layout()))
+        << R"({"left":150,"right":170,"panels":{"panel.terminal":false,"panel.quick":false,"panel.pc":false}})";
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(820, 430), "sidebar renderer");
+    std::wstring opened;
+    Workbench bench([&](std::wstring path) { opened = std::move(path); }, {}, [](FileOperationRequest) {},
+                    config.Layout(), nullptr, {}, [](std::wstring, int, std::wstring, std::wstring) {});
+    auto listing = std::make_shared<Listing>();
+    listing->path = L"C:\\Projects\\Anvil-FileDeck-中文目录-📂-2026";
+    listing->complete = true;
+    listing->rows.push_back(std::make_shared<Entry>(L"main.cpp", 32, false));
+    bench.Show(listing);
+    std::vector<RemoteConnection> connections;
+    for (uint32_t id = 1; id <= 8; ++id) {
+        RemoteConnection conn;
+        conn.id = id;
+        conn.target = L"dev@server-" + std::to_wstring(id) + L".example.com:2222";
+        connections.push_back(conn);
+    }
+    bench.SetRemoteConnections(connections);
+    const auto draw = [&] { bench.Draw(renderer, renderer.ClientRect()); };
+    auto click = [&](xgui::Point p) {
+        bench.Move(p);
+        bench.Press(p, false);
+        bench.Release(p);
+        draw();
+    };
+    draw();
+    const xgui::Point left{50, 90}, right{710, 90}, path{710, 121};
+    auto* tools = dynamic_cast<xgui::ScrollView*>(bench.HitTest(left));
+    auto* places = dynamic_cast<xgui::ScrollView*>(bench.HitTest(right));
+    Check(tools && places && tools->MaxOffset() > 0 && places->MaxOffset() > 0, "both sidebars overflow");
+    const auto initial = tools->MaxOffset();
+    const auto pathHit = bench.DropAt(path);
+    Check(pathHit.directory == listing->path && pathHit.highlight.Contains(path), "selected path accepts drops");
+    const xgui::Point close{tools->Bounds().R() - 28, left.y};
+    bench.Press(close, false);
+    bench.Release(close);
+    draw();
+    Check(bench.PanelVisible("panel.toolbox") && tools->MaxOffset() == initial, "hidden close is inert");
+    bench.Move(left);
+    bench.Press(left, false);
+    bench.Move(close);
+    bench.Release(close);
+    draw();
+    Check(bench.PanelVisible("panel.toolbox") && tools->MaxOffset() == initial, "header drag does not close or fold");
+    click(left);
+    Check(bench.PanelVisible("panel.toolbox") && tools->MaxOffset() < initial, "fold toolbox without closing");
+    {
+        Workbench restored([](std::wstring) {}, {}, {}, config.Layout());
+        restored.SetRemoteConnections(connections);
+        restored.Draw(renderer, renderer.ClientRect());
+        auto* scroll = dynamic_cast<xgui::ScrollView*>(restored.HitTest(left));
+        Check(scroll && scroll->MaxOffset() == tools->MaxOffset(), "restore collapsed section");
+    }
+    click(left);
+    Check(tools->MaxOffset() == initial, "expand toolbox");
+    click(right);
+    Check(bench.DropAt(path).directory.empty(), "collapsed path no longer accepts drops");
+    click(right);
+    Check(bench.DropAt(path).directory == listing->path, "expanded path accepts drops again");
+
+    for (const int dpi : {96, 120, 144, 192}) {
+        renderer.Resize(MulDiv(820, dpi, 96), MulDiv(430, dpi, 96), static_cast<float>(dpi));
+        bench.SetDark(dpi == 120 || dpi == 192);
+        bench.Move({-1, -1});
+        bench.Tick(.3f);
+        draw();
+        if (dpi == 96) Check(renderer.SavePng(L"sidebar-narrow.png"), "save narrow sidebars");
+        if (dpi == 120) Check(renderer.SavePng(L"sidebar-dark-125.png"), "save scaled sidebars");
+        Check(bench.Wheel(path, -20), "right sidebar wheel");
+        bench.Tick(1.f);
+        draw();
+        Check(places->Offset() == places->MaxOffset() && tools->Offset() == 0, "right scroll isolated");
+        const xgui::Point last{710, places->Bounds().B() - 22};
+        opened.clear();
+        click(last);
+        Check(opened == L"sftp://8/", "bottom network location accessible");
+        Check(bench.Wheel(left, -20), "left sidebar wheel");
+        bench.Tick(1.f);
+        draw();
+        opened.clear();
+        click({left.x, last.y});
+        Check(opened == L"sftp://8/" && places->Offset() == places->MaxOffset(), "left scroll isolated");
+        bench.Show(listing);
+        tools->ScrollTo(0);
+        places->ScrollTo(48);
+        draw();
+        const auto partial = bench.DropAt({path.x, places->Bounds().y + 2});
+        Check(partial.directory == listing->path && partial.highlight.y == places->Bounds().y &&
+              partial.highlight.h < pathHit.highlight.h && bench.DropAt({path.x, places->Bounds().y - 2}).directory.empty(),
+              "sidebar hit and drop highlight clipped to viewport");
+        places->ScrollTo(0);
+        draw();
+    }
+    bench.Move(close);
+    bench.Tick(.25f);
+    draw();
+    Check(renderer.SavePng(L"sidebar-hover-200.png"), "save hover target");
+    click(close);
+    Check(!bench.PanelVisible("panel.toolbox"), "visible close button hides panel");
+    bench.TogglePanel("panel.toolbox");
+    draw();
+    Check(bench.PanelVisible("panel.toolbox") && tools->MaxOffset() == initial, "restore closed panel");
+}
 
 void TestFileDrag() {
     Check(SUCCEEDED(OleInitialize(nullptr)), "initialize OLE drag support");
@@ -2161,15 +2285,16 @@ void TestAnimations() {
     step(.25f);
     Check(pixel(frame(), x, y) == idle && bench.Tick(.016f).Empty(), "hover fades out and stops repainting");
 
-    const auto rail = pixel(frame(), 12, 114);
-    bench.Move({12, 114});
+    // 当前为只读 SFTP，首行“新建文件夹”禁用，第二行“刷新”可用。
+    const auto rail = pixel(frame(), 12, 151);
+    bench.Move({12, 151});
     step(.05f);
-    const auto fading = pixel(frame(), 12, 114);
-    Check(step(.2f).h <= 25 && fading != rail && fading != pixel(frame(), 12, 114),
+    const auto fading = pixel(frame(), 12, 151);
+    Check(step(.2f).h <= 30 && fading != rail && fading != pixel(frame(), 12, 151),
           "toolbox hover repaints one row");
     bench.Move({-1, -1});
     step(.25f);
-    Check(pixel(frame(), 12, 114) == rail, "toolbox hover clears");
+    Check(pixel(frame(), 12, 151) == rail, "toolbox hover clears");
 
     const xgui::Point large{1174, 50};
     bench.Press(large, false);
@@ -2203,7 +2328,7 @@ void TestAnimations() {
     bench.SelectFileTab(1);
     draw();
     Check(pixel(frame(), first + 164, top) == accent, "disabled tab indicator snaps");
-    bench.Move({12, 114});
+    bench.Move({12, 151});
     draw();
     Check(bench.Tick(.016f).Empty() && bench.TooltipPending(), "disabled hover waits without repainting");
     step(.7f);
@@ -2414,6 +2539,7 @@ void TestRemote() {
     Check(workbench.RemoteConnections().size() == 1, "remote connections stored");
     workbench.SetRemoteFailure(L"alice@example.com:2222", L"连接被拒绝");
     workbench.Draw(renderer, renderer.ClientRect());
+    Check(renderer.SavePng(L"remote-failure.png"), "save remote retry action");
     Check(!workbench.RemoteRetryRect().Empty(), "remote failure exposes retry row");
     const auto remoteRetry = workbench.RemoteRetryRect();
     workbench.Press({remoteRetry.CX(), remoteRetry.CY()}, false);
@@ -2423,13 +2549,23 @@ void TestRemote() {
           "remote failure retry reopens target");
     workbench.KeyDown(VK_ESCAPE);
 
-    // 左栏远程文件：新建行在 y≈285-305，连接行在 y≈310-330。
+    const xgui::Point connection{60, remoteRetry.CY() - remoteRetry.h};
+    const xgui::Point create{60, connection.y - remoteRetry.h};
+    const xgui::Point disconnect{remoteRetry.R() - 14, connection.y};
     opened.clear();
-    workbench.Press({60, 348}, false);
-    workbench.Release({60, 348});
+    workbench.Press(connection, false);
+    workbench.Release(connection);
     Check(opened == L"sftp://3/", "remote connection row opens sftp path");
-    workbench.Press({60, 323}, false);
-    workbench.Release({60, 323});
+    workbench.Move(connection);
+    workbench.Press(connection, false);
+    workbench.Move(disconnect);
+    workbench.Release(disconnect);
+    Check(!disconnected, "dragging onto disconnect leaves the connection open");
+    workbench.Press(disconnect, false);
+    workbench.Release(disconnect);
+    Check(disconnected == 3, "disconnect button acts on the hovered connection");
+    workbench.Press(create, false);
+    workbench.Release(create);
     Check(workbench.RemoteDialogOpen(), "remote new row opens dialog");
     workbench.KeyDown(VK_ESCAPE);
 
@@ -3439,6 +3575,7 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "offscreen") TestOffscreen();
         else if (std::string_view(argv[1]) == "views") TestViews();
         else if (std::string_view(argv[1]) == "workbench") TestWorkbench();
+        else if (std::string_view(argv[1]) == "sidebars") TestSidebars();
         else if (std::string_view(argv[1]) == "animations") TestAnimations();
         else if (std::string_view(argv[1]) == "icons") TestIcons();
         else if (std::string_view(argv[1]) == "terminal") TestTerminal();
