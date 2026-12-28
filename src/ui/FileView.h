@@ -123,6 +123,14 @@ public:
     const xgui::Rect& ReadOnlyBadgeRect() const { return readOnlyBadge_; }
 
 private:
+    struct ColumnHeader final : xgui::Button {
+        void Paint(xgui::Renderer&, xgui::DrawList&, const xgui::StyleSnapshot&) override;
+        xgui::Rect content;
+        bool numeric = false;
+        bool sorted = false;
+        bool descending = false;
+    };
+
     class ToolbarInput final : public xgui::Input {
     public:
         void Paint(xgui::Renderer&, xgui::DrawList&, const xgui::StyleSnapshot&) override;
@@ -219,7 +227,7 @@ private:
     xgui::Theme theme_;
     xgui::DrawList draw_;
     xgui::Button back_, forward_, up_, refresh_, retry_, clearFilter_, emptyAction_;
-    xgui::Button sortName_, sortType_, sortTime_, sortSize_;
+    ColumnHeader sortName_, sortType_, sortTime_, sortSize_;
     xgui::Button viewDetails_, viewList_, viewMedium_, viewLarge_;
     xgui::MenuBar menuBar_;
     FileMenu contextMenu_;

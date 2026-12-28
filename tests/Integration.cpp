@@ -1238,7 +1238,82 @@ void TestOffscreen() {
     CheckTheme(renderer, false);
 }
 
+void TestDetailColumns() {
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(1440, 400), "details header renderer");
+    FileView view([](std::wstring) {}, {}, [](FileOperationRequest) {});
+    auto listing = std::make_shared<Listing>();
+    listing->path = L"C:\\Projects\\Anvil";
+    listing->complete = listing->watching = true;
+    listing->rows = {
+        std::make_shared<Entry>(L"Anvil.FileDeck.exe", 4194304, false, 133900000000000000ull),
+        std::make_shared<Entry>(L"build.log", 720, false, 133800000000000000ull),
+        std::make_shared<Entry>(L"文件工作台界面设计与交互说明.json", 1735, false, 133700000000000000ull),
+        std::make_shared<Entry>(L"文件工作台界面设计与交互说明.pdf", 85361, false, 133600000000000000ull)
+    };
+    view.Show(listing);
+    const auto draw = [&] { view.Draw(renderer, renderer.ClientRect()); };
+    const auto click = [&](float x) {
+        view.Press({x, 92}, false);
+        view.Release({x, 92});
+        draw();
+    };
+    for (int width : {1440, 840, 520, 410, 360, 252}) {
+        const int dpi = width == 1440 ? 96 : width == 520 ? 120 : 144;
+        renderer.Resize(MulDiv(width, dpi, 96), MulDiv(400, dpi, 96), static_cast<float>(dpi));
+        view.SetDark(width == 840);
+        draw();
+        std::vector<xgui::Rect> headers;
+        for (float x = 0; x < width;) {
+            auto* header = dynamic_cast<xgui::Button*>(view.HitTest({x + 1, 92}));
+            Check(header && header->Bounds().x == x && header->Bounds().R() > x, "continuous header hit areas");
+            headers.push_back(header->Bounds());
+            x = header->Bounds().R();
+            Check(view.HitTest({x - 1, 92}) == header, "far end belongs to same column");
+        }
+        const int count = width >= 520 ? 4 : width >= 410 ? 3 : width >= 260 ? 2 : 1;
+        Check(headers.size() == count && headers.back().R() == width, "columns reflow within viewport");
+        if (count != 4) continue;
+        Check(headers[0].w > width * .32f && headers[0].w < width * .44f && headers[2].w >= 140,
+              "name column shares extra width and full timestamps fit");
+        if (width == 1440) {
+            std::vector<uint8_t> pixels;
+            int w = 0, h = 0;
+            Check(renderer.ReadPixels(&pixels, &w, &h) && w == width && h >= 140, "read first details frame");
+            const auto hasInk = [&](int x, int cy) {
+                for (int y = cy - 8; y < cy + 8; ++y)
+                    for (int i = x; i < x + 10; ++i)
+                        if (pixels[(y * w + i) * 4 + 2] < 180) return true;
+                return false;
+            };
+            for (int x : {44, int(headers[1].x) + 12, int(headers[2].x) + 12, width - 46})
+                Check(hasInk(x, 92) && hasInk(x, 128), "first row aligns with all four headers on first paint");
+            Check(renderer.SavePng(L"details-wide.png"), "save wide columns");
+            click(headers[0].R() - 6);
+            Check(view.VisibleRow(0)->name == listing->rows.back()->name, "sort from trailing space in name header");
+            click(headers[1].R() - 6);
+            Check(view.VisibleRow(1)->name == listing->rows[2]->name, "type column sort");
+            click(headers[2].R() - 6);
+            Check(view.VisibleRow(0)->name == listing->rows.back()->name, "time column sort");
+            click(headers[3].x + 6);
+            Check(view.VisibleRow(0)->name == L"build.log", "size column sort");
+            click(headers[3].x + 6);
+            Check(view.VisibleRow(0)->name == L"Anvil.FileDeck.exe", "reverse size column sort");
+        } else if (width == 840) {
+            Check(renderer.SavePng(L"details-dark-150.png"), "save dark size sort");
+        } else {
+            Check(renderer.SavePng(L"details-compact-125.png"), "save compact columns");
+            Check(view.KeyDown(VK_DOWN) && view.KeyDown(VK_F2), "begin rename in compact details");
+            draw();
+            Check(view.FocusedInput() && view.FocusedInput()->Bounds().R() < headers[1].x,
+                  "rename stays inside name column");
+            view.KeyDown(VK_ESCAPE);
+        }
+    }
+}
+
 void TestViews() {
+    TestDetailColumns();
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(840, 520), "views renderer");
     auto& popups = xgui::PopupHost::Instance();

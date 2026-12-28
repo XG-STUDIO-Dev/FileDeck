@@ -166,6 +166,27 @@ std::wstring TypeLabel(const Entry& entry) {
     return extension + L" 文件";
 }
 
+uint32_t FileNameLayout(Renderer& renderer, const Entry& entry, const TextSpec& spec, float width) {
+    const auto& name = entry.name;
+    const auto full = renderer.AddText(name, spec);
+    if (renderer.TextBounds(full).w <= width) return full;
+
+    // UI Pro 不绘制内联省略号。短扩展名跟在省略号后，窄栏下也能辨认文件类型。
+    std::wstring tail = L"…";
+    const auto dot = name.rfind(L'.');
+    if (!entry.directory && dot != 0 && dot != std::wstring::npos && dot + 1 < name.size())
+        tail.append(name, dot);
+    float limit = width - renderer.TextBounds(renderer.AddText(tail, spec)).w;
+    if (tail.size() > 1 && limit < spec.size * 3) {
+        tail.resize(1);
+        limit = width - renderer.TextBounds(renderer.AddText(tail, spec)).w;
+    }
+    int cut = renderer.TextIndexAt(full, limit);
+    if (cut > 0 && renderer.TextCaretX(full, cut) > limit) --cut;
+    if (cut > 0 && IS_HIGH_SURROGATE(name[cut - 1])) --cut;
+    return renderer.AddText(name.substr(0, cut) + tail, spec, width);
+}
+
 std::wstring ModifiedLabel(uint64_t fileTime) {
     if (!fileTime) return {};
     FILETIME value{static_cast<DWORD>(fileTime), static_cast<DWORD>(fileTime >> 32)}, local{};
@@ -175,10 +196,6 @@ std::wstring ModifiedLabel(uint64_t fileTime) {
     swprintf_s(text, L"%04u/%02u/%02u %02u:%02u", time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute);
     return text;
 }
-
-struct Columns {
-    float nameX, nameW, typeX, typeW, timeX, timeW, sizeX, sizeW;
-};
 
 struct StateLayout {
     Rect card, title, detail, action;
@@ -201,17 +218,25 @@ StateLayout LayoutState(Rect viewport) {
             {card.CX() - 62, y + 38 + gap * 2, 124, 32}};
 }
 
-Columns ColumnsFor(float width) {
-    Columns c{};
-    c.sizeW = width >= 260 ? 88.f : 0.f;
-    c.timeW = width >= 410 ? 144.f : 0.f;
-    c.typeW = width >= 520 ? 104.f : 0.f;
-    c.sizeX = width - 20 - c.sizeW;
-    c.timeX = c.sizeX - c.timeW;
-    c.typeX = c.timeX - c.typeW;
-    c.nameX = 44;
-    c.nameW = std::max(1.f, c.typeX - 12 - c.nameX);
-    return c;
+struct ColumnWidths {
+    float name, type, time, size;
+};
+
+constexpr float kColumnPad = 12.f;
+constexpr float kDetailsRight = 36.f; // 始终给滚动条留位，筛选前后数值不横跳。
+constexpr float kWideDrive = 460.f;
+
+ColumnWidths ColumnsFor(float width, bool computer) {
+    if (computer && width >= kWideDrive) {
+        const float size = std::round((width - 64.f - kDetailsRight) * .52f) + kColumnPad + kDetailsRight;
+        return {width - size, 0, 0, size};
+    }
+    // 先保证日期、大小和短扩展名能完整显示，再把增量按 38:28:22:12 分给四列。
+    const float extra = std::max(0.f, width - 520.f);
+    const float size = width >= 260 ? 104.f + std::round(extra * .12f) : 0.f;
+    const float time = !computer && width >= 410 ? 140.f + std::round(extra * .22f) : 0.f;
+    const float type = width >= 520 ? 88.f + std::round(extra * .28f) : 0.f;
+    return {width - type - time - size, type, time, size};
 }
 
 std::wstring PanelTitle(std::string_view id) {
@@ -409,6 +434,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
     Bind(sortType_, actions_.Get("sort.type"));
     Bind(sortTime_, actions_.Get("sort.time"));
     Bind(sortSize_, actions_.Get("sort.size"));
+    for (auto* header : {&sortName_, &sortType_, &sortTime_, &sortSize_}) header->SetVariant("transparent");
     Bind(viewDetails_, actions_.Get("view.details"));
     Bind(viewList_, actions_.Get("view.list"));
     Bind(viewMedium_, actions_.Get("view.medium"));
@@ -637,6 +663,38 @@ void FileView::Visit(const std::wstring& path) {
     operationStatus_.clear();
 }
 
+void FileView::ColumnHeader::Paint(Renderer& renderer, DrawList& draw, const StyleSnapshot& style) {
+    const auto box = Bounds();
+    if (box.Empty() || content.Empty()) return;
+    if (!Disabled()) {
+        const auto hover = bgHover_.Mix(bgPressed_, PressT());
+        draw.FillRect(box, hover.WithAlpha(hover.a * std::max(HoverT(), PressT())));
+        if (HasState(ControlState::Focused) && FocusVisible())
+            draw.StrokeRound(box.Inflate(-2.f), 3.f, 1.f, focusRing_);
+    }
+    const auto accent = style.ColorOf("surface.accent", fg_);
+    const auto ink = Disabled() ? fgDisabled_ : sorted ? accent :
+                     style.ColorOf("text.secondary", fg_).Mix(fg_, HoverT());
+    TextSpec label;
+    label.family = spec_.family;
+    label.size = 12.f;
+    label.weight = sorted ? 600 : 400;
+    label.lineHeight = 18.f;
+    const auto id = renderer.AddText(text_, label);
+    const float width = renderer.TextBounds(id).w;
+    const float x = numeric ? content.R() - width : content.x;
+    const float cy = box.CY();
+    draw.PushClip(box);
+    draw.Text(id, {x, cy - 9.f, width, 18.f}, ink);
+    if (sorted) {
+        const float cx = numeric ? x - 11.f : x + width + 11.f;
+        const float dy = descending ? 2.f : -2.f;
+        draw.Line({cx - 4.f, cy - dy}, {cx, cy + dy}, 1.5f, ink);
+        draw.Line({cx, cy + dy}, {cx + 4.f, cy - dy}, 1.5f, ink);
+    }
+    draw.PopClip();
+}
+
 void FileView::ToolbarInput::Paint(Renderer& renderer, DrawList& draw, const StyleSnapshot& style) {
     if (epoch_ != renderer.TextEpoch()) {
         epoch_ = renderer.TextEpoch();
@@ -725,7 +783,7 @@ void FileView::UpdateTooltip(Control* target) {
     } else if (target == &sortName_) text = L"按名称排序";
     else if (target == &sortType_) text = L"按类型排序";
     else if (target == &sortTime_) text = L"按修改时间排序";
-    else if (target == &sortSize_) text = L"按大小排序";
+    else if (target == &sortSize_) text = AtComputer() ? L"按总容量排序" : L"按大小排序";
     else if (target == &viewDetails_) text = actions_.Get("view.details").title;
     else if (target == &viewList_) text = actions_.Get("view.list").title;
     else if (target == &viewMedium_) text = actions_.Get("view.medium").title;
@@ -1433,19 +1491,28 @@ void FileView::Layout(Renderer& renderer) {
     mode(viewList_, modeWidth);
     mode(viewMedium_, modeWidth);
     mode(viewLarge_, modeWidth);
-    const auto cols = ColumnsFor(client.w);
-    auto header = [&](Button& control, const Action& action, SortColumn column, float x, float w) {
-        std::wstring label = AtComputer() && column == SortColumn::Size ? L"总容量" : action.title;
-        if (sortColumn_ == column) label += descending_ ? L" ↓" : L" ↑";
-        control.SetText(std::move(label));
+    const bool computer = AtComputer();
+    const auto cols = ColumnsFor(client.w, computer);
+    float columnX = client.x;
+    auto header = [&](ColumnHeader& control, const Action& action, SortColumn column, float width) {
+        const bool size = column == SortColumn::Size;
+        const float left = column == SortColumn::Name ? (computer ? 64.f : 44.f) : kColumnPad;
+        const float right = size || (column == SortColumn::Name && !cols.size) ? kDetailsRight : kColumnPad;
+        const Rect box{columnX, navY + 45, width, 30};
+        columnX += width;
+        control.content = box.Deflate({left, 0, right, 0});
+        control.numeric = size && !(computer && client.w >= kWideDrive);
+        control.sorted = sortColumn_ == column;
+        control.descending = descending_;
+        control.SetText(computer && size ? L"总容量" : action.title);
         control.SetStateBit(ControlState::Disabled, !action.enabled());
-        arrange(control, {client.x + x, navY + 45, w, 30});
+        arrange(control, box);
+        if (keyboardFocus_ == &control && !IsVisible(&control)) ClearKeyboardFocus();
     };
-    header(sortName_, actions_.Get("sort.name"), SortColumn::Name, 22, 84);
-    header(sortType_, actions_.Get("sort.type"), SortColumn::Type, cols.typeX - 20, AtComputer() ? 0.f : std::min(72.f, cols.typeW));
-    header(sortTime_, actions_.Get("sort.time"), SortColumn::Modified, cols.timeX - 20, AtComputer() ? 0.f : std::min(96.f, cols.timeW));
-    header(sortSize_, actions_.Get("sort.size"), SortColumn::Size, cols.sizeX + (AtComputer() ? 8 : 28),
-           std::min(AtComputer() ? 88.f : 72.f, cols.sizeW));
+    header(sortName_, actions_.Get("sort.name"), SortColumn::Name, cols.name);
+    header(sortType_, actions_.Get("sort.type"), SortColumn::Type, cols.type);
+    header(sortTime_, actions_.Get("sort.time"), SortColumn::Modified, cols.time);
+    header(sortSize_, actions_.Get("sort.size"), SortColumn::Size, cols.size);
     const float top = viewMode_ == ViewMode::Details ? navY + 78 : path.B() + 8;
     const float width = std::max(1.f, client.w - 18);
     UpdateGrid(width);
@@ -1464,6 +1531,8 @@ void FileView::Layout(Renderer& renderer) {
         const auto box = ItemBounds(focusIndex_);
         if (IconGrid())
             arrange(rename_, {box.x + 4, box.B() - 34, std::max(1.f, box.w - 8), 32});
+        else if (viewMode_ == ViewMode::Details)
+            arrange(rename_, {sortName_.content.x - 4, box.y + 1, std::max(1.f, sortName_.content.w + 8), box.h - 2});
         else
             arrange(rename_, {box.x + 34, box.y + 1, std::max(1.f, box.w - 60), box.h - 2});
     }
@@ -1498,7 +1567,6 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
     const auto accent = theme_.ColorOf("surface.accent", Color{});
     const auto primary = theme_.ColorOf("text.primary", Color{});
     const auto secondary = theme_.ColorOf("text.secondary", Color{});
-    const auto cols = ColumnsFor(bounds_.w);
     const bool details = viewMode_ == ViewMode::Details;
     const bool list = viewMode_ == ViewMode::List;
     const bool grid = IconGrid();
@@ -1512,6 +1580,10 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
     nameSpec.ellipsis = true;
     TextSpec detailSpec = nameSpec;
     detailSpec.size = 12;
+    if (details && !computer) {
+        nameSpec.lineHeight = detailSpec.lineHeight = 20;
+        nameSpec.ellipsis = false;
+    }
     TextSpec rightSpec = detailSpec;
     rightSpec.align = 2;
     auto cell = [&](const std::wstring& value, float x, float y, float w, const Color& color, const TextSpec& spec) {
@@ -1556,7 +1628,7 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
             DrawIconPlaceholder(dl, row.directory, iconBox, dark_);
         }
         if (git != GitStatus::None && !grid) {
-            const float markerX = details ? bounds_.x + cols.nameX - 8.f : viewport.x + 7.f;
+            const float markerX = details ? sortName_.content.x - 7.f : viewport.x + 7.f;
             dl.FillRound({markerX, rowY + 11.f, 3.f, 14.f}, 1.5f, GitStatusColor(git, dark_, primary));
         }
         if (computer) {
@@ -1574,11 +1646,11 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
             } else if (list) {
                 cell(drive.title, box.x + 40, rowY + 5, box.w - 56, primary, nameSpec);
             } else {
-                const float left = iconBox.R() + 12, right = contentViewport.R() - 16;
-                const bool wide = right - left >= 360;
-                const float split = wide ? right - std::min(292.f, (right - left) * .52f) : left;
-                cell(drive.title, left, rowY + 6, wide ? split - left - 16 : right - left, primary, nameSpec);
-                if (wide) cell(drive.type, left, rowY + 28, split - left - 16, secondary, detailSpec);
+                const float left = sortName_.content.x, right = bounds_.R() - kDetailsRight;
+                const bool wide = bounds_.w >= kWideDrive;
+                const float split = wide ? sortSize_.content.x : left;
+                cell(drive.title, left, rowY + 6, wide ? sortName_.content.w : right - left, primary, nameSpec);
+                if (wide) cell(drive.type, left, rowY + 28, sortName_.content.w, secondary, detailSpec);
                 cell(DriveSpace(drive, row.size), split, rowY + (wide ? 7 : 24), right - split, secondary, detailSpec);
                 meter({split, rowY + (wide ? 34 : 45), right - split, 5});
             }
@@ -1586,11 +1658,18 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
         }
         if (details) {
             const float ty = std::round(rowY + 8);
-            const float bx = bounds_.x;
-            cell(row.name, bx + cols.nameX, ty, cols.nameW, nameColor, nameSpec);
-            if (cols.typeW) cell(TypeLabel(row), bx + cols.typeX, ty, cols.typeW - 8, secondary, detailSpec);
-            if (cols.timeW) cell(ModifiedLabel(row.modified), bx + cols.timeX, ty, cols.timeW - 8, secondary, detailSpec);
-            if (cols.sizeW && !row.directory) cell(SizeLabel(row.size), bx + cols.sizeX, ty, cols.sizeW, secondary, rightSpec);
+            const Rect name{sortName_.content.x, ty, sortName_.content.w, 20};
+            if (!name.Empty()) {
+                dl.PushClip(name);
+                dl.Text(FileNameLayout(renderer, row, nameSpec, name.w), name, nameColor);
+                dl.PopClip();
+            }
+            if (!sortType_.content.Empty())
+                cell(TypeLabel(row), sortType_.content.x, ty, sortType_.content.w, secondary, detailSpec);
+            if (!sortTime_.content.Empty())
+                cell(ModifiedLabel(row.modified), sortTime_.content.x, ty, sortTime_.content.w, secondary, detailSpec);
+            if (!sortSize_.content.Empty() && !row.directory)
+                cell(SizeLabel(row.size), sortSize_.content.x, ty, sortSize_.content.w, secondary, rightSpec);
         } else if (grid)
             cell(row.name, box.x + 9, box.B() - 28, box.w - 18, nameColor, nameSpec);
         else cell(row.name, box.x + 40, rowY + 5, box.w - 56, nameColor, nameSpec);
@@ -1656,6 +1735,17 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
     const float navBottom = address_.Bounds().B() + 6;
     out.FillRect({x0, navY, w, navBottom - navY}, base);
     out.FillRect({x0, area.B() - 30, w, 30}, base);
+    const float px = 1.f / renderer.Scale();
+    if (viewMode_ == ViewMode::Details) {
+        const auto band = sortName_.Bounds().WithWidth(w);
+        out.FillRect(band, Color::Hex(dark_ ? 0xFF25262A : 0xFFF7F8FA));
+        out.FillRect({x0, band.B(), w, px}, line);
+        const auto divider = text.WithAlpha(dark_ ? .22f : .26f);
+        for (const auto* column : {&sortType_, &sortTime_, &sortSize_}) {
+            const auto box = column->Bounds();
+            if (!box.Empty()) out.FillRect({box.x, box.CY() - 8.f, px, 16.f}, divider);
+        }
+    }
     if (IsVisible(&viewDetails_)) {
         const Rect group = Rect::LTRB(viewDetails_.Bounds().x - 5, viewDetails_.Bounds().y - 3,
                                      viewLarge_.Bounds().R() + 5, viewDetails_.Bounds().B() + 3);
@@ -1682,8 +1772,8 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
         out.Text(id, {readOnlyBadge_.x, readOnlyBadge_.CY() - renderer.TextBounds(id).h / 2,
                       readOnlyBadge_.w, renderer.TextBounds(id).h}, theme_.ColorOf("text.primary", text));
     }
-    for (const float y : {navBottom, area.B() - 30}) out.FillRect({x0, y, w, 1}, line);
-    if (viewMode_ == ViewMode::Details) out.FillRect({x0, navY + 75, w, 1}, line);
+    out.FillRect({x0, navBottom, w, px}, line);
+    out.FillRect({x0, area.B() - 30, w, 1}, line);
     const bool error = current_ && current_->complete && current_->error;
     const bool noRows = !list_->ItemCount();
     const auto state = LayoutState(scroll_.Bounds());
@@ -1701,16 +1791,9 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
         out.FillRound(navGroup, 8.f, card);
         out.StrokeRound(navGroup, 8.f, 1.f, line.WithAlpha(.75f));
     }
-    if (viewMode_ == ViewMode::Details) {
-        const Button* activeSort = sortColumn_ == SortColumn::Name ? &sortName_ :
-                                   sortColumn_ == SortColumn::Type ? &sortType_ :
-                                   sortColumn_ == SortColumn::Modified ? &sortTime_ : &sortSize_;
-        if (!activeSort->Bounds().Empty())
-            out.FillRound(activeSort->Bounds().Inflate(-1.f), 5.f,
-                          theme_.ColorOf("surface.accent", Color{}).WithAlpha(dark_ ? .22f : .11f));
-    }
-    DrawIcons(renderer, out);
+    // VirtualList 在 Paint 中更新本帧可见行范围，文件单元格随后按该范围绘制。
     if (IsVisible(&scroll_)) scroll_.Paint(renderer, out, scroll_.Style());
+    DrawIcons(renderer, out);
     for (auto* control : controls_) {
         if (control == &scroll_ || !IsVisible(control)) continue;
         if (control == &crumbs_) out.PushClip(crumbs_.Bounds());
@@ -1896,6 +1979,7 @@ void FileView::Char(wchar_t ch) {
 
 Control* FileView::Hit(Point p) {
     if (IsVisible(&rename_) && rename_.HitBounds().Contains(p)) return &rename_;
+    if (readOnlyBadge_.Contains(p)) return nullptr;
     if (current_ && IsVisible(&crumbs_) && address_.Bounds().Contains(p)) {
         for (size_t i = 0; i < crumbs_.VisibleCount(); ++i) {
             if (crumbs_.VisibleIndexAt(i) + 1 < static_cast<int>(paths_.size()) &&
