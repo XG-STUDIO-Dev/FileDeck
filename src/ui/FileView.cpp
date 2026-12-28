@@ -809,7 +809,6 @@ void FileView::UpdateTooltip(Control* target) {
         layoutDirty_ = true;
     }
     tooltipAnchor_ = target->Bounds();
-    tooltipPlacement_ = 1;
 }
 
 void FileView::ClearTooltip() {
@@ -838,14 +837,7 @@ void FileView::PaintTooltip(Renderer& renderer, DrawList& out) {
     const float gap = 6.f;
     float x = tooltipAnchor_.x + (tooltipAnchor_.w - width) * .5f;
     float y = tooltipAnchor_.y - gap - height;
-    if (tooltipPlacement_ == 0) y = tooltipAnchor_.B() + gap;
-    else if (tooltipPlacement_ == 2) {
-        x = tooltipAnchor_.R() + gap;
-        y = tooltipAnchor_.y + (tooltipAnchor_.h - height) * .5f;
-    } else if (tooltipPlacement_ == 3) {
-        x = tooltipAnchor_.x - gap - width;
-        y = tooltipAnchor_.y + (tooltipAnchor_.h - height) * .5f;
-    }
+    if (y < bounds_.y + 8.f) y = tooltipAnchor_.B() + 12.f; // 留出导航栏下边距和提示阴影。
     x = std::clamp(x, bounds_.x + 8.f, std::max(bounds_.x + 8.f, bounds_.R() - width - 8.f));
     y = std::clamp(y, bounds_.y + 8.f, std::max(bounds_.y + 8.f, bounds_.B() - height - 8.f));
     tooltipRect_ = {x, y, width, height};
@@ -1219,6 +1211,7 @@ void FileView::SetDark(bool dark) {
     if (dark) ApplyFluent2Dark(theme_);
     else ApplyFluent2(theme_);
     theme_.SetNumber("button.font.size", 13, Origin::Code);
+    theme_.SetColor("button.subtle.stroke.disabled", Color::Transparent(), Origin::Code);
     theme_.SetNumber("menubar.padx", 10, Origin::Code);
     theme_.SetDark(dark);
     dark_ = dark;

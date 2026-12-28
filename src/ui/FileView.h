@@ -259,7 +259,6 @@ private:
     std::wstring tooltipText_;
     xgui::Rect tooltipAnchor_;
     xgui::Rect tooltipRect_;
-    int tooltipPlacement_ = 0;
     float tooltipWait_ = 0.f;
     bool tooltipVisible_ = false;
     xgui::Rect bounds_;

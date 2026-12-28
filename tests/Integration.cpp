@@ -2237,6 +2237,11 @@ void CheckTabStrips(Workbench& workbench, xgui::Renderer& renderer) {
     workbench.NewTerminalTab();
     workbench.SelectFileTab(0);
     workbench.SelectTerminalTab(0);
+    const auto project = MakeTabListing(L"C:\\Projects\\Anvil", L"README.md");
+    workbench.Show(project);
+    workbench.Show(MakeTabListing(L"C:\\Projects\\Anvil\\src", L"main.cpp"));
+    Check(workbench.KeyDown(VK_LEFT, shortcut::Alt), "prepare both directions of folder history");
+    workbench.Show(project);
     const auto draw = [&] { workbench.Draw(renderer, renderer.ClientRect()); };
     const auto click = [&](xgui::Point p) {
         workbench.Press(p, false);
@@ -2244,9 +2249,12 @@ void CheckTabStrips(Workbench& workbench, xgui::Renderer& renderer) {
     };
     std::vector<uint8_t> pixels;
     int w = 0, h = 0;
+    const auto read = [&] {
+        Check(renderer.ReadPixels(&pixels, &w, &h), "read tab strips");
+    };
     const auto capture = [&] {
         draw();
-        Check(renderer.ReadPixels(&pixels, &w, &h), "read attached tabs");
+        read();
     };
     const auto rgb = [&](float x, float y) {
         const int col = static_cast<int>(x * renderer.Scale() + .5f);
@@ -2255,37 +2263,72 @@ void CheckTabStrips(Workbench& workbench, xgui::Renderer& renderer) {
         const auto pos = (row * w + col) * 4;
         return std::array{pixels[pos], pixels[pos + 1], pixels[pos + 2]};
     };
-    for (int dpi : {96, 120, 144}) {
+    const auto band = [&](xgui::Rect rect) {
+        const auto px = [&](float v) { return static_cast<int>(v * renderer.Scale() + .5f); };
+        std::vector<uint8_t> result;
+        for (int y = px(rect.y); y < px(rect.B()); ++y) {
+            const auto row = pixels.begin() + y * w * 4;
+            result.insert(result.end(), row + px(rect.x) * 4, row + px(rect.R()) * 4);
+        }
+        return result;
+    };
+    for (int dpi : {96, 120, 144, 192}) {
         renderer.Resize(MulDiv(1320, dpi, 96), MulDiv(800, dpi, 96), static_cast<float>(dpi));
         workbench.SetDark(dpi != 96);
         capture();
         const auto bar = workbench.FileTabBarRect();
-        const float left = bar.x + 6;
-        const auto checkStrip = [&](float bottom, float width) {
+        const float left = bar.x + 8;
+        const xgui::Rect nav{bar.x, bar.B(), 164, 44};
+        const auto buttons = band(nav);
+        for (int i = 0; i < 4; ++i) {
+            auto* button = workbench.HitTest({bar.x + 26 + i * 38, nav.CY()});
+            Check(button && button->Bounds().y > bar.B(), "navigation button below tabs");
+            workbench.Draw(renderer, button->Bounds().Inflate(3));
+        }
+        read();
+        Check(band(nav) == buttons, "partial navigation redraw matches full frame under active tab");
+        const auto checkStrip = [&](float bottom) {
+            constexpr float stride = 164;
             const float px = 1.f / renderer.Scale();
-            const auto surface = rgb(left + 8, bottom + 1);
-            for (float x : {left + 2, left + width - 2}) {
-                for (int dy = 1; dy <= 9; ++dy) {
-                    if (rgb(x, bottom - dy * px) == surface) continue;
-                    std::printf("tab seam: dpi=%d x=%g bottom=%g offset=%d\n", dpi, x, bottom, dy);
-                    Check(false, "tab sides join content without a notch or seam");
-                }
-            }
-            const float divider = left + 2 * width;
-            Check(rgb(divider, bottom - 14) != rgb(divider - px, bottom - 14) &&
-                  rgb(divider - px, bottom - 14) == rgb(divider + px, bottom - 14),
+            const float cy = bottom - bar.h * .5f;
+            const auto bg = rgb(left - 4, cy);
+            const auto active = rgb(left + 10, cy);
+            Check(active != bg && rgb(left + 6, cy) != active, "active tab has a tint and accent");
+            Check(rgb(left + 10, bottom - 3) == bg && rgb(left + 10, bottom - bar.h + 2) == bg,
+                  "tab keeps space above and below");
+            const auto rule = rgb(left + stride, bottom - px);
+            Check(rule != bg && rgb(left + 10, bottom - px) == rule, "divider spans the active tab");
+            const float divider = left + 2 * stride - 2;
+            Check(rgb(divider, cy) != bg && rgb(divider - px, cy) == bg && rgb(divider + px, cy) == bg,
                   "adjacent inactive tabs separated by one pixel");
-            Check(rgb(left + width + 8, bottom - px) != surface, "underline continues under inactive tabs");
         };
-        checkStrip(bar.B(), 164);
-        checkStrip(workbench.TerminalRect().y, 144);
+        checkStrip(bar.B());
+        checkStrip(workbench.TerminalRect().y);
         if (dpi == 96) Check(renderer.SavePng(L"tabs-light.png"), "save light tab strips");
         if (dpi == 144) Check(renderer.SavePng(L"tabs-dark-150.png"), "save dark tab strips");
+
+        workbench.Move({bar.x + 26 + 3 * 38, nav.CY()});
+        workbench.Tick(.4f);
+        capture();
+        const auto hovered = band(nav);
+        const xgui::Rect below{nav.x, nav.B(), 240, 36};
+        const auto header = band(below);
+        workbench.Tick(.4f);
+        capture();
+        Check(band(nav) == hovered, "refresh tooltip leaves navigation buttons unobscured");
+        Check(band(below) != header, "refresh tooltip appears below the navigation buttons");
+        if (dpi == 96) Check(renderer.SavePng(L"tabs-navigation.png"), "save navigation tooltip preview");
+        workbench.Move({left + 40, bar.CY()});
+        workbench.Tick(.4f);
+        capture();
+        Check(band(nav) == buttons && band(below) == header, "entering the tab clears navigation hover and tooltip");
+        workbench.Move({-1, -1});
+        capture();
     }
 
     const auto bar = workbench.FileTabBarRect();
-    const float y = bar.B() - 14;
-    const xgui::Point close{bar.x + 6 + 164 - 15, y};
+    const float y = bar.CY();
+    const xgui::Point close{bar.x + 8 + 160 - 15, y};
     const xgui::Point add{bar.x + 6 + 4 * 164 + 16, y};
     const auto idle = rgb(close.x + 7, y);
     const auto idleAdd = rgb(add.x + 8, y);
@@ -2311,7 +2354,7 @@ void CheckTabStrips(Workbench& workbench, xgui::Renderer& renderer) {
     workbench.SelectTerminalTab(1);
     draw();
     const auto narrow = workbench.FileTabBarRect();
-    const float ty = workbench.TerminalRect().y - 14;
+    const float ty = workbench.TerminalRect().y - narrow.h * .5f;
     Check(renderer.SavePng(L"tabs-narrow-150.png"), "save tab overflow preview");
     click({narrow.R() - 38, y});
     Check(workbench.ActiveFileTab() == 1, "folder overflow previous");
@@ -2393,13 +2436,13 @@ void TestTabs() {
     Check(workbench.Terminal().ScreenText().find(L"tabzero-") != std::wstring::npos,
           "switching back preserves terminal tab 0 session screen");
 
-    const float stripY = workbench.TerminalRect().y - 14.f;
+    const float stripY = workbench.TerminalRect().y - bar.h * .5f;
     const float stripX = workbench.TerminalRect().x + 12.f;
     workbench.Press({stripX, stripY}, false);
     workbench.Release({stripX, stripY});
     Check(workbench.ActiveTerminalTab() == 0, "mouse click terminal tab strip selects session");
     workbench.Draw(renderer, renderer.ClientRect());
-    Check(renderer.SavePng(L"workbench-attached-tabs.png"), "save attached tabs preview");
+    Check(renderer.SavePng(L"workbench-two-tabs.png"), "save two tabs preview");
     Check(workbench.KeyDown('T', shortcut::Ctrl | shortcut::Shift) && workbench.TerminalTabCount() == 3,
           "Ctrl+Shift+T creates another terminal tab");
     workbench.CloseTerminalTab(2);

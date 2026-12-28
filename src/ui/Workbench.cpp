@@ -27,8 +27,9 @@ constexpr float kSideBand = 6.f;
 constexpr float kRowH = 25.f;
 constexpr float kSectionH = 28.f;
 constexpr float kCaptionH = 30.f;
-constexpr float kTabBarH = 32.f;
+constexpr float kTabBarH = 36.f;
 constexpr float kTabInset = 4.f;
+constexpr float kTabGap = 4.f;
 constexpr size_t kMaxTermTabs = 16;
 constexpr float kPaletteRowH = 32.f;
 constexpr int kPaletteRows = 7;
@@ -222,10 +223,11 @@ struct Workbench::TabStrip {
     Rect bar, plus, previous, next;
     bool terminal = false;
     int count = 0, active = 0, first = 0, end = 0;
-    float width = 0;
+    float stride = 0;
 
     Rect Tab(int index) const {
-        return {bar.x + 6.f + (index - first) * width, bar.y + kTabInset, width, bar.h - kTabInset};
+        return {bar.x + 8.f + (index - first) * stride, bar.y + kTabInset,
+                stride - kTabGap, bar.h - 2 * kTabInset};
     }
 
     Rect Close(int index) const {
@@ -254,17 +256,17 @@ Workbench::TabStrip Workbench::ComputeTabs(bool terminal) const {
     const bool add = (!terminal || termTabs_.size() < kMaxTermTabs) && s.bar.w >= 94.f;
     float available = s.bar.w - 10.f - (add ? 28.f : 0.f);
     if (available < 56.f) return s;
-    const float minWidth = terminal ? 88.f : 96.f;
-    const bool overflow = s.count * minWidth > available && s.count > 1 && available >= 100.f;
+    const float minStride = terminal ? 88.f : 96.f;
+    const bool overflow = s.count * minStride > available && s.count > 1 && available >= 100.f;
     if (overflow) available -= 44.f;
-    const int visible = std::clamp(static_cast<int>(available / minWidth), 1, s.count);
+    const int visible = std::clamp(static_cast<int>(available / minStride), 1, s.count);
     // 只在选中项越界时平移，切换同一屏内的标签时保持鼠标下的位置不变。
     s.first = std::clamp(terminal ? firstTermTab_ : firstFileTab_,
                          std::max(0, s.active - visible + 1), std::min(s.active, s.count - visible));
     s.end = s.first + visible;
-    s.width = std::min(available / visible, terminal ? 144.f : 164.f);
+    s.stride = std::min(available / visible, 164.f);
     const Rect last = s.Tab(s.end - 1);
-    float x = last.R() + 4.f;
+    float x = last.R() + 6.f;
     if (add) {
         s.plus = {x, last.CY() - 11.f, 24.f, 22.f};
         x += 28.f;
@@ -2489,11 +2491,11 @@ void Workbench::PaintTopBar(Renderer& renderer) {
 void Workbench::PaintTabs(Renderer& renderer, const TabStrip& strip) {
     if (strip.terminal) firstTermTab_ = strip.first;
     else firstFileTab_ = strip.first;
-    const auto bg = Color::Hex(dark_ ? 0xFF191B20 : 0xFFE5EAF2);
-    const auto surface = strip.terminal ? ActiveTerm().Background() : theme_.ColorOf("surface.base", Color{});
+    const auto bg = Color::Hex(dark_ ? 0xFF191B20 : 0xFFEDF0F5);
     const auto normal = theme_.ColorOf("tabview.fg", Color{});
     const auto selected = theme_.ColorOf("tabview.fg.selected", Color{});
     const auto accent = theme_.ColorOf("surface.accent", Color{});
+    const auto activeBg = bg.Mix(accent, dark_ ? .19f : .13f);
     const auto line = bg.Mix(selected, dark_ ? .16f : .14f);
     const auto hover = theme_.ColorOf("tabview.bg.hover", Color{});
     const auto buttonHover = selected.WithAlpha(dark_ ? .14f : .09f);
@@ -2512,26 +2514,24 @@ void Workbench::PaintTabs(Renderer& renderer, const TabStrip& strip) {
         const auto r = strip.Tab(i);
         const bool active = i == strip.active;
         const bool hot = hotTab_.OnTab(strip.terminal, i);
-        const float x = snap(r.x), right = snap(r.R()), cy = snap(r.CY());
+        const auto face = Rect::LTRB(snap(r.x), snap(r.y), snap(r.R()), snap(r.B()));
+        const float x = face.x, right = face.R(), cy = snap(r.CY());
         if (active) {
-            // 让下圆角落在裁剪区外，实底直接覆盖分隔线，避免拼接矩形留下缺口。
-            const float top = snap(r.y);
-            const Rect outline{x, top, right - x, r.h + 8.f};
-            draw_.FillRound(outline, 7.f, line);
-            draw_.FillRound({x + px, top, outline.w - 2 * px, outline.h}, 7.f - px, accent);
-            draw_.FillRound({x + px, top + snap(2.f), outline.w - 2 * px, outline.h}, 7.f - px, surface);
+            // 局部重绘导航按钮时，标签栏可能完全在脏区外，底色本身也必须止于栏内。
+            draw_.FillRound(face, 6.f, activeBg);
+            draw_.FillRound({x + 5.f, cy - 7.f, 3.f, 14.f}, 1.5f, accent);
         } else {
             if (i > strip.first && i - 1 != strip.active)
-                draw_.FillRect({x, cy - 7.f, px, 14.f}, line);
-            if (hot) draw_.FillRound(r.Inflate(-2.f), 5.f, hover);
+                draw_.FillRect({snap(r.x - kTabGap * .5f), cy - 7.f, px, 14.f}, line);
+            if (hot) draw_.FillRound(face, 6.f, hover);
         }
 
         const auto close = strip.Close(i);
         const bool showClose = !close.Empty() && (active || hot);
         const bool showIcon = r.w >= (strip.terminal ? 100.f : 88.f);
-        const float iconX = x + 11.f;
-        const float textX = showIcon ? iconX + 22.f : x + 9.f;
-        const float textW = (showClose || strip.terminal ? close.x - 4.f : right - 10.f) - textX;
+        const float iconX = x + 14.f;
+        const float textX = showIcon ? iconX + 21.f : x + 13.f;
+        const float textW = (close.Empty() ? right - 10.f : close.x - 3.f) - textX;
         const auto icon = active ? accent : normal;
         auto fg = active ? selected : normal;
         std::wstring title;
