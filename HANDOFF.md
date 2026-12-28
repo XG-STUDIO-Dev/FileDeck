@@ -6,16 +6,19 @@
 
 ## 从哪里继续
 
-1. 先看 `git status --short --branch` 和 `git log -5 --oneline`。交接时 `src/ui/FileView.cpp`、`src/ui/FileView.h`、`tests/Integration.cpp`、`tests/LocalBenchmark.cpp` 有既存未提交改动，涉及默认排序直接引用快照、选区映射测试和基准计时。保留这些改动，提交其他工作时按代码块区分。
-2. `.build/Release` 和 `.build/package` 中的 `FileDeck.exe` 均由上述工作区构建，包含尚未提交的 `FileView` 快照优化。复核界面可直接查看下方列出的离屏截图。
+1. 先看 `git status --short --branch` 和 `git log -5 --oneline`。本次文档更新前仅 `tests/Integration.cpp` 有既存未提交改动：`SampleDrives`、`CheckDriveLines` 和驱动器离屏回归。保留这些改动，提交其他测试时按代码块区分。
+2. 最新功能提交为 `d6a0029`。`.build/Release/FileDeck.exe` 与 `.build/package-tabs/FileDeck.exe` 的 SHA-256 一致。上次打包时 `.build/package/FileDeck.exe` 正在运行，未覆盖该旧版。下次常规安装前确认文件已释放。
 3. 后续优先复核真实设备状态、复制或移动冲突和系统撤销，再按 [PLAN.md](PLAN.md) 的 P2 清单测量性能。`ui.terminal-ui` 已完成剪贴板隔离并纳入常规回归。
+4. [GitHub 仓库浏览与下载](PLAN.md#github-仓库浏览与下载) 仅记录方案，维护者尚未决定启动。拟从公开仓库只读浏览和单文件下载开始，入口为左栏独立工具页。若获确认，先检查 `Workbench.cpp` 的 `kToolPages`、`ToolPageAvailable` 和窄栏页签布局，以及 `FileView`、`RemoteClient`、`src/sidecar/protocol.go` 中的 SFTP 专用判断。当前远程 Provider 仍只有 SFTP。
 
 ## 最近改动与代码入口
 
 ### 左右侧栏
 
-- `Workbench::BuildPanels` 按内容高度排布两侧的标题和列表。标题带数量徽标和强调线，远程连接、磁盘和 Git 提交使用双层文字；`DriveDisplay.h` 与文件区共用磁盘容量格式和占用条绘制。各自的 UI Pro `ScrollView` 负责滚动和滚动条，`PanelRow::Bounds`、`VisibleRect`、`CloseRect` 统一绘制、提示、点击和拖放坐标。标题、收藏和连接行的关闭按钮仅在悬停时显示。
+- `d6a0029`：`Workbench::BuildPanels` 只排布当前工具页的内容。左栏顶部固定标题和关闭按钮，底部页签切换工具箱、远程文件、Git 更改、Git 提交。`pageOffsets_` 在会话内保留各页滚动位置。右栏保持分组折叠，分组标题、收藏和连接行的关闭按钮在悬停时显示。
 - `layout.json` 的 `leftPage` 保存左栏选中的页，`collapsed` 保存右栏折叠状态，`panels` 保存面板显隐。左栏 `PageTitle` 和 `PageTab` 位于滚动区外，Git 更改和 Git 提交分别开关。离开仓库时暂时显示可用页，保留原页选择。
+- `2caed82`：右栏“标签”只列出手动标记的本地目录。右键单个文件夹 → “编辑标签…” → 输入 `review, done` → Enter 保存。右栏单击打开、右键编辑、清空保存移除。`folder.tags` 通过 `SetTagHook` 调用 `Workbench::EditTags`，`SaveTags` 在后台原子写入 `layout.json` 同目录的 `tags.tsv`。路径变更后需要重新标记。
+- `744daaa`：右栏有容量数据的驱动器行高 48 DIP，名称、容量和占用条各自留位。窄栏保留盘符和可用空间，悬停查看完整信息。`DriveDisplay.h` 与中央文件区共用容量格式和占用条绘制。
 - `Main.cpp` 另启一个本地目录 worker 读取驱动器快照，启动时和 `WM_DEVICECHANGE` 后更新右侧“此电脑”分组；真实目录快照到达时也会复用同一份数据。
 
 ### 文件复选框
@@ -109,7 +112,11 @@
 
 ## 验证记录
 
-2026-12-28 在上述工作区完成 Release 构建。`ctest --test-dir .build -C Release -R '^(core\.|ui\.|remote\.)' --output-on-failure` 选中的 26 项 FileDeck 测试全部通过。完整 CTest 列表还包含默认构建不生成的 UI Pro 检查程序；`core.shellmenu` 首轮偶发失败，单独重跑通过。
+2026-12-28 的验证按功能提交记录，均使用当时的工作区（含未提交的驱动器测试）。本次仅更新文档，未重新编译或运行测试。
+
+- `d6a0029`：Release 构建通过，21 项 `ui.*` 和 `core.remote` 共 22 项通过，生成了 Git 更改和提交两个页面的离屏截图。
+- `2caed82`：21 项 `ui.*` 通过，覆盖目录标签编辑、去重、持久化和移除。
+- `744daaa`：完整回归首次通过 25/26，`core.shellmenu` 单独重跑通过。以下为常规构建、完整回归和安装命令：
 
 ```powershell
 cmake --build .build --config Release --parallel 2
@@ -134,7 +141,7 @@ cmake --install .build --config Release --prefix .build/package
 | `ui.tabs` | 同路径标签的操作回执、关闭后的迟到结果、后台快照与终端会话隔离；`CheckTabStrips` 在 100%、125%、150%、200% 检查连体接缝、底部圆弧、分隔线、四个导航按钮的局部重绘及刷新提示的显示和清除，另测选中中间项、窄栏切换和关闭按钮 |
 | `ui.terminal-ui` | `IsolateTerminalClipboard()` 在 COM 初始化前切到非交互窗口站和桌面，隔离失败则退出；覆盖滚动、拖选和复制 |
 | `ui.workbench` | 设置页离屏打开/关闭、主题设置持久化、工作台布局和 Git 面板；顶栏、面板、标签和弹窗视觉状态 |
-| `ui.sidebars` | 左右侧栏独立滚动、分组折叠、关闭按钮命中、远程连接行、拖放高亮裁剪和 100%、125%、150%、200% 离屏状态 |
+| `ui.sidebars` | 左栏切页、滚动位置和选中页恢复，右栏分组折叠、目录标签、驱动器行间距、关闭命中、远程连接行、拖放高亮裁剪和 100%、125%、150%、200% 离屏状态 |
 | `core.operations`、`ui.operations` | 多源文件和嵌套目录复制、单文件移动、剪贴板替身及输入框焦点；空目录、筛选无结果和读取失败恢复入口 |
 | `core.remote` | sidecar 握手、连接失败事件，以及远程面板重新连接入口 |
 
@@ -143,7 +150,7 @@ cmake --install .build --config Release --prefix .build/package
 - 逐项勾选：`checkboxes.png`（同时勾选文件夹和文件，表头半选）、`view-medium.png`（深色图标视图）。
 - 表头与文件行：`details-scrolled.png`（首行滚出一半）、`details-wide.png`（100%）、`details-compact-125.png`（125%）、`details-dark-150.png`（150%）。窄栏截图中可对比同名 `.pdf` 和 `.json` 的扩展名。
 - 标签与工作台：`tabs-light.png`、`tabs-dark-150.png`、`tabs-middle-200.png`（选中中间项）、`tabs-narrow-150.png`、`tabs-navigation.png`（刷新提示）、`workbench-light.png`、`workbench-dark.png`。
-- 侧栏：`sidebar-narrow.png`、`sidebar-dark-125.png`、`sidebar-hover-200.png`。
+- 侧栏：`sidebar-narrow.png`、`sidebar-dark-125.png`、`sidebar-hover-200.png`、`sidebar-tag-editor.png`、`remote-panel.png`、`workbench-git.png`、`workbench-commits.png`。
 - 位置状态：`computer.png`、`computer-devices-150.png`、`remote-empty-200.png`。驱动器截图使用模拟卷信息。
 - 双栏、设置与拖放：`split.png`、`split-compact.png`、`settings-compact.png`、`workbench-settings.png`、`filedrag-folder.png`、`filedrag-tab.png`。
 
@@ -156,7 +163,7 @@ cmake --build .build --config Release --target FileDeckBench --parallel 2
 
 ## 未验证项与已知限制
 
-- **安装包**：本轮已执行 `cmake --install .build --config Release --prefix .build/package`，并核对主程序、`filedeck-sidecar.exe` 和 app-local VC 运行库；全新环境启动和完整手动流程仍未验证。
+- **安装包**：左栏页签版安装到 `.build/package-tabs`，含主程序、`filedeck-sidecar.exe` 和 app-local VC 运行库；全新环境启动和完整手动流程仍未验证。
 - **兼容性与性能**：多显示器跨 DPI 切换、Windows Server 2025 上的 Mica、DirectComposition 和字体回落仍待专项验证。本轮未运行 `FileDeckBench`，首屏耗时、真实 10 万项目目录的滚动帧率和内存占用未验证。
 - **磁盘与文件操作**：空读卡器、无介质光驱和断开的映射盘已用模拟数据覆盖，真实设备仍待验证。尚未在可见资源管理器窗口中人工互拖，同名冲突和系统撤销仍需专项验收。
 - **SFTP**：首版只读。`src/sidecar/server.go` 使用 `ssh.InsecureIgnoreHostKey()`，尚未校验服务器主机指纹，存在连接到冒充服务器的风险。
