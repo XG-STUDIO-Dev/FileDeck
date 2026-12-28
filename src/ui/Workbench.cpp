@@ -226,8 +226,9 @@ struct Workbench::TabStrip {
     float stride = 0;
 
     Rect Tab(int index) const {
-        return {bar.x + 8.f + (index - first) * stride, bar.y + kTabInset,
-                stride - kTabGap, bar.h - 2 * kTabInset};
+        const Rect slot{bar.x + 8.f + (index - first) * stride, bar.y + kTabInset,
+                        stride - kTabGap, bar.h - kTabInset};
+        return index == active ? slot : slot.Deflate({0, 3, 0, 3});
     }
 
     Rect Close(int index) const {
@@ -1460,7 +1461,7 @@ void Workbench::BuildPanels() {
 
     if (bottomShown_) {
         const float x = bottomRect_.x + 10, w = bottomRect_.w - 20, bottom = bottomRect_.B();
-        float y = bottomRect_.y + 4;
+        float y = termTabBarRect_.CY() + (kTabInset - kSectionH) * .5f;
         addSection(y, x, w, bottom, "panel.terminal", L"终端", true);
     }
 }
@@ -2491,12 +2492,12 @@ void Workbench::PaintTopBar(Renderer& renderer) {
 void Workbench::PaintTabs(Renderer& renderer, const TabStrip& strip) {
     if (strip.terminal) firstTermTab_ = strip.first;
     else firstFileTab_ = strip.first;
-    const auto bg = Color::Hex(dark_ ? 0xFF191B20 : 0xFFEDF0F5);
+    const auto bg = Color::Hex(dark_ ? 0xFF17191D : 0xFFE6EAF0);
     const auto normal = theme_.ColorOf("tabview.fg", Color{});
     const auto selected = theme_.ColorOf("tabview.fg.selected", Color{});
     const auto accent = theme_.ColorOf("surface.accent", Color{});
-    const auto activeBg = bg.Mix(accent, dark_ ? .19f : .13f);
-    const auto line = bg.Mix(selected, dark_ ? .16f : .14f);
+    const auto surface = strip.terminal ? ActiveTerm().Background() : theme_.ColorOf("surface.base", Color{});
+    const auto line = bg.Mix(selected, dark_ ? .14f : .12f);
     const auto hover = theme_.ColorOf("tabview.bg.hover", Color{});
     const auto buttonHover = selected.WithAlpha(dark_ ? .14f : .09f);
     const float scale = renderer.Scale();
@@ -2507,6 +2508,32 @@ void Workbench::PaintTabs(Renderer& renderer, const TabStrip& strip) {
     draw_.FillRect(bar, bg);
     draw_.FillRect({bar.x, bar.B() - px, bar.w, px}, line);
     draw_.PushClip(bar);
+    if (strip.first < strip.end) {
+        const auto r = strip.Tab(strip.active);
+        const auto face = Rect::LTRB(snap(r.x), snap(r.y), snap(r.R()), bar.B());
+        // 在栏内补直下沿。向下延伸再裁剪会在导航按钮局部重绘时越界。
+        const auto fillTab = [&](Rect box, float radius, Color color) {
+            draw_.FillRound(box, radius, color);
+            draw_.FillRect({box.x, bar.B() - radius, box.w, radius}, color);
+        };
+        const float radius = snap(8.f);
+        fillTab(face, radius, line);
+        fillTab(face.Deflate({px, px, px, 0}), radius - px, surface);
+
+        // 两侧反向圆弧把竖边接到栏底的单像素分隔线。
+        const float bend = snap(kTabGap);
+        const float y = bar.B() - px - bend;
+        draw_.FillRect({face.x - bend, y, face.w + 2 * bend, bend + px}, surface);
+        const auto join = [&](float x, float angle) {
+            draw_.Circle({x, y}, bend, bg);
+            draw_.Arc({x, y}, bend + px * .5f, angle, 90.f, px, line);
+        };
+        join(face.x - bend, 0.f);
+        join(face.R() + bend, 90.f);
+
+        const float mark = snap(std::min(36.f, face.w * .45f));
+        draw_.FillRound({snap(face.CX() - mark * .5f), face.y, mark, snap(2.f)}, 1.5f, accent);
+    }
     TextSpec spec;
     spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
     spec.size = 12;
@@ -2514,16 +2541,11 @@ void Workbench::PaintTabs(Renderer& renderer, const TabStrip& strip) {
         const auto r = strip.Tab(i);
         const bool active = i == strip.active;
         const bool hot = hotTab_.OnTab(strip.terminal, i);
-        const auto face = Rect::LTRB(snap(r.x), snap(r.y), snap(r.R()), snap(r.B()));
-        const float x = face.x, right = face.R(), cy = snap(r.CY());
-        if (active) {
-            // 局部重绘导航按钮时，标签栏可能完全在脏区外，底色本身也必须止于栏内。
-            draw_.FillRound(face, 6.f, activeBg);
-            draw_.FillRound({x + 5.f, cy - 7.f, 3.f, 14.f}, 1.5f, accent);
-        } else {
+        const float x = snap(r.x), right = snap(r.R()), cy = snap(r.CY());
+        if (!active) {
             if (i > strip.first && i - 1 != strip.active)
                 draw_.FillRect({snap(r.x - kTabGap * .5f), cy - 7.f, px, 14.f}, line);
-            if (hot) draw_.FillRound(face, 6.f, hover);
+            if (hot) draw_.FillRound(r, 6.f, hover);
         }
 
         const auto close = strip.Close(i);

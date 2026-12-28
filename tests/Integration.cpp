@@ -2290,14 +2290,22 @@ void CheckTabStrips(Workbench& workbench, xgui::Renderer& renderer) {
         const auto checkStrip = [&](float bottom) {
             constexpr float stride = 164;
             const float px = 1.f / renderer.Scale();
-            const float cy = bottom - bar.h * .5f;
+            const float top = bottom - bar.h + 4;
+            const float cy = (top + bottom) * .5f;
             const auto bg = rgb(left - 4, cy);
-            const auto active = rgb(left + 10, cy);
-            Check(active != bg && rgb(left + 6, cy) != active, "active tab has a tint and accent");
-            Check(rgb(left + 10, bottom - 3) == bg && rgb(left + 10, bottom - bar.h + 2) == bg,
-                  "tab keeps space above and below");
-            const auto rule = rgb(left + stride, bottom - px);
-            Check(rule != bg && rgb(left + 10, bottom - px) == rule, "divider spans the active tab");
+            const auto surface = rgb(left + 10, bottom + 1);
+            Check(surface != bg && rgb(left + 10, cy) == surface, "active tab uses its content background");
+            Check(rgb(left + 80, top + px) != surface && rgb(left + 40, top + px) == surface,
+                  "accent is centered and inset from the top corners");
+            for (float x : {left + 2, left + 80, left + 158}) {
+                for (int dy = 1; dy <= 9; ++dy)
+                    Check(rgb(x, bottom - dy * px) == surface, "active tab joins content without seams");
+            }
+            Check(rgb(left, bottom - px) == surface && rgb(left + 160 - px, bottom - px) == surface,
+                  "both side borders curve out at the base");
+            const auto rule = rgb(left + stride + 10, bottom - px);
+            Check(rule != bg && rule != surface && rgb(left - 6, bottom - px) == rule,
+                  "bottom divider stops on both sides of the active tab");
             const float divider = left + 2 * stride - 2;
             Check(rgb(divider, cy) != bg && rgb(divider - px, cy) == bg && rgb(divider + px, cy) == bg,
                   "adjacent inactive tabs separated by one pixel");
@@ -2327,7 +2335,7 @@ void CheckTabStrips(Workbench& workbench, xgui::Renderer& renderer) {
     }
 
     const auto bar = workbench.FileTabBarRect();
-    const float y = bar.CY();
+    const float y = bar.CY() + 2;
     const xgui::Point close{bar.x + 8 + 160 - 15, y};
     const xgui::Point add{bar.x + 6 + 4 * 164 + 16, y};
     const auto idle = rgb(close.x + 7, y);
@@ -2344,6 +2352,14 @@ void CheckTabStrips(Workbench& workbench, xgui::Renderer& renderer) {
     const xgui::Point inactiveClose{close.x + 164, y};
     click(inactiveClose);
     Check(workbench.ActiveFileTab() == 1 && workbench.FileTabCount() == 4, "hidden close selects inactive tab");
+    capture();
+    const float baseline = bar.B() - 1.f / renderer.Scale();
+    const float middle = bar.x + 8 + 164 + 80;
+    const auto rule = rgb(middle - 164, baseline);
+    Check(rule == rgb(middle + 164, baseline) && rule != rgb(middle, baseline) &&
+          rgb(middle, baseline) == rgb(middle, bar.B() + 1),
+          "the opening in the divider follows the selected tab");
+    Check(renderer.SavePng(L"tabs-middle-200.png"), "save selected middle tab");
     workbench.Move(close);
     draw();
     click(close);
@@ -2354,7 +2370,7 @@ void CheckTabStrips(Workbench& workbench, xgui::Renderer& renderer) {
     workbench.SelectTerminalTab(1);
     draw();
     const auto narrow = workbench.FileTabBarRect();
-    const float ty = workbench.TerminalRect().y - narrow.h * .5f;
+    const float ty = workbench.TerminalRect().y - narrow.h * .5f + 2;
     Check(renderer.SavePng(L"tabs-narrow-150.png"), "save tab overflow preview");
     click({narrow.R() - 38, y});
     Check(workbench.ActiveFileTab() == 1, "folder overflow previous");
@@ -2436,7 +2452,7 @@ void TestTabs() {
     Check(workbench.Terminal().ScreenText().find(L"tabzero-") != std::wstring::npos,
           "switching back preserves terminal tab 0 session screen");
 
-    const float stripY = workbench.TerminalRect().y - bar.h * .5f;
+    const float stripY = workbench.TerminalRect().y - bar.h * .5f + 2;
     const float stripX = workbench.TerminalRect().x + 12.f;
     workbench.Press({stripX, stripY}, false);
     workbench.Release({stripX, stripY});
