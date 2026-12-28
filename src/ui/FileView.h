@@ -6,6 +6,7 @@
 #include "ui/FileMenu.h"
 #include "ui/GitStatus.h"
 #include "ui/Motion.h"
+#include "ui/Typography.h"
 
 #include <xgui/components/BreadcrumbBar.h>
 #include <xgui/components/Button.h>
@@ -67,7 +68,7 @@ public:
     struct DisplaySettings {
         bool showHidden = true;
         bool showExtensions = true;
-        int fontSize = 14;
+        int fontSize = kUiFontSize;
     };
     struct PaneActions {
         std::function<void()> toggle;
@@ -156,7 +157,7 @@ private:
     struct ColumnHeader final : xgui::Button {
         void Paint(xgui::Renderer&, xgui::DrawList&, const xgui::StyleSnapshot&) override;
         xgui::Rect content;
-        float fontSize = 12.f;
+        float fontSize = kUiFontSize;
         bool numeric = false;
         bool sorted = false;
         bool descending = false;

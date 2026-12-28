@@ -93,8 +93,8 @@ Size FileMenu::MeasurePopup(Renderer* renderer, const Rect& client) {
     row_ = style.Number("menu.item.height", 32);
     pad_ = style.Number("menu.pad.y", 4);
     separator_ = style.Number("menu.sep.height", 9);
-    label_.family = style.TextOf("font.family", L"Segoe UI");
-    SetUiFont(label_, style.Number("menu.font.size", 14), *renderer);
+    label_.family = style.TextOf("font.family", kUiFontFamily);
+    SetUiFont(label_, style.Number("menu.font.size", kUiFontSize), *renderer);
     label_.ellipsis = true;
     hint_ = label_;
     SetUiFont(hint_, style.Number("menu.shortcut.size", 12), *renderer);

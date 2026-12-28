@@ -1,6 +1,5 @@
 #include "ui/FileView.h"
 #include "ui/DriveDisplay.h"
-#include "ui/Typography.h"
 #include "main/FileDrag.h"
 
 #include <xgui/packs/Fluent2.h>
@@ -239,13 +238,17 @@ constexpr float kNameLeft = kIconLeft + 24.f;
 constexpr float kDriveNameLeft = kIconLeft + 44.f;
 constexpr float kWideDrive = 460.f;
 
-ColumnWidths ColumnsFor(float width, bool computer, int fontSize) {
+float DetailFontSize(int fontSize) {
+    return static_cast<float>(std::max(kUiFontSize, fontSize - 2));
+}
+
+ColumnWidths ColumnsFor(float width, bool computer, float detailSize) {
     if (computer && width >= kWideDrive) {
         const float size = std::round((width - kDriveNameLeft - kDetailsRight) * .52f) + kColumnPad + kDetailsRight;
         return {width - size, 0, 0, size};
     }
     // 先保证日期、大小和短扩展名能完整显示，再把增量按 38:28:22:12 分给四列。
-    const float scale = std::max(1.f, (fontSize - 2) / 12.f);
+    const float scale = detailSize / 12.f;
     const float extra = std::max(0.f, width - 520.f * scale);
     const float size = width >= 260 * scale ? std::round(104.f * scale + extra * .12f) : 0.f;
     const float time = !computer && width >= 410 * scale ? std::round(140.f * scale + extra * .22f) : 0.f;
@@ -873,9 +876,7 @@ void FileView::ClearTooltip() {
 
 void FileView::PaintTooltip(Renderer& renderer, DrawList& out) {
     if (!tooltipVisible_ || tooltipText_.empty() || tooltipAnchor_.Empty() || bounds_.Empty()) return;
-    TextSpec spec;
-    spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-    SetUiFont(spec, 12, renderer);
+    auto spec = UiText(theme_, renderer);
     spec.lineHeight = 16;
     spec.wrap = true;
     const float maxTextW = std::min(320.f, std::max(80.f, bounds_.w - 24.f));
@@ -1319,7 +1320,7 @@ void FileView::SetAnimations(bool enabled) {
 void FileView::SetDark(bool dark) {
     if (dark) ApplyFluent2Dark(theme_);
     else ApplyFluent2(theme_);
-    ApplyButtonFont(theme_);
+    ApplyUiFonts(theme_);
     theme_.SetNumber("checkbox.box.size", kCheckSize, Origin::Code);
     theme_.SetColor("button.subtle.stroke.disabled", Color::Transparent(), Origin::Code);
     theme_.SetNumber("menubar.padx", 10, Origin::Code);
@@ -1396,7 +1397,9 @@ void FileView::UpdateRowHeight() {
     const float height = viewMode_ == ViewMode::Details ? (AtComputer() ? 56.f : 36.f) :
                          viewMode_ == ViewMode::List ? 30.f :
                          viewMode_ == ViewMode::MediumIcons ? 86.f : 116.f;
-    list_->SetRowHeight(height + (display_.fontSize - 14) * (AtComputer() && viewMode_ == ViewMode::Details ? 2.f : 1.f));
+    // 12 和 14 共用原来的行高，保留复选框、重命名框和驱动器容量条的空间。
+    const int extra = std::max(0, display_.fontSize - 14);
+    list_->SetRowHeight(height + extra * (AtComputer() && viewMode_ == ViewMode::Details ? 2.f : 1.f));
 }
 
 void FileView::RebuildRows() {
@@ -1600,6 +1603,7 @@ FileDropLocation FileView::DropAt(Point p) const {
 
 void FileView::Layout(Renderer& renderer) {
     const Rect client = hasFrame_ ? frame_ : renderer.ClientRect();
+    if (SyncButtonWeight(theme_, renderer)) layoutDirty_ = true;
     if (!layoutDirty_ && client.w == bounds_.w && client.h == bounds_.h) return;
     if (client.w != bounds_.w && Selecting()) CancelPointer();
     bounds_ = client;
@@ -1658,7 +1662,8 @@ void FileView::Layout(Renderer& renderer) {
     mode(viewMedium_, modeWidth);
     mode(viewLarge_, modeWidth);
     const bool computer = AtComputer();
-    const auto cols = ColumnsFor(client.w, computer, display_.fontSize);
+    const auto detailSize = DetailFontSize(display_.fontSize);
+    const auto cols = ColumnsFor(client.w, computer, detailSize);
     arrange(checkAll_, {client.x + kCheckLeft, navY + 60 - kCheckSize / 2, kCheckSize, kCheckSize});
     if (keyboardFocus_ == &checkAll_ && (!IsVisible(&checkAll_) || checkAll_.Disabled())) ClearKeyboardFocus();
     float columnX = client.x + kIconLeft;
@@ -1669,7 +1674,7 @@ void FileView::Layout(Renderer& renderer) {
         const Rect box{columnX, navY + 45, width, 30};
         columnX += width;
         control.content = box.Deflate({left, 0, right, 0});
-        control.fontSize = display_.fontSize - 2.f;
+        control.fontSize = detailSize;
         control.numeric = size && !(computer && client.w >= kWideDrive);
         control.sorted = sortColumn_ == column;
         control.descending = descending_;
@@ -1755,14 +1760,13 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl, Rect dirty) {
     const bool computer = AtComputer();
     const float iconSize = grid ? (viewMode_ == ViewMode::MediumIcons ? 40.f : 64.f) :
                            computer && details ? 32.f : 16.f;
-    TextSpec nameSpec;
-    nameSpec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-    SetUiFont(nameSpec, display_.fontSize - (grid ? 1.f : 0.f), renderer);
+    const int nameSize = std::max(kUiFontSize, display_.fontSize - (grid ? 1 : 0));
+    auto nameSpec = UiText(theme_, renderer, static_cast<float>(nameSize));
     nameSpec.align = grid ? 1 : 0;
     nameSpec.ellipsis = true;
     TextSpec detailSpec = nameSpec;
-    SetUiFont(detailSpec, display_.fontSize - 2.f, renderer);
-    const float lineHeight = display_.fontSize + 6.f;
+    SetUiFont(detailSpec, DetailFontSize(display_.fontSize), renderer);
+    const float lineHeight = std::max(20.f, display_.fontSize + 6.f);
     if (details && !computer) {
         nameSpec.lineHeight = detailSpec.lineHeight = lineHeight;
         nameSpec.ellipsis = false;
@@ -1954,9 +1958,7 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
     if (!readOnlyBadge_.Empty()) {
         const auto accent = theme_.ColorOf("surface.accent", Color{});
         out.FillRound(readOnlyBadge_, 5, accent.WithAlpha(dark_ ? .22f : .12f));
-        TextSpec spec;
-        spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-        SetUiFont(spec, 12, renderer);
+        auto spec = UiText(theme_, renderer);
         spec.align = 1;
         const auto id = renderer.AddText(L"只读", spec, readOnlyBadge_.w);
         out.Text(id, {readOnlyBadge_.x, readOnlyBadge_.CY() - renderer.TextBounds(id).h / 2,
@@ -2001,13 +2003,11 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
     if (!list_->ItemCount() && scroll_.Bounds().Intersects(dirty)) {
         const auto state = LayoutState(scroll_.Bounds(), current_, !filter_.Text().empty());
         if (!state.folder.Empty()) DrawEmptyFolder(out, state.folder, dark_);
-        TextSpec title;
-        title.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-        SetUiFont(title, state.detail.Empty() ? 13.f : state.folder.Empty() ? 15.f : 17.f, renderer);
+        auto title = UiText(theme_, renderer, state.detail.Empty() ? kUiFontSize : state.folder.Empty() ? 15.f : 17.f);
         title.align = 1;
         title.ellipsis = true;
         TextSpec detail = title;
-        SetUiFont(detail, 13, renderer);
+        SetUiFont(detail, kUiFontSize, renderer);
         std::wstring titleText;
         std::wstring detailText;
         if (!current_) {
@@ -2041,8 +2041,7 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
     }
     if (IsVisible(&rename_)) rename_.Paint(renderer, out, rename_.Style());
 
-    TextSpec label;
-    SetUiFont(label, 12, renderer);
+    const auto label = UiText(theme_, renderer);
     auto write = [&](const std::wstring& value, float x, float y) {
         const auto id = renderer.AddText(value, label);
         out.Text(id, {x, y, renderer.TextBounds(id).w, 20}, text);
