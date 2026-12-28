@@ -7,11 +7,16 @@
 ## 从哪里继续
 
 1. 先看 `git status --short --branch` 和 `git log -5 --oneline`。`tests/Integration.cpp` 有既存未提交改动：`SampleDrives`、`CheckDriveLines` 和驱动器离屏回归。保留这些改动，提交其他测试时按代码块区分。
-2. Git 页签和根目录识别修复已安装到 `.build/package` 和 `.build/package-tabs`。两处的主程序、sidecar 均与 `.build/Release` 下对应文件的 SHA-256 一致。
+2. 空文件夹新版已安装到 `.build/package` 和 `.build/package-tabs`。两处的主程序、sidecar 均与 `.build/Release` 下对应文件的 SHA-256 一致。
 3. 后续优先复核真实设备状态、复制或移动冲突和系统撤销，再按 [PLAN.md](PLAN.md) 的 P2 清单测量性能。`ui.terminal-ui` 已完成剪贴板隔离并纳入常规回归。
 4. [GitHub 仓库浏览与下载](PLAN.md#github-仓库浏览与下载) 仅记录方案，维护者尚未决定启动。拟从公开仓库只读浏览和单文件下载开始，入口为左栏独立工具页。若获确认，先检查 `Workbench.cpp` 的 `kToolPages`、`PanelVisible` 和窄栏页签布局，以及 `FileView`、`RemoteClient`、`src/sidecar/protocol.go` 中的 SFTP 专用判断。当前远程 Provider 仍只有 SFTP。
 
 ## 最近改动与代码入口
+
+### 空文件夹
+
+- `FileView.cpp` 的 `LayoutState` 按列表可用高度居中安排图形、文字和操作。`DrawEmptyFolder` 只在目录确实为空时绘制；筛选无结果、仅有隐藏项、读取失败和加载中保留各自的提示。按钮继续走 `EmptyAction`，本地新建文件夹，SFTP 和“此电脑”刷新。
+- `ui.locations` 在 100%、125%、150%、200% 下检查按钮边界、文件拖入目标和筛选切换。`ui.operations` 验证新建，`ui.panes` 验证双栏空目录。
 
 ### 左右侧栏
 
@@ -74,7 +79,7 @@
 - 标题栏增加窗口按钮分隔线；顶栏的文件操作按钮归入统一的圆角操作组。
 - 文件夹标签和终端标签统一活动态、悬停态、关闭按钮反馈。侧栏使用内缩的分隔线，当前路径显示强调条。
 - 文件列表增加导航按钮组、当前排序列提示、列表行分隔线、视图按钮悬停态和更清晰的选中态。
-- 空目录、筛选无结果、读取失败和加载状态使用独立卡片，按钮绘制在卡片上层；状态栏的 Watch 提示改为轻量徽章。
+- 状态栏的 Watch 提示改为轻量徽章。原先的空状态卡片已替换为居中提示，见[空文件夹](#空文件夹)。
 - 终端内容区、SFTP 对话框、命令面板和设置页补充分隔线、边框和错误提示颜色。
 
 ### `b3f72db` · 文件列表状态和远程连接错误恢复
@@ -115,6 +120,7 @@
 
 2026-12-28 的验证按功能记录，均使用当时的工作区（含未提交的驱动器测试）。
 
+- 空文件夹：Release 构建和 22 项 `ui.*` 离屏回归通过。
 - Git 页签和根目录识别：Release 构建和 27 项回归通过。`ui.git` 从非仓库进入真实仓库根目录、进入 `src` 再返回，验证空闲时唤醒和旧结果丢弃。另在 `D:\XGstudio\XGStudio-cpp-UI-Pro` 和 `.git` 为文件的临时 worktree 跑过同一离屏测试。实际开发目录的 `.git` 时间戳有一次变化，来源未确认；改用独立临时仓库检查写入时间后，重跑 `ui.git`、`ui.workbench`、`ui.sidebars` 和上述两条路径均通过。
 - `d6a0029`：Release 构建通过，21 项 `ui.*` 和 `core.remote` 共 22 项通过，生成了 Git 更改和提交两个页面的离屏截图。
 - `2caed82`：21 项 `ui.*` 通过，覆盖目录标签编辑、去重、持久化和移除。
@@ -150,6 +156,7 @@ cmake --install .build --config Release --prefix .build/package
 
 离屏预览位于 `.build/`，由相应测试生成：
 
+- 空文件夹：`empty-folder.png`、`empty-folder-dark-125.png`、`empty-folder-narrow-150.png`、`split-empty.png`。
 - 逐项勾选：`checkboxes.png`（同时勾选文件夹和文件，表头半选）、`view-medium.png`（深色图标视图）。
 - 表头与文件行：`details-scrolled.png`（首行滚出一半）、`details-wide.png`（100%）、`details-compact-125.png`（125%）、`details-dark-150.png`（150%）。窄栏截图中可对比同名 `.pdf` 和 `.json` 的扩展名。
 - 标签与工作台：`tabs-light.png`、`tabs-dark-150.png`、`tabs-middle-200.png`（选中中间项）、`tabs-narrow-150.png`、`tabs-navigation.png`（刷新提示）、`workbench-light.png`、`workbench-dark.png`。

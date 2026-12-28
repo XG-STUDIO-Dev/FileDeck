@@ -177,24 +177,50 @@ std::wstring ModifiedLabel(uint64_t fileTime) {
 }
 
 struct StateLayout {
-    Rect card, title, detail, action;
+    Rect folder, title, detail, action;
 };
 
-StateLayout LayoutState(Rect viewport) {
-    // 终端拖到最高时，详细信息视图只剩约一行。此时让操作与标题并排。
-    const float padX = viewport.w < 320 ? 4.f : 18.f;
-    const float padY = std::clamp((viewport.h - 150.f) / 2, 2.f, 24.f);
-    const Rect card{viewport.x + padX, viewport.y + padY, std::max(1.f, viewport.w - padX * 2),
-                    std::clamp(viewport.h - padY * 2, 1.f, 150.f)};
-    if (card.h < 86.f) {
-        const Rect action{card.R() - 108, card.CY() - 15, 104, 30};
-        return {card, {card.x + 4, card.CY() - 10, std::max(1.f, card.w - 116), 20}, {}, action};
+StateLayout LayoutState(Rect viewport, const Snapshot& current, bool filtered) {
+    const bool action = current && current->complete;
+    const bool folder = action && !current->error && !filtered && current->rows.empty() && current->path != kComputerPath;
+    const float cx = viewport.CX();
+    const float width = std::max(1.f, viewport.w - 16);
+    // 终端拉高后先收起插图和说明，最后一行留给标题和操作。
+    if (action && viewport.h < 76) {
+        const float w = std::min(width, 250.f);
+        return {{}, {cx - w / 2, viewport.CY() - 10, std::max(1.f, w - 112), 20}, {},
+                {cx + w / 2 - 104, viewport.CY() - 15, 104, 30}};
     }
-    const float y = card.y + std::min(22.f, (card.h - 76.f) / 2);
-    const float gap = card.h < 110 ? 1.f : 7.f;
-    const float w = std::max(1.f, card.w - 16);
-    return {card, {card.x + 8, y, w, 20}, {card.x + 8, y + 20 + gap, w, 18},
-            {card.CX() - 62, y + 38 + gap * 2, 124, 32}};
+    const bool detail = viewport.h >= (action ? 110.f : 60.f);
+    const float iconH = folder && viewport.h >= 168 ? std::min(64.f, viewport.h - 128) : 0.f;
+    const float iconSpace = iconH ? iconH + 14 : 0;
+    const float detailSpace = detail ? 24.f : 0.f;
+    const float buttonGap = detail ? 16.f : 8.f;
+    const float height = iconSpace + 24 + detailSpace + (action ? buttonGap + 32 : 0);
+    const float y = viewport.y + std::round((viewport.h - height) * .45f);
+    StateLayout state;
+    if (iconH) state.folder = {cx - iconH * .625f, y, iconH * 1.25f, iconH};
+    state.title = {cx - width / 2, y + iconSpace, width, 24};
+    if (detail) state.detail = {state.title.x, state.title.B() + 4, width, 20};
+    if (action) state.action = {cx - 64, state.title.B() + detailSpace + buttonGap, 128, 32};
+    return state;
+}
+
+void DrawEmptyFolder(DrawList& out, Rect box, bool dark) {
+    const float u = box.h / 64.f;
+    auto panel = [&](float x, float y, float w, float h, float radius, Color color) {
+        out.FillRound({box.x + x * u, box.y + y * u, w * u, h * u}, radius * u, color);
+    };
+    const auto back = Color::Hex(dark ? 0xFFBC7926 : 0xFFD88C23);
+    const auto front = Color::Hex(dark ? 0xFFEFB34A : 0xFFFFC451);
+    panel(8, 57, 64, 6, 3, Color::Black(dark ? .24f : .07f));
+    panel(5, 3, 30, 24, 5, back);
+    out.Line({box.x + 30 * u, box.y + 8 * u}, {box.x + 39 * u, box.y + 17 * u}, 10 * u, back);
+    panel(5, 12, 70, 44, 5, back);
+    panel(9, 17, 62, 24, 3, Color::Hex(dark ? 0xFFFFDA95 : 0xFFFFEDC3));
+    panel(2, 23, 76, 37, 6, Color::Hex(dark ? 0xFFFFD57A : 0xFFFFDF8A));
+    panel(2, 25, 76, 35, 6, front);
+    panel(12, 47, 18, 3, 1.5f, Color::White(.72f));
 }
 
 struct ColumnWidths {
@@ -458,7 +484,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
     }
     retry_.SetText(L"重试");
     clearFilter_.SetText(L"清除筛选");
-    for (auto* button : {&retry_, &clearFilter_, &emptyAction_}) button->SetVariant("secondary");
+    for (auto* button : {&retry_, &clearFilter_}) button->SetVariant("secondary");
     AddMenu("menu.file", {"folder.address", "folder.refresh", "folder.up", "", "file.open",
                           "file.copy", "file.cut", "file.paste", "", "folder.new", "file.rename", "file.delete",
                           "", "pane.copy", "pane.move", "", "favorite.add", "app.close"});
@@ -1600,9 +1626,6 @@ void FileView::Layout(Renderer& renderer) {
     button(refresh_, actions_.Get("folder.refresh"), 3, L"↻");
     retry_.SetStateBit(ControlState::Disabled, !actions_.Get("folder.retry").enabled());
     clearFilter_.SetStateBit(ControlState::Disabled, !actions_.Get("folder.clearFilter").enabled());
-    const auto& emptyAction = EmptyAction();
-    emptyAction_.SetText(emptyAction.title);
-    emptyAction_.SetStateBit(ControlState::Disabled, !emptyAction.enabled());
     const float filterWidth = client.w >= 420 ? std::clamp(client.w * .24f, 132.f, 230.f) : 0.f;
     const float filterX = client.w - filterWidth - 12;
     const float pathX = 20.f + 4 * step;
@@ -1663,7 +1686,14 @@ void FileView::Layout(Renderer& renderer) {
     const float width = std::max(1.f, client.w - 18);
     UpdateGrid(width);
     arrange(scroll_, {client.x + kViewportLeft, top, width, std::max(1.f, client.B() - top - 32)});
-    const auto state = LayoutState(scroll_.Bounds());
+    const auto state = LayoutState(scroll_.Bounds(), current_, !filter_.Text().empty());
+    if (IsVisible(&emptyAction_)) {
+        const auto& action = EmptyAction();
+        emptyAction_.SetText(action.title);
+        emptyAction_.SetGlyph(icons_ && !state.detail.Empty() ? action.glyph : 0);
+        emptyAction_.SetVariant(action.id == "folder.new" ? "primary" : "secondary");
+        emptyAction_.SetStateBit(ControlState::Disabled, !action.enabled());
+    }
     for (auto* control : {&retry_, &clearFilter_, &emptyAction_}) {
         if (IsVisible(control)) arrange(*control, state.action);
         else {
@@ -1934,17 +1964,6 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
     }
     out.FillRect({x0, navBottom, w, px}, line);
     out.FillRect({x0, area.B() - 30, w, 1}, line);
-    const bool error = current_ && current_->complete && current_->error;
-    const bool noRows = !list_->ItemCount();
-    const auto state = LayoutState(scroll_.Bounds());
-    if (error || noRows) {
-        const auto& stateCard = state.card;
-        out.FillRound(stateCard, 10.f, base);
-        out.StrokeRound(stateCard, 10.f, 1.f, line.WithAlpha(.8f));
-        const auto accent = theme_.ColorOf("surface.accent", Color{});
-        out.FillRound({stateCard.x + 1.f, stateCard.y + 1.f, std::max(1.f, stateCard.w - 2.f), 3.f},
-                      2.f, accent.WithAlpha(.72f));
-    }
     if (!back_.Bounds().Empty() && !refresh_.Bounds().Empty()) {
         const Rect navGroup = Rect::LTRB(back_.Bounds().x - 4.f, back_.Bounds().y - 2.f,
                                          refresh_.Bounds().R() + 4.f, back_.Bounds().B() + 2.f);
@@ -1979,15 +1998,17 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
         drawMode(viewMedium_, ViewMode::MediumIcons);
         drawMode(viewLarge_, ViewMode::LargeIcons);
     }
-    if (error || noRows) {
+    if (!list_->ItemCount() && scroll_.Bounds().Intersects(dirty)) {
+        const auto state = LayoutState(scroll_.Bounds(), current_, !filter_.Text().empty());
+        if (!state.folder.Empty()) DrawEmptyFolder(out, state.folder, dark_);
         TextSpec title;
         title.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-        title.size = state.detail.Empty() ? 13.f : 15.f;
+        title.size = state.detail.Empty() ? 13.f : state.folder.Empty() ? 15.f : 17.f;
         title.weight = 600;
         title.align = 1;
         title.ellipsis = true;
         TextSpec detail = title;
-        detail.size = 12;
+        detail.size = 13;
         detail.weight = 400;
         std::wstring titleText;
         std::wstring detailText;
@@ -1997,7 +2018,7 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
         } else if (!current_->complete) {
             titleText = L"正在读取…";
             detailText = Rows().empty() ? L"正在准备文件列表，请稍候。" : L"已显示部分结果，仍在读取目录。";
-        } else if (error) {
+        } else if (current_->error) {
             titleText = L"无法读取此位置";
             detailText = ReadFailure(*current_);
         } else if (!filter_.Text().empty()) {
@@ -2009,11 +2030,16 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
         } else {
             titleText = AtComputer() ? L"未找到驱动器" : L"此文件夹为空";
             detailText = AtComputer() ? L"连接设备后，请刷新驱动器列表。" :
-                         AtRemote() ? L"SFTP 仅支持只读浏览。" : L"可以使用“新建文件夹”开始整理此目录。";
+                         AtRemote() ? L"SFTP 仅支持只读浏览。" :
+                         L"拖入文件，或按 " + ShortcutLabel(actions_.Get("file.paste").key) + L" 粘贴";
         }
-        out.Text(renderer.AddText(titleText, title, state.title.w), state.title, theme_.ColorOf("text.primary", text));
-        if (!state.detail.Empty())
-            out.Text(renderer.AddText(detailText, detail, state.detail.w), state.detail, theme_.ColorOf("text.tertiary", text));
+        const auto centered = [&](const std::wstring& content, const TextSpec& spec, Rect box, Color ink) {
+            const auto id = renderer.AddText(content, spec, box.w);
+            box.y += std::round((box.h - renderer.TextBounds(id).h) / 2);
+            out.Text(id, box, ink);
+        };
+        centered(titleText, title, state.title, theme_.ColorOf("text.primary", text));
+        if (!state.detail.Empty()) centered(detailText, detail, state.detail, text);
     }
     if (IsVisible(&rename_)) rename_.Paint(renderer, out, rename_.Style());
 

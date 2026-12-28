@@ -575,7 +575,26 @@ void TestLocations() {
         Check(view.ReadOnlyBadgeRect().Empty(), "read-only badge removed on local navigation");
         auto local = std::make_shared<Listing>();
         local->path = L"C:\\local";
-        local->complete = true;
+        local->complete = local->watching = true;
+        for (const auto height : {184.f, 232.f, 320.f, client.h}) {
+            view.SetFrame({0, 0, client.w, height});
+            show(local);
+            const auto action = view.EmptyActionRect();
+            const auto* list = dynamic_cast<xgui::ScrollView*>(view.HitTest({18, 120}));
+            Check(list && action.y >= list->Bounds().y && action.B() <= list->Bounds().B() &&
+                  action.x >= list->Bounds().x && action.R() <= list->Bounds().R(), "empty action fits above terminal");
+            Check(view.DropAt({18, 120}).directory == local->path, "empty folder accepts a drop");
+            if (height == client.h) {
+                Check(std::abs(action.CX() - list->Bounds().CX()) < 1 && action.y > list->Bounds().CY(),
+                      "center empty folder and place action under illustration");
+                if (dpi == 120) Check(renderer.SavePng(L"empty-folder-dark-125.png"), "dark empty folder");
+                if (dpi == 144) Check(renderer.SavePng(L"empty-folder-narrow-150.png"), "narrow empty folder");
+            }
+        }
+        view.SetFilter(L"example");
+        view.Draw(renderer, client);
+        Check(view.EmptyActionRect().Empty() && !view.ClearFilterRect().Empty(), "filter replaces empty folder action");
+        view.SetFilter({});
         show(local);
         click(view.EmptyActionRect());
         Check(created && opened.empty(), "empty local directory restores new folder action");
@@ -799,6 +818,7 @@ void TestEditing() {
     emptyListing->complete = emptyListing->watching = true;
     view.Show(emptyListing);
     view.Draw(renderer, renderer.ClientRect());
+    Check(renderer.SavePng(L"empty-folder.png"), "light empty folder preview");
     Check(!view.EmptyActionRect().Empty(), "empty state offers new folder action");
     const auto emptyAction = view.EmptyActionRect();
     view.Press({emptyAction.CX(), emptyAction.CY()}, false);
@@ -3340,6 +3360,12 @@ void TestPanes() {
     draw();
     Check(bench.PaneRect(false).w >= 244 && bench.PaneRect(true).w >= 244 &&
           renderer.SavePng(L"split-compact.png"), "both panes usable at minimum size");
+    auto empty = std::make_shared<Listing>(*beta);
+    empty->rows.clear();
+    bench.ShowPane(empty, true);
+    draw();
+    Check(bench.DropAt(row(true)).directory == beta->path && renderer.SavePng(L"split-empty.png"),
+          "empty pane remains a drop target");
     bench.CloseFileTab(bench.ActiveFileTab());
     bench.ShowPane(beta, true);
     Check(!bench.Split() && bench.FileTabCount() == 1 && bench.CurrentPath() == alpha->path &&
