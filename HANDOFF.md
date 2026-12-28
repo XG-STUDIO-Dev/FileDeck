@@ -2,16 +2,23 @@
 
 交接日期：2026-12-28 · 本地分支：`main`
 
-左侧工具页通过底部页签切换，右侧分组可折叠。四种文件视图均支持逐项勾选，详细信息表头支持全选和取消全选。开发约束见 [AGENTS.md](AGENTS.md)，快捷键及使用方法见 [PLAN.md](PLAN.md)。
+最近的界面改动是 `e84bb6c`：以文件夹标签为正文基准，默认列表字号改为 12 DIP，保留已保存的字号。开发约束见 [AGENTS.md](AGENTS.md)，用户设置见 [PLAN.md](PLAN.md#字号与字重)。
 
 ## 从哪里继续
 
-1. 先看 `git status --short --branch` 和 `git log -5 --oneline`。`tests/Integration.cpp` 有既存未提交改动：`SampleDrives`、`CheckDriveLines` 和驱动器离屏回归。保留这些改动，提交其他测试时按代码块区分。
-2. 空文件夹新版已安装到 `.build/package` 和 `.build/package-tabs`。两处的主程序、sidecar 均与 `.build/Release` 下对应文件的 SHA-256 一致。
-3. 后续优先复核真实设备状态、复制或移动冲突和系统撤销，再按 [PLAN.md](PLAN.md) 的 P2 清单测量性能。`ui.terminal-ui` 已完成剪贴板隔离并纳入常规回归。
+1. 先看 `git status --short --branch`、`git diff --cached` 和 `git diff`。交接时有两处既存改动：`src/ui/TerminalPanel.cpp` **已暂存**，`SeedOffscreenTest` 停止 PowerShell 后清空残余输出；`tests/Integration.cpp` **未暂存**，包含 `SampleDrives`、`CheckDriveLines` 和驱动器离屏回归。两处均未纳入字体提交，后续提交请保留各自的暂存状态。
+2. 使用 `.build/package` 验收。已核对 `FileDeck.exe`、`filedeck-sidecar.exe` 的 SHA-256，均与 `.build/Release` 中对应文件一致。`.build/package-tabs` 中两份文件均为旧版本。
+3. 字体优先复核跨显示器 DPI 切换和字体回落。其他待办包括真实设备状态、复制或移动冲突、系统撤销及 [PLAN.md](PLAN.md) 的 P2 性能测量。验收继续使用离屏渲染或隐藏窗口。
 4. [GitHub 仓库浏览与下载](PLAN.md#github-仓库浏览与下载) 仅记录方案，维护者尚未决定启动。拟从公开仓库只读浏览和单文件下载开始，入口为左栏独立工具页。若获确认，先检查 `Workbench.cpp` 的 `kToolPages`、`PanelVisible` 和窄栏页签布局，以及 `FileView`、`RemoteClient`、`src/sidecar/protocol.go` 中的 SFTP 专用判断。当前远程 Provider 仍只有 SFTP。
 
 ## 最近改动与代码入口
+
+### 文件夹标签与正文排版
+
+- `b37c0d5` 移除了选中标签、排序列和侧栏标题的额外加粗。`e84bb6c` 保留文件夹标签的外观，让默认文件名、侧栏正文和常用操作跟随它。`Workbench::PaintTabs`、`PaintRow`、`PaintPalette` 和 `FileView::DrawIcons` 共用 [Typography.h](src/ui/Typography.h) 的 `UiText`。
+- `UiFontWeight` 仅在字号 ≥ 12 DIP 且 `字号 × renderer.Scale()` ≥ 13 物理像素时返回 300，其他情况返回 400。本机的微软雅黑 UI 会把 350 和 400 匹配到同一字形。`ApplyUiFonts` 设置 UI Pro 主题的字体与基础字号；`Workbench::Layout` 和 `FileView::Layout` 在测量前调用 `SyncButtonWeight`，仅在字重变化时写主题，避免反复使控件样式缓存失效。终端输出继续按 libvterm 的粗体属性区分 400 和 700。
+- `FileView::DisplaySettings::fontSize` 默认取 `kUiFontSize`（12）。`Workbench::LoadSettings` 优先读取 `%LOCALAPPDATA%\XGStudio\FileDeck\settings.json` 的 `fontSize`。旧配置仍为 14 时，在“设置 → 文件浏览 → 文件列表字体大小”选 12 即可，无需删除配置。`ApplyDisplaySettings` 同步已打开的标签。
+- `FileView.cpp` 的 `DetailFontSize` 为表头、次要列和列宽计算提供同一字号。图标视图文件名比设置值小 1 DIP，次要列小 2 DIP，均以 12 DIP 为下限。`UpdateRowHeight` 与 `DrawIcons` 在 12、14 两档保留相同的行高和文字行框，16、18 两档随字号增高。
 
 ### 空文件夹
 
@@ -51,7 +58,7 @@
 
 ### `23bf845` · 详细信息列宽和首帧绘制
 
-- `src/ui/FileView.cpp` 的 `ColumnsFor` 按**中央文件区宽度**（DIP）分配列宽。普通目录在 520 DIP 时，名称、类型、修改时间、大小分别占 188、88、140、104 DIP；超出部分按 38%、28%、22%、12% 分配。低于 520、410、260 DIP 时依次隐藏类型、修改时间、大小。
+- `src/ui/FileView.cpp` 的 `ColumnsFor` 按**中央文件区宽度**（DIP）分配列宽。列表字号为 12 或 14 时，普通目录在 520 DIP 下的名称、类型、修改时间、大小分别占 188、88、140、104 DIP；超出部分按 38%、28%、22%、12% 分配。低于 520、410、260 DIP 时依次隐藏类型、修改时间、大小。更大字号按 `DetailFontSize / 12` 放大这些阈值。
 - `FileView::Layout` 统一计算 `ColumnHeader` 的点击范围和内容区。点击列头任意位置可排序，再次点击反转方向；当前列显示强调色和箭头。文件大小靠右，滚动条有固定留位，重命名框限于名称列。
 - `FileNameLayout` 实测文字宽度，优先保留扩展名。当前 UI Pro 的字形渲染器跳过 DirectWrite 内联对象，所以文件名和标签标题使用文本字符 `…`。`FileView::Paint` 先让 `scroll_.Paint` 更新可见范围，再由 `DrawIcons` 绘制本帧文件行。
 - “此电脑”宽度达到 460 DIP 时并排显示名称和容量，较窄时将容量移到名称下方。窄栏 SFTP 只读徽章可能借用表头空间，`FileView::Hit` 会排除徽章区域。
@@ -118,13 +125,17 @@
 
 ## 验证记录
 
-2026-12-28 的验证按功能记录，均使用当时的工作区（含未提交的驱动器测试）。
+2026-12-28 的验证按功能记录，均使用当时的工作区。两轮字体验证均包含上文所列的终端和驱动器测试改动。
 
+- `e84bb6c`：Release 构建、22 项 `ui.*` 回归和安装到 `.build/package` 均成功。对比改动前后的 `tabs-light.png`、`sidebar-dark-125.png`、`tabs-dark-150.png`、`sidebar-hover-200.png`，四档缩放下文件夹标签文字采样区域均为 0 个差异像素。此轮未重跑 `core.*` 和 `remote.*`。
+- `b37c0d5`：Release 构建通过，完整回归首次通过 26/27，`core.shellmenu` 在 `dynamic shell submenu` 处失败，单独重跑通过。`ui.context` 通过。
 - 空文件夹：Release 构建和 22 项 `ui.*` 离屏回归通过。
 - Git 页签和根目录识别：Release 构建和 27 项回归通过。`ui.git` 从非仓库进入真实仓库根目录、进入 `src` 再返回，验证空闲时唤醒和旧结果丢弃。另在 `D:\XGstudio\XGStudio-cpp-UI-Pro` 和 `.git` 为文件的临时 worktree 跑过同一离屏测试。实际开发目录的 `.git` 时间戳有一次变化，来源未确认；改用独立临时仓库检查写入时间后，重跑 `ui.git`、`ui.workbench`、`ui.sidebars` 和上述两条路径均通过。
 - `d6a0029`：Release 构建通过，21 项 `ui.*` 和 `core.remote` 共 22 项通过，生成了 Git 更改和提交两个页面的离屏截图。
 - `2caed82`：21 项 `ui.*` 通过，覆盖目录标签编辑、去重、持久化和移除。
-- `744daaa`：完整回归首次通过 25/26，`core.shellmenu` 单独重跑通过。以下为常规构建、完整回归和安装命令：
+- `744daaa`：完整回归首次通过 25/26，`core.shellmenu` 单独重跑通过。
+
+常规构建、完整回归和安装命令：
 
 ```powershell
 cmake --build .build --config Release --parallel 2
@@ -154,7 +165,9 @@ cmake --install .build --config Release --prefix .build/package
 | `core.operations`、`ui.operations` | 多源文件和嵌套目录复制、单文件移动、剪贴板替身及输入框焦点；空目录、筛选无结果和读取失败恢复入口 |
 | `core.remote` | sidecar 握手、连接失败事件，以及远程面板重新连接入口 |
 
-离屏预览位于 `.build/`，由相应测试生成：
+**字体复核**：构建后运行 `ctest --test-dir .build -C Release -R '^ui\.' --output-on-failure`。修改前先另存要比较的截图，重跑会覆盖同名文件。本机 `.build/weight-review.png` 和 `.build/tab-font-review.png` 分别是两轮手工拼接的对比图（左旧右新），未纳入版本控制。
+
+以下离屏预览位于 `.build/`，由相应测试生成：
 
 - 空文件夹：`empty-folder.png`、`empty-folder-dark-125.png`、`empty-folder-narrow-150.png`、`split-empty.png`。
 - 逐项勾选：`checkboxes.png`（同时勾选文件夹和文件，表头半选）、`view-medium.png`（深色图标视图）。
@@ -177,7 +190,7 @@ cmake --build .build --config Release --target FileDeckBench --parallel 2
 - **兼容性与性能**：多显示器跨 DPI 切换、Windows Server 2025 上的 Mica、DirectComposition 和字体回落仍待专项验证。本轮未运行 `FileDeckBench`，首屏耗时、真实 10 万项目目录的滚动帧率和内存占用未验证。
 - **磁盘与文件操作**：空读卡器、无介质光驱和断开的映射盘已用模拟数据覆盖，真实设备仍待验证。尚未在可见资源管理器窗口中人工互拖，同名冲突和系统撤销仍需专项验收。
 - **SFTP**：首版只读。`src/sidecar/server.go` 使用 `ssh.InsecureIgnoreHostKey()`，尚未校验服务器主机指纹，存在连接到冒充服务器的风险。
-- **间歇性测试失败**：本轮 `core.shellmenu` 的 `dynamic shell submenu` 多次在首次展开时返回空列表，单独重试通过，原因未确认。日志已保留在 `.build/regression-shellmenu.log` 和 `.build/regression-random.log`。早前 `core.remote` 的 `remote sidecar ready` 也曾偶发失败。
+- **间歇性测试失败**：`core.shellmenu` 的 `dynamic shell submenu` 曾多次在首次展开时返回空列表，单独重试通过，原因未确认。历史日志保留在 `.build/regression-shellmenu.log` 和 `.build/regression-random.log`。早前 `core.remote` 的 `remote sidecar ready` 也曾偶发失败。
 
 ## 保留的开发约束
 
