@@ -26,6 +26,11 @@ using namespace xgui;
 
 constexpr float kSideBand = 6.f;
 constexpr float kRowH = 30.f;
+constexpr float kDrivePad = 4.f;
+constexpr float kDriveLineH = 17.f;
+constexpr float kDriveBarGap = 3.f;
+constexpr float kDriveBarH = 3.f;
+constexpr float kDriveRowH = 2 * kDrivePad + 2 * kDriveLineH + kDriveBarGap + kDriveBarH;
 constexpr float kSectionH = 32.f;
 constexpr float kSectionPadding = 4.f;
 constexpr float kSectionGap = 8.f + 2 * kSectionPadding;
@@ -70,15 +75,18 @@ std::wstring FolderTabTitle(const std::wstring& path) {
     return leaf.empty() ? p : leaf;
 }
 
-uint32_t FitTitle(Renderer& renderer, const std::wstring& title, const TextSpec& spec, float width) {
+uint32_t FitTitle(Renderer& renderer, const std::wstring& title, const TextSpec& spec, float width,
+                  size_t suffixStart = std::wstring::npos) {
     const auto id = renderer.AddText(title, spec);
     if (renderer.TextBounds(id).w <= width) return id;
     // UI Pro 的字形渲染器跳过 DirectWrite 内联对象，省略号需作为普通文本绘制。
-    const float limit = std::max(0.f, width - renderer.TextBounds(renderer.AddText(L"…", spec)).w);
+    std::wstring tail = L"…";
+    if (suffixStart != std::wstring::npos) tail.append(title, suffixStart);
+    const float limit = std::max(0.f, width - renderer.TextBounds(renderer.AddText(tail, spec)).w);
     int cut = renderer.TextIndexAt(id, limit);
     if (cut > 0 && renderer.TextCaretX(id, cut) > limit) --cut;
     if (cut > 0 && IS_HIGH_SURROGATE(title[cut - 1])) --cut;
-    return renderer.AddText(title.substr(0, cut) + L'…', spec, width);
+    return renderer.AddText(title.substr(0, cut) + tail, spec, width);
 }
 
 std::string Utf8(const std::wstring& text) {
@@ -1683,7 +1691,7 @@ void Workbench::BuildPanels() {
             else for (const auto& entry : drives_->rows) {
                 const auto& drive = drives_->drives.at(entry->name);
                 auto& row = add(PanelRow::Drive, drive.title, drive.state == DriveInfo::State::Network ? 0xE968 : 0xEDA2,
-                                entry->size ? 38.f : kRowH);
+                                entry->size ? kDriveRowH : kRowH);
                 row.path = entry->name;
                 row.used = DriveUsage(drive, entry->size);
                 row.detail = DriveSpace(drive, entry->size);
@@ -2304,7 +2312,8 @@ void Workbench::Move(xgui::Point point) {
         } else if (row->type == PanelRow::Action && !row->trailing.empty()) text += L"　" + row->trailing;
         else if (row->type == PanelRow::Favorite && close) text = L"取消收藏";
         else if (row->type == PanelRow::RemoteConn && close) text = L"断开连接";
-        else if (row->type == PanelRow::Path || row->type == PanelRow::Favorite || row->type == PanelRow::Drive) text = row->path;
+        else if (row->type == PanelRow::Drive) text = row->text + L"\n" + row->path + L"　" + row->detail;
+        else if (row->type == PanelRow::Path || row->type == PanelRow::Favorite) text = row->path;
         else if (row->type == PanelRow::RemoteNew) text = L"新建 SFTP 连接";
         else if (row->type == PanelRow::RemoteRetry) text += L"；点击重新连接";
         UpdateTooltip(L"panel-row-" + hotKey_ + (close ? L"-close" : L""), row->VisibleRect(),
@@ -3312,18 +3321,31 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
     }
     if (commit || change || retry || drive) spec.size = 12;
     float right = close.Empty() ? r.R() - 8 : close.x - 4;
-    const float primaryY = tall ? r.y + 7 : cy - renderer.TextBounds(renderer.AddText(row.text, spec)).h * .5f;
     const float textWidth = std::max(8.f, right - textX);
-    if (tall && (row.type == PanelRow::RemoteConn || retry || drive)) {
+    if (drive) {
+        spec.lineHeight = kDriveLineH;
+        const auto title = FitTitle(renderer, row.text, spec, textWidth, row.text.rfind(L" ("));
+        if (row.used < 0) {
+            label(title, textX, fg);
+            return;
+        }
+        label(title, textX, fg, r.y + kDrivePad);
+        spec.size = 11;
+        auto space = renderer.AddText(row.detail, spec);
+        if (renderer.TextBounds(space).w > textWidth) space = renderer.AddText(row.trailing, spec);
+        label(space, textX, secondary, r.y + kDrivePad + kDriveLineH);
+        DrawDriveUsage(draw_, {textX, snap(r.B() - kDrivePad - kDriveBarH), textWidth, kDriveBarH},
+                       row.used, secondary, accent);
+        return;
+    }
+    const float primaryY = tall ? r.y + 7 : cy - renderer.TextBounds(renderer.AddText(row.text, spec)).h * .5f;
+    if (tall && (row.type == PanelRow::RemoteConn || retry)) {
         label(FitTitle(renderer, row.text, spec, textWidth), textX, fg, primaryY);
         TextSpec detailSpec = spec;
         detailSpec.size = 11;
         detailSpec.weight = 400;
-        const std::wstring detail = row.type == PanelRow::Drive ? row.detail :
-            (row.trailing.empty() ? row.detail : row.trailing);
+        const auto& detail = row.trailing.empty() ? row.detail : row.trailing;
         label(FitTitle(renderer, detail, detailSpec, textWidth), textX, secondary, r.y + 24);
-        if (row.type == PanelRow::Drive && row.used >= 0)
-            DrawDriveUsage(draw_, {textX, r.B() - 6, textWidth, 3}, row.used, secondary, accent);
         return;
     }
     if (!row.trailing.empty() && !change) {
