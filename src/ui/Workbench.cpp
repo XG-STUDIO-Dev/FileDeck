@@ -397,7 +397,8 @@ std::unique_ptr<Workbench::TermTab> Workbench::MakeTermTab() {
     tab->term = std::make_unique<TerminalPanel>(terminalNotify_);
     tab->term->SetDark(dark_);
     const auto& cur = ActiveView().Current();
-    if (cur && cur->path != kComputerPath && !cur->path.starts_with(L"sftp://")) tab->term->SetCwd(cur->path);
+    if (cur && !cur->error && cur->path != kComputerPath && !cur->path.starts_with(L"sftp://"))
+        tab->term->SetCwd(cur->path);
     if (!terminalRect_.Empty()) tab->term->SetRect(terminalRect_);
     return tab;
 }
@@ -538,11 +539,7 @@ void Workbench::Show(Snapshot snapshot) {
     }
     fileTabs_[target]->view->Show(snapshot);
     fileTabs_[target]->requested = snapshot->path;
-    if (target == activeFile_) {
-        UpdatePath();
-        if (snapshot->complete && snapshot->path != kComputerPath && !snapshot->path.starts_with(L"sftp://"))
-            QueryGit(snapshot->path, true);
-    }
+    if (target == activeFile_) UpdatePath(snapshot->complete);
     layoutDirty_ = true;
 }
 
@@ -572,17 +569,17 @@ void Workbench::RestorePanels() {
     layoutDirty_ = true;
 }
 
-void Workbench::UpdatePath() {
+void Workbench::UpdatePath(bool refresh) {
     const auto& current = ActiveView().Current();
     if (!current) return;
     const std::wstring& path = current->path;
-    if (path == lastPath_) return;
+    const bool changed = path != lastPath_;
+    if (!changed && !refresh) return;
     lastPath_ = path;
     const bool remote = path.starts_with(L"sftp://");
-    if (remote || path == kComputerPath) {
+    if (remote || path == kComputerPath || current->error || !current->complete) {
         git_ = GitInfo{};
         ++gitGeneration_;
-        gitRequested_.clear();
         ApplyGitToViews();
         if (remote) remoteNotice_.clear();
     } else {
@@ -590,18 +587,16 @@ void Workbench::UpdatePath() {
         QueryGit(path);
     }
     layoutDirty_ = true;
-    if (path == kComputerPath) return;
+    if (!changed || path == kComputerPath) return;
     const auto it = std::find(tabs_.begin(), tabs_.end(), path);
     if (it != tabs_.end()) tabs_.erase(it);
     tabs_.insert(tabs_.begin(), path);
     if (tabs_.size() > kMaxTabs) tabs_.resize(kMaxTabs);
 }
 
-void Workbench::QueryGit(const std::wstring& path, bool force) {
-    if (!force && path == gitRequested_) return;
-    gitRequested_ = path;
+void Workbench::QueryGit(const std::wstring& path) {
     const uint64_t generation = ++gitGeneration_;
-    if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    if (path.empty()) return;
     auto state = gitState_;
     std::thread([state, path, generation] {
         GitInfo info;
@@ -649,7 +644,7 @@ void Workbench::QueryGit(const std::wstring& path, bool force) {
             info.commits = SplitLines(log.text);
         }
         std::lock_guard lock(state->mutex);
-        if (state->cancelled) return;
+        if (state->cancelled || state->generation > generation) return;
         state->info = std::move(info);
         state->generation = generation;
         state->ready = true;
@@ -2446,7 +2441,7 @@ void Workbench::PaintTopBar(Renderer& renderer) {
 Workbench::FileTabsGeom Workbench::ComputeFileTabs() const {
     FileTabsGeom g;
     if (fileTabBarRect_.Empty()) return g;
-    const float y = fileTabBarRect_.y + 3.f, h = kFileTabH - 6.f;
+    const float y = fileTabBarRect_.y + 3.f;
     const float x0 = fileTabBarRect_.x + 2.f;
     const float rightLimit = fileTabBarRect_.R() - 36.f;
     const size_t n = std::max<size_t>(1, fileTabs_.size());

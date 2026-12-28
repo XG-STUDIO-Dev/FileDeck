@@ -16,9 +16,11 @@ namespace filedeck {
 inline constexpr wchar_t kComputerPath[] = L"filedeck://computer";
 
 struct DriveInfo {
+    enum class State { Default, NotReady, NoDisc, Network };
     std::wstring title;
     std::wstring type;
     uint64_t freeBytes = 0;
+    State state = State::Default;
 };
 
 struct Entry {
@@ -39,6 +41,7 @@ struct Listing {
     std::wstring detail;   // 错误说明或远程只读提示
     bool complete = false;
     bool watching = false;
+    bool sortedByName = false;   // 文件夹优先，再按名称升序；部分快照也遵守此约定。
 };
 using Snapshot = std::shared_ptr<const Listing>;
 

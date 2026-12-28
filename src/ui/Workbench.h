@@ -203,9 +203,9 @@ private:
     void RefreshPalette();
     int PaletteRowAt(xgui::Point point) const;
     void ExecutePaletteActive();
-    void UpdatePath();
+    void UpdatePath(bool refresh = false);
     void SyncGit();
-    void QueryGit(const std::wstring& path, bool force = false);
+    void QueryGit(const std::wstring& path);
     void ApplyGitToViews();
     GitStatus GitStatusForPath(const std::wstring& path) const;
     void ActivateRow(const PanelRow& row, float pointX);
@@ -332,7 +332,6 @@ private:
 
     std::shared_ptr<GitState> gitState_ = std::make_shared<GitState>();
     uint64_t gitGeneration_ = 0, gitApplied_ = 0;
-    std::wstring gitRequested_;
     GitInfo git_;
 };
 

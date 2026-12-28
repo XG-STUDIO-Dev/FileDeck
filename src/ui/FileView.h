@@ -120,6 +120,7 @@ public:
     const xgui::Rect& RetryRect() const { return retry_.Bounds(); }
     const xgui::Rect& ClearFilterRect() const { return clearFilter_.Bounds(); }
     const xgui::Rect& EmptyActionRect() const { return emptyAction_.Bounds(); }
+    const xgui::Rect& ReadOnlyBadgeRect() const { return readOnlyBadge_; }
 
 private:
     class ToolbarInput final : public xgui::Input {
@@ -163,6 +164,8 @@ private:
     void CopySelection(bool move);
     void PasteClipboard();
     bool AtComputer() const { return current_ && current_->path == kComputerPath; }
+    bool AtRemote() const;
+    const Action& EmptyAction() const;
     bool CanOperate() const;
     void StartOperation(FileOperationRequest request, std::wstring status);
     void SelectResult();
@@ -252,7 +255,7 @@ private:
     float tooltipWait_ = 0.f;
     bool tooltipVisible_ = false;
     xgui::Rect bounds_;
-    xgui::Rect frame_, toolbar_;
+    xgui::Rect frame_, toolbar_, readOnlyBadge_;
     bool hasFrame_ = false;
     SortColumn sortColumn_ = SortColumn::Name;
     bool descending_ = false;

@@ -52,6 +52,7 @@ void TestLocal() {
         std::unique_lock lock(mutex);
         const bool received = ready.wait_for(lock, 4s, [&] {
             auto result = provider.Take();
+            if (result && result->path != kComputerPath) Check(result->sortedByName, "local snapshot sort contract");
             return result && result->complete && matches(*result);
         });
         Check(received, "timeout waiting for directory update");
@@ -71,6 +72,16 @@ void TestLocal() {
     const auto upper = xgfs::Join(dir, L"RENAMED.txt");
     Check(MoveFileW(dest.c_str(), upper.c_str()) != FALSE, "change case");
     waitFor([](const Listing& list) { return list.rows.size() == 2 && list.rows[1]->name == L"RENAMED.txt"; });
+    const auto first = xgfs::Join(dir, L"alpha.txt");
+    Check(xgfs::WriteFile(first, "sort"), "insert before existing file");
+    const auto inOrder = [](const Listing& list) {
+        return list.rows.size() == 3 && list.rows[0]->directory && list.rows[1]->name == L"alpha.txt" &&
+               list.rows[2]->name == L"RENAMED.txt";
+    };
+    waitFor(inOrder);
+    provider.Open(dir);
+    waitFor(inOrder);
+    Check(xgfs::Remove(first), "remove inserted file");
     Check(xgfs::Remove(upper), "remove");
     waitFor([](const Listing& list) { return list.rows.size() == 1; });
     provider.Open(source);
@@ -441,6 +452,129 @@ void TestNavigation() {
     }
 }
 
+void TestLocations() {
+    using State = DriveInfo::State;
+    auto drives = std::make_shared<Listing>();
+    drives->path = kComputerPath;
+    drives->complete = true;
+    auto addDrive = [&](std::wstring root, std::wstring title, std::wstring type, State state) {
+        drives->rows.push_back(std::make_shared<Entry>(root, 0, true));
+        drives->drives.emplace(root, DriveInfo{title, type, 0, state});
+    };
+    addDrive(L"E:\\", L"读卡器 (E:)", L"可移动磁盘", State::NotReady);
+    addDrive(L"F:\\", L"光驱 (F:)", L"光驱", State::NoDisc);
+    addDrive(L"Z:\\", L"网络驱动器 (Z:)", L"网络驱动器", State::Network);
+    auto unplugged = std::make_shared<Listing>(*drives);
+    unplugged->drives.erase(L"E:\\");
+    unplugged->rows.erase(unplugged->rows.begin());
+    auto empty = std::make_shared<Listing>();
+    empty->path = kComputerPath;
+    empty->complete = true;
+    auto remote = std::make_shared<Listing>();
+    remote->path = L"sftp://3/long-folder-name/projects/files";
+    remote->complete = true;
+
+    for (int dpi : {96, 120, 144, 192}) {
+        xgui::Renderer renderer;
+        const int width = dpi == 96 ? 840 : dpi == 120 ? 420 : 252;
+        Check(renderer.InitOffscreen(MulDiv(width, dpi, 96), MulDiv(400, dpi, 96), static_cast<float>(dpi)),
+              "scaled location renderer");
+        const auto client = renderer.ClientRect();
+        std::wstring opened;
+        bool created = false;
+        FileView view([&](std::wstring path) { opened = std::move(path); }, {}, [&](FileOperationRequest request) {
+            Check(request.directory == L"C:\\local" && request.kind == FileOperationKind::NewFolder,
+                  "unexpected write in read-only location");
+            created = true;
+        });
+        view.SetDark(dpi == 120 || dpi == 192);
+        auto show = [&](Snapshot snapshot) {
+            opened.clear();
+            view.Show(std::move(snapshot));
+            view.Draw(renderer, client);
+        };
+        auto click = [&](xgui::Rect rect) {
+            Check(!rect.Empty() && rect.x >= 0 && rect.R() <= client.R(), "location control fits");
+            const auto dip = [dpi](float x) { return MulDiv(static_cast<int>(x), dpi, 96) * 96.f / dpi; };
+            const xgui::Point p{dip(rect.CX()), dip(rect.CY())};
+            view.Press(p, false);
+            view.Release(p);
+        };
+        show(drives);
+        if (dpi == 144) Check(renderer.SavePng(L"computer-devices-150.png"), "save narrow drive preview");
+        Check(view.VisibleRows() == 3 && view.KeyDown(VK_DOWN) && view.KeyDown(VK_F5) &&
+              opened == kComputerPath, "refresh with selected unready drive");
+        show(unplugged);
+        Check(view.VisibleRows() == 2 && !view.SelectedCount() && !view.KeyDown(VK_RETURN),
+              "removed drive must not transfer selection to next drive");
+        Check(view.KeyDown(VK_DOWN) && view.KeyDown(VK_RETURN) && opened == L"F:\\", "open optical drive root");
+        for (const auto error : {ERROR_NOT_READY, ERROR_NO_MEDIA_IN_DRIVE, ERROR_BAD_NETPATH}) {
+            auto failed = std::make_shared<Listing>();
+            failed->path = error == ERROR_BAD_NETPATH ? L"Z:\\" : L"F:\\";
+            failed->complete = true;
+            failed->error = error;
+            show(failed);
+            Check(!view.ActionEnabled("folder.new") && view.ReadOnlyBadgeRect().Empty(), "failed drive actions");
+            click(view.RetryRect());
+            Check(opened == failed->path, "retry unavailable drive by its real root");
+        }
+        Check(view.KeyDown(VK_BACK) && opened == kComputerPath, "leave disconnected drive");
+        for (float height : {232.f, 184.f}) {
+            view.SetFrame({0, 0, client.w, height});
+            show(empty);
+            Check(view.EmptyActionRect().B() < height - 30, "refresh above status bar when terminal expanded");
+            click(view.EmptyActionRect());
+            Check(opened == kComputerPath, "refresh when no devices remain");
+        }
+        view.SetFrame(client);
+        show(remote);
+        const auto badge = view.ReadOnlyBadgeRect();
+        Check(!badge.Empty() && badge.R() <= client.R() && !view.HitTest({badge.CX(), badge.CY()}),
+              "read-only badge outside path and filter hit areas");
+        if (dpi == 192) Check(renderer.SavePng(L"remote-empty-200.png"), "save dark remote preview");
+        click(view.EmptyActionRect());
+        Check(opened == remote->path, "remote empty action refreshes");
+        auto files = std::make_shared<Listing>(*remote);
+        files->rows.push_back(std::make_shared<Entry>(L"remote.txt", 10, false));
+        show(files);
+        Check(view.KeyDown(VK_DOWN) && view.SelectedCount() == 1, "select remote file");
+        for (const auto* id : {"folder.new", "file.copy", "file.cut", "file.paste", "file.rename", "file.delete"})
+            Check(!view.Invoke(id), "SFTP write and transfer actions disabled");
+        using Mode = FileView::ViewMode;
+        for (auto mode : {Mode::List, Mode::MediumIcons, Mode::LargeIcons, Mode::Details}) {
+            view.SetViewMode(mode);
+            show(files);
+            Check(view.KeyDown('L', shortcut::Ctrl), "edit remote address");
+            view.Draw(renderer, client);
+            Check(view.FocusedInput() && view.FocusedInput()->Text() == remote->path, "preserve raw remote address");
+            const auto address = view.FocusedInput()->Bounds();
+            Check(address.Intersect(view.ReadOnlyBadgeRect()).Empty(), "badge clear of address");
+            view.KeyDown(VK_ESCAPE);
+            view.Draw(renderer, client);
+            const auto* crumbs = dynamic_cast<xgui::BreadcrumbBar*>(view.HitTest({address.x + 18, address.CY()}));
+            Check(crumbs && crumbs->VisibleIndexAt(0) == 0, "SFTP root stays visible at narrow widths");
+            click(crumbs->VisibleRectAt(0));
+            Check(opened == L"sftp://3/", "folded root returns to correct remote connection");
+        }
+        show(remote);
+        Check(view.KeyDown('F', shortcut::Ctrl), "filter remote location");
+        view.Char(L'x');
+        view.Draw(renderer, client);
+        Check(view.FocusedInput() && view.FocusedInput()->Bounds().Intersect(badge).Empty() &&
+              view.EmptyActionRect().Empty(), "remote filter and read-only badge do not overlap");
+        click(view.ClearFilterRect());
+        Check(!view.ActionEnabled("folder.clearFilter"), "clear remote filter");
+        show(drives);
+        Check(view.ReadOnlyBadgeRect().Empty(), "read-only badge removed on local navigation");
+        auto local = std::make_shared<Listing>();
+        local->path = L"C:\\local";
+        local->complete = true;
+        show(local);
+        click(view.EmptyActionRect());
+        Check(created && opened.empty(), "empty local directory restores new folder action");
+    }
+}
+
 void TestEditing() {
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(840, 520), "editing renderer");
@@ -547,6 +681,7 @@ void TestEditing() {
     Check(view.KeyDown(VK_DELETE) && popups.ModalBlocking() && requests.empty(), "confirm recycle");
     popups.Tick(.25f);
     view.Draw(renderer, renderer.ClientRect());
+    const float singleHeight = popups.Top()->Bounds().h;
     Check(renderer.SavePng(L"recycle.png"), "save confirmation preview");
     Check(popups.Key(VK_ESCAPE) && !popups.ModalBlocking() && requests.empty(), "cancel recycle");
     popups.Tick(.25f);
@@ -602,9 +737,28 @@ void TestEditing() {
     show(L"notes.txt", L"assets", false);
     opened.clear();
     Check(view.KeyDown('A', shortcut::Ctrl) && view.KeyDown(VK_DELETE), "batch without watcher");
+    popups.Tick(.25f);
+    Check(popups.Top()->Bounds().h >= singleHeight + 39, "two filenames in recycle confirmation");
     popups.Key(VK_RETURN);
     finish({}, L"操作已取消");
     Check(opened == std::vector<std::wstring>{path}, "reconcile possible partial success without watcher");
+    popups.Tick(.25f);
+    auto batch = std::make_shared<Listing>();
+    batch->path = path;
+    batch->complete = batch->watching = true;
+    for (const auto* name : {L"01-报告.txt", L"02-项目资料-归档版本-年度备份-需要保留扩展名.docx",
+                             L"03-image.png", L"04-notes.txt", L"05-list.txt"})
+        batch->rows.push_back(std::make_shared<Entry>(name, 7, false));
+    view.Show(batch);
+    Check(view.KeyDown('A', shortcut::Ctrl) && view.KeyDown(VK_DELETE), "confirm larger batch");
+    popups.Tick(.25f);
+    view.Draw(renderer, renderer.ClientRect());
+    Check(popups.Top()->Bounds().h == singleHeight + 80 && renderer.SavePng(L"recycle-batch.png"),
+          "three preview names and one remainder line");
+    Check(popups.Key(VK_RETURN) && requests.size() == 1 && requests.front().names.size() == batch->rows.size() &&
+          requests.front().names[1] == batch->rows[1]->name, "recycle request uses all original names");
+    finish();
+    popups.Tick(.25f);
 
     auto stateListing = std::make_shared<Listing>();
     stateListing->path = path;
@@ -625,6 +779,7 @@ void TestEditing() {
     failedListing->detail = L"没有访问权限";
     view.Show(failedListing);
     view.Draw(renderer, renderer.ClientRect());
+    Check(view.VisibleRows() == 0 && !view.KeyDown(VK_DOWN), "failed listing hides partial rows behind retry");
     Check(view.ActionEnabled("folder.retry") && !view.RetryRect().Empty(), "read error offers retry action");
     opened.clear();
     const auto retry = view.RetryRect();
@@ -1027,6 +1182,15 @@ void TestOffscreen() {
     view.Show(sorted);
     Check(view.VisibleRow(0)->name == L"folder" && view.VisibleRow(1)->name == L"large.txt",
           "name sort");
+    sorted->rows = {view.VisibleRow(0), view.VisibleRow(1), view.VisibleRow(2), view.VisibleRow(3)};
+    sorted->sortedByName = true;
+    view.Show(sorted);
+    view.SetSort(FileView::SortColumn::Name);
+    Check(view.VisibleRow(0)->directory && view.VisibleRow(1)->name == L"small.txt", "reverse provider order");
+    view.SetSort(FileView::SortColumn::Name);
+    view.SetFilter(L".txt");
+    Check(view.VisibleRows() == 3 && view.VisibleRow(0)->name == L"large.txt", "filter keeps provider order");
+    view.SetFilter({});
     view.SetSort(FileView::SortColumn::Size);
     Check(view.VisibleRow(0)->name == L"folder" && view.VisibleRow(1)->name == L"small.txt" &&
               view.VisibleRow(3)->name == L"large.txt",
@@ -2148,6 +2312,7 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "operations") TestOperations();
         else if (std::string_view(argv[1]) == "shellmenu") TestShellMenu();
         else if (std::string_view(argv[1]) == "navigation") TestNavigation();
+        else if (std::string_view(argv[1]) == "locations") TestLocations();
         else if (std::string_view(argv[1]) == "editing") TestEditing();
         else if (std::string_view(argv[1]) == "context") TestContext();
         else if (std::string_view(argv[1]) == "marquee") TestMarquee();

@@ -22,6 +22,15 @@ bool Before(const Row& a, const Row& b) {
     return order == CSTR_EQUAL ? a->name < b->name : order == CSTR_LESS_THAN;
 }
 
+void SortBatch(Listing& list, size_t sorted) {
+    auto& rows = list.rows;
+    const auto middle = rows.begin() + sorted;
+    if (!std::is_sorted(middle, rows.end(), Before)) std::sort(middle, rows.end(), Before);
+    if (sorted && middle != rows.end() && Before(*middle, middle[-1]))
+        std::inplace_merge(rows.begin(), middle, rows.end(), Before);
+    list.sortedByName = true;
+}
+
 Row MakeRow(const WIN32_FIND_DATAW& data) {
     return std::make_shared<Entry>(data.cFileName,
         (uint64_t{data.nFileSizeHigh} << 32) | data.nFileSizeLow,
@@ -46,9 +55,8 @@ void ApplyChanges(Listing& list, std::unordered_set<std::wstring>& names) {
     names.merge(found);
     std::erase_if(list.rows, [&](const Row& row) { return names.contains(row->name); });
     const auto kept = list.rows.size();
-    std::sort(updates.begin(), updates.end(), Before);
     list.rows.insert(list.rows.end(), updates.begin(), updates.end());
-    std::inplace_merge(list.rows.begin(), list.rows.begin() + kept, list.rows.end(), Before);
+    SortBatch(list, kept);
 }
 
 }
@@ -132,12 +140,18 @@ void LocalDirectory::BrowseComputer(uint64_t generation) {
         std::wstring label = info.type;
         uint64_t total = 0;
         // 列出映射盘时不主动连接共享；空读卡器和光驱也保留入口。
-        if (type != DRIVE_REMOTE && type != DRIVE_UNKNOWN) {
+        if (type == DRIVE_REMOTE) {
+            info.state = DriveInfo::State::Network;
+        } else if (type != DRIVE_UNKNOWN) {
             wchar_t volume[MAX_PATH + 1]{}, fs[64]{};
             if (GetVolumeInformationW(root.c_str(), volume, MAX_PATH + 1, nullptr, nullptr, nullptr, fs, 64)) {
                 if (*volume) label = volume;
                 if (*fs) info.type += std::wstring(L" · ") + fs;
                 xgfs::DiskSpace(root, info.freeBytes, total);
+            } else {
+                const DWORD error = GetLastError();
+                if (error == ERROR_NOT_READY || error == ERROR_NO_MEDIA_IN_DRIVE)
+                    info.state = type == DRIVE_CDROM ? DriveInfo::State::NoDisc : DriveInfo::State::NotReady;
             }
         }
         info.title = label + L" (" + root.substr(0, 2) + L")";
@@ -163,6 +177,7 @@ void LocalDirectory::Browse(const std::wstring& path, uint64_t generation) {
         const auto pattern = xgfs::LongPath(xgfs::Join(path, L"*"));
         const HANDLE find = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data,
                                              FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        size_t sorted = 0;
         if (find == INVALID_HANDLE_VALUE) {
             const DWORD error = GetLastError();
             if (error != ERROR_FILE_NOT_FOUND || !xgfs::IsDir(path)) list.error = error;
@@ -175,6 +190,8 @@ void LocalDirectory::Browse(const std::wstring& path, uint64_t generation) {
                 if (name == L"." || name == L"..") continue;
                 list.rows.push_back(MakeRow(data));
                 if (Clock::now() >= next) {
+                    SortBatch(list, sorted);
+                    sorted = list.rows.size();
                     Publish(list, generation);
                     next = Clock::now() + 16ms;
                 }
@@ -184,7 +201,7 @@ void LocalDirectory::Browse(const std::wstring& path, uint64_t generation) {
             if (generation != generation_) return;
             if (error != ERROR_NO_MORE_FILES) list.error = error;
         }
-        std::sort(list.rows.begin(), list.rows.end(), Before);
+        SortBatch(list, sorted);
         list.complete = true;
         if (list.error) list.watching = false;
         Publish(list, generation);

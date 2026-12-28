@@ -55,6 +55,34 @@ std::wstring SizeLabel(uint64_t bytes) {
     return text;
 }
 
+std::wstring DriveSpace(const DriveInfo& drive, uint64_t total) {
+    if (total) return SizeLabel(drive.freeBytes) + L" 可用，共 " + SizeLabel(total);
+    switch (drive.state) {
+    case DriveInfo::State::Network: return L"未查询网络驱动器容量";
+    case DriveInfo::State::NoDisc: return L"光驱未就绪，请检查光盘";
+    case DriveInfo::State::NotReady: return L"设备未就绪，请检查介质";
+    default: return L"容量不可用";
+    }
+}
+
+std::wstring ReadFailure(const Listing& listing) {
+    if (!listing.detail.empty()) return listing.detail;
+    switch (listing.error) {
+    case ERROR_NOT_READY:
+    case ERROR_NO_MEDIA_IN_DRIVE: return L"设备未就绪，请检查介质后重试。";
+    case ERROR_INVALID_DRIVE:
+    case ERROR_DEVICE_NOT_CONNECTED: return L"设备已断开，请重新连接后重试。";
+    case ERROR_BAD_NETPATH:
+    case ERROR_BAD_NET_NAME:
+    case ERROR_NETWORK_UNREACHABLE:
+    case ERROR_CONNECTION_UNAVAIL:
+    case ERROR_NOT_CONNECTED: return L"网络位置不可用，请检查连接后重试。";
+    case ERROR_ACCESS_DENIED: return L"没有访问此位置的权限。";
+    case ERROR_PATH_NOT_FOUND: return L"找不到此路径，请检查地址。";
+    default: return L"无法读取目录，Windows 错误 " + std::to_wstring(listing.error);
+    }
+}
+
 void Bind(Button& button, const Action& action) {
     button.SetText(action.title);
     button.SetVariant("subtle");
@@ -152,6 +180,27 @@ struct Columns {
     float nameX, nameW, typeX, typeW, timeX, timeW, sizeX, sizeW;
 };
 
+struct StateLayout {
+    Rect card, title, detail, action;
+};
+
+StateLayout LayoutState(Rect viewport) {
+    // 终端拖到最高时，详细信息视图只剩约一行。此时让操作与标题并排。
+    const float padX = viewport.w < 320 ? 4.f : 18.f;
+    const float padY = std::clamp((viewport.h - 150.f) / 2, 2.f, 24.f);
+    const Rect card{viewport.x + padX, viewport.y + padY, std::max(1.f, viewport.w - padX * 2),
+                    std::clamp(viewport.h - padY * 2, 1.f, 150.f)};
+    if (card.h < 86.f) {
+        const Rect action{card.R() - 108, card.CY() - 15, 104, 30};
+        return {card, {card.x + 4, card.CY() - 10, std::max(1.f, card.w - 116), 20}, {}, action};
+    }
+    const float y = card.y + std::min(22.f, (card.h - 76.f) / 2);
+    const float gap = card.h < 110 ? 1.f : 7.f;
+    const float w = std::max(1.f, card.w - 16);
+    return {card, {card.x + 8, y, w, 20}, {card.x + 8, y + 20 + gap, w, 18},
+            {card.CX() - 62, y + 38 + gap * 2, 124, 32}};
+}
+
 Columns ColumnsFor(float width) {
     Columns c{};
     c.sizeW = width >= 260 ? 88.f : 0.f;
@@ -221,6 +270,26 @@ std::unordered_map<std::wstring_view, bool> RowTypes(const std::vector<Row>& row
     return names;
 }
 
+std::wstring RecyclePrompt(const std::vector<Row>& rows) {
+    if (rows.size() == 1) return L"确定要将“" + rows.front()->name + L"”移到回收站吗？";
+    std::wstring text = L"确定要将选中的 " + std::to_wstring(rows.size()) + L" 个项目移到回收站吗？";
+    const size_t shown = std::min<size_t>(3, rows.size());
+    for (size_t i = 0; i < shown; ++i) {
+        const auto& name = rows[i]->name;
+        text += L"\n";
+        if (name.size() <= 22) {
+            text += name;
+        } else {
+            // Dialog 正文不自动换行。保留后缀，避免在 UTF-16 代理对中间截断。
+            const size_t head = IS_HIGH_SURROGATE(name[11]) ? 11 : 12;
+            const size_t tail = name.size() - 9;
+            text += name.substr(0, head) + L"…" + name.substr(tail + IS_LOW_SURROGATE(name[tail]));
+        }
+    }
+    if (shown < rows.size()) text += L"\n另有 " + std::to_wstring(rows.size() - shown) + L" 项";
+    return text;
+}
+
 }
 
 FileView::FileView(std::function<void(std::wstring)> open, std::function<void()> close,
@@ -242,10 +311,10 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
             [this] { return current_ && current_->complete && current_->error; },
             [this] { Navigate(current_->path); }},
         {"file.open", L"打开", 0xE8E5, VK_RETURN,
-            [this] { return selection_.size() == 1 && (Selected()->directory || CanOperate() || IsRemotePath(current_->path)); },
+            [this] { return selection_.size() == 1 && (Selected()->directory || CanOperate() || AtRemote()); },
             [this] {
                 const auto row = Selected();
-                const bool remote = IsRemotePath(current_->path);
+                const bool remote = AtRemote();
                 if (AtComputer()) {
                     Navigate(row->name);
                 } else if (row->directory) {
@@ -335,7 +404,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
     Bind(refresh_, actions_.Get("folder.refresh"));
     Bind(retry_, actions_.Get("folder.retry"));
     Bind(clearFilter_, actions_.Get("folder.clearFilter"));
-    Bind(emptyAction_, actions_.Get("folder.new"));
+    emptyAction_.SetOnPress([this] { ActionRegistry::Invoke(EmptyAction()); });
     Bind(sortName_, actions_.Get("sort.name"));
     Bind(sortType_, actions_.Get("sort.type"));
     Bind(sortTime_, actions_.Get("sort.time"));
@@ -351,7 +420,6 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
     }
     retry_.SetText(L"重试");
     clearFilter_.SetText(L"清除筛选");
-    emptyAction_.SetText(L"新建文件夹");
     for (auto* button : {&retry_, &clearFilter_, &emptyAction_}) button->SetVariant("secondary");
     AddMenu("menu.file", {"folder.address", "folder.refresh", "folder.up", "", "file.open",
                           "file.copy", "file.cut", "file.paste", "", "folder.new", "file.rename", "file.delete",
@@ -651,8 +719,10 @@ void FileView::UpdateTooltip(Control* target) {
     else if (target == &refresh_) text = actions_.Get("folder.refresh").title;
     else if (target == &retry_) text = actions_.Get("folder.retry").title;
     else if (target == &clearFilter_) text = actions_.Get("folder.clearFilter").title;
-    else if (target == &emptyAction_) text = actions_.Get("folder.new").title;
-    else if (target == &sortName_) text = L"按名称排序";
+    else if (target == &emptyAction_) {
+        const auto& action = EmptyAction();
+        text = std::wstring(action.title) + L"　" + ShortcutLabel(action.key);
+    } else if (target == &sortName_) text = L"按名称排序";
     else if (target == &sortType_) text = L"按类型排序";
     else if (target == &sortTime_) text = L"按修改时间排序";
     else if (target == &sortSize_) text = L"按大小排序";
@@ -748,7 +818,7 @@ void FileView::SubmitAddress() {
         Navigate(std::wstring(text));
         return;
     }
-    if (current_ && IsRemotePath(current_->path)) {
+    if (AtRemote()) {
         std::wstring value(text);
         std::replace(value.begin(), value.end(), L'\\', L'/');
         if (value.starts_with(L"/")) Navigate(RemoteRoot(current_->path) + value.substr(1));
@@ -811,9 +881,7 @@ void FileView::SubmitRename() {
 void FileView::ConfirmDelete() {
     auto rows = SelectedRows();
     Blur();
-    const auto target = rows.size() == 1 ? L"“" + rows.front()->name + L"”" :
-                                          L"选中的 " + std::to_wstring(rows.size()) + L" 个项目";
-    deleteDialog_.SetText(L"确定要将" + target + L"移到回收站吗？");
+    deleteDialog_.SetText(RecyclePrompt(rows));
     deleteDialog_.SetOnPrimary([this, path = current_->path, rows = std::move(rows)] {
         if (!CanOperate() || path != current_->path || rows.size() != selection_.size()) return;
         FileOperationRequest request{FileOperationKind::Recycle, path};
@@ -859,9 +927,17 @@ void FileView::PasteClipboard() {
     StartOperation(std::move(request), clipboard.move ? L"正在移动…" : L"正在复制…");
 }
 
+bool FileView::AtRemote() const {
+    return current_ && IsRemotePath(current_->path);
+}
+
 bool FileView::CanOperate() const {
     return operation_ && current_ && current_->complete && !current_->error && !navigating_ && !operationPending_ &&
-           !AtComputer() && !IsRemotePath(current_->path);
+           !AtComputer() && !AtRemote();
+}
+
+const Action& FileView::EmptyAction() const {
+    return actions_.Get(AtComputer() || AtRemote() ? "folder.refresh" : "folder.new");
 }
 
 void FileView::StartOperation(FileOperationRequest request, std::wstring status) {
@@ -1143,14 +1219,18 @@ void FileView::RebuildRows() {
     const auto anchor = VisibleRow(rangeAnchor_);
     const auto previous = SelectedRows();
     visible_.clear();
-    if (current_) {
+    if (current_ && !current_->error) {
         const std::wstring_view query = filter_.Text();
-        for (const auto& row : current_->rows)
-            if (ContainsInsensitive(row->name, query) ||
-                (AtComputer() && ContainsInsensitive(current_->drives.at(row->name).title, query)))
-                visible_.push_back(row);
+        if (query.empty()) {
+            visible_ = current_->rows;
+        } else {
+            for (const auto& row : current_->rows)
+                if (ContainsInsensitive(row->name, query) ||
+                    (AtComputer() && ContainsInsensitive(current_->drives.at(row->name).title, query)))
+                    visible_.push_back(row);
+        }
 
-        std::stable_sort(visible_.begin(), visible_.end(), [this](const Row& a, const Row& b) {
+        const auto before = [this](const Row& a, const Row& b) {
             if (a->directory != b->directory) return a->directory;
             if (sortColumn_ == SortColumn::Size && a->size != b->size)
                 return descending_ ? a->size > b->size : a->size < b->size;
@@ -1163,7 +1243,9 @@ void FileView::RebuildRows() {
             }
             const int order = CompareNames(a->name, b->name);
             return descending_ ? order == CSTR_GREATER_THAN : order == CSTR_LESS_THAN;
-        });
+        };
+        if (!current_->sortedByName || sortColumn_ != SortColumn::Name || descending_)
+            std::stable_sort(visible_.begin(), visible_.end(), before);
     }
 
     list_->SetItemCount((VisibleRows() + columns_ - 1) / columns_);
@@ -1316,13 +1398,26 @@ void FileView::Layout(Renderer& renderer) {
     button(refresh_, actions_.Get("folder.refresh"), 3, L"↻");
     retry_.SetStateBit(ControlState::Disabled, !actions_.Get("folder.retry").enabled());
     clearFilter_.SetStateBit(ControlState::Disabled, !actions_.Get("folder.clearFilter").enabled());
-    emptyAction_.SetStateBit(ControlState::Disabled, !actions_.Get("folder.new").enabled());
+    const auto& emptyAction = EmptyAction();
+    emptyAction_.SetText(emptyAction.title);
+    emptyAction_.SetStateBit(ControlState::Disabled, !emptyAction.enabled());
     const float filterWidth = client.w >= 420 ? std::clamp(client.w * .24f, 132.f, 230.f) : 0.f;
     const float filterX = client.w - filterWidth - 12;
-    // 窄窗口折叠中间路径时，仍给首项“此电脑”留出点击空间。
-    const float pathX = (client.w < 280 ? 8.f : 20.f) + 4 * step;
+    const float pathX = 20.f + 4 * step;
     const float pathRight = filterWidth ? filterX - 14 : filterX;
-    arrange(crumbs_, {client.x + pathX, navY + 6, std::max(1.f, pathRight - pathX), 32});
+    Rect path{client.x + pathX, navY + 6, std::max(1.f, pathRight - pathX), 32};
+    readOnlyBadge_ = {};
+    if (AtRemote()) {
+        // 折叠路径也要能点到 SFTP 根。窄栏借用表头；无表头时地址独占下一行。
+        if (path.w < 174 && viewMode_ == ViewMode::Details) {
+            readOnlyBadge_ = {client.x + 112, navY + 48, 40, 24};
+        } else {
+            readOnlyBadge_ = {path.R() - 34, navY + 10, 40, 24};
+            if (path.w < 174) path = {client.x + 12, navY + 44, client.w - 24, 32};
+            else path.w -= 46;
+        }
+    }
+    arrange(crumbs_, path);
     arrange(address_, crumbs_.Bounds().Inflate(Insets(6, 0, 6, 0)));
     arrange(filter_, filterWidth ? Rect{client.x + filterX, navY + 6, filterWidth, 32} : address_.Bounds());
     constexpr float modeWidth = 32.f;
@@ -1350,28 +1445,18 @@ void FileView::Layout(Renderer& renderer) {
     header(sortTime_, actions_.Get("sort.time"), SortColumn::Modified, cols.timeX - 20, AtComputer() ? 0.f : std::min(96.f, cols.timeW));
     header(sortSize_, actions_.Get("sort.size"), SortColumn::Size, cols.sizeX + (AtComputer() ? 8 : 28),
            std::min(AtComputer() ? 88.f : 72.f, cols.sizeW));
-    const float top = navY + (viewMode_ == ViewMode::Details ? 78.f : 46.f);
+    const float top = viewMode_ == ViewMode::Details ? navY + 78 : path.B() + 8;
     const float width = std::max(1.f, client.w - 18);
     UpdateGrid(width);
     arrange(scroll_, {client.x + 6, top, width, std::max(1.f, client.B() - top - 32)});
-    const bool showRetry = current_ && current_->complete && current_->error;
-    const bool showClearFilter = current_ && current_->complete && !current_->error &&
-                                 visible_.empty() && !filter_.Text().empty();
-    const bool showEmptyAction = current_ && current_->complete && !current_->error &&
-                                 visible_.empty() && filter_.Text().empty();
-    const float actionY = scroll_.Bounds().y + 102.f;
-    if (showRetry)
-        arrange(retry_, {client.CX() - 56.f, actionY, 112.f, 32.f});
-    else
-        retry_.Arrange({});
-    if (showClearFilter)
-        arrange(clearFilter_, {client.CX() - 56.f, actionY, 112.f, 32.f});
-    else
-        clearFilter_.Arrange({});
-    if (showEmptyAction)
-        arrange(emptyAction_, {client.CX() - 68.f, actionY, 136.f, 32.f});
-    else
-        emptyAction_.Arrange({});
+    const auto state = LayoutState(scroll_.Bounds());
+    for (auto* control : {&retry_, &clearFilter_, &emptyAction_}) {
+        if (IsVisible(control)) arrange(*control, state.action);
+        else {
+            if (keyboardFocus_ == control) ClearKeyboardFocus();
+            control->Arrange({});
+        }
+    }
     if (revealSelection_ || focused_ == &rename_) RevealSelection();
     revealSelection_ = false;
     if (focused_ == &rename_) {
@@ -1460,7 +1545,15 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
             : GitStatus::None;
         const Color nameColor = GitStatusColor(git, dark_, primary);
         const Rect iconBox{x, y, iconSize, iconSize};
-        if (!DrawShellIcon(renderer, dl, row, iconBox)) DrawIconPlaceholder(dl, row.directory, iconBox, dark_);
+        // Shell 按实际路径取图也可能唤醒空光驱或重连映射盘。
+        if (computer && !row.size) {
+            const float unit = iconSize / 16;
+            dl.FillRect({x + unit, y + 3 * unit, 14 * unit, 10 * unit}, secondary);
+            dl.FillRect({x + 2 * unit, y + 4 * unit, 12 * unit, 5 * unit}, primary.WithAlpha(.45f));
+            dl.FillRect({x + 11 * unit, y + 10 * unit, 2 * unit, 2 * unit}, Color::White());
+        } else if (!DrawShellIcon(renderer, dl, row, iconBox)) {
+            DrawIconPlaceholder(dl, row.directory, iconBox, dark_);
+        }
         if (git != GitStatus::None && !grid) {
             const float markerX = details ? bounds_.x + cols.nameX - 8.f : viewport.x + 7.f;
             dl.FillRound({markerX, rowY + 11.f, 3.f, 14.f}, 1.5f, GitStatusColor(git, dark_, primary));
@@ -1483,11 +1576,9 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl) {
                 const float left = iconBox.R() + 12, right = contentViewport.R() - 16;
                 const bool wide = right - left >= 360;
                 const float split = wide ? right - std::min(292.f, (right - left) * .52f) : left;
-                const auto space = row.size ? SizeLabel(drive.freeBytes) + L" 可用，共 " + SizeLabel(row.size)
-                                            : L"容量不可用";
                 cell(drive.title, left, rowY + 6, wide ? split - left - 16 : right - left, primary, nameSpec);
                 if (wide) cell(drive.type, left, rowY + 28, split - left - 16, secondary, detailSpec);
-                cell(space, split, rowY + (wide ? 7 : 24), right - split, secondary, detailSpec);
+                cell(DriveSpace(drive, row.size), split, rowY + (wide ? 7 : 24), right - split, secondary, detailSpec);
                 meter({split, rowY + (wide ? 34 : 45), right - split, 5});
             }
             continue;
@@ -1526,7 +1617,7 @@ uint32_t FileIconCache::Upload(Renderer& renderer, const Image& image) {
 
 bool FileView::DrawShellIcon(Renderer& renderer, DrawList& dl, const Entry& row, Rect box) {
     if (!shellIcons_ || !current_) return false;
-    const std::wstring_view parent = IsRemotePath(current_->path) ? std::wstring_view{} : current_->path;
+    const std::wstring_view parent = AtRemote() ? std::wstring_view{} : current_->path;
     auto key = AtComputer() ? ShellIconKey{ShellIconKey::Source::Item, row.name, false}
                             : ShellIconKey::ForEntry(parent, row.name, row.directory, !IconGrid());
     auto it = iconTextures_.find(key);
@@ -1561,7 +1652,8 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
     const float x0 = area.x, y0 = area.y;
     const float navY = toolbar_.Empty() ? y0 + 32 : y0;
     out.FillRect(area, card);
-    out.FillRect({x0, navY, w, 44}, base);
+    const float navBottom = address_.Bounds().B() + 6;
+    out.FillRect({x0, navY, w, navBottom - navY}, base);
     out.FillRect({x0, area.B() - 30, w, 30}, base);
     if (IsVisible(&viewDetails_)) {
         const Rect group = Rect::LTRB(viewDetails_.Bounds().x - 5, viewDetails_.Bounds().y - 3,
@@ -1578,13 +1670,24 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
         out.FillRound(address_.Bounds(), 4, card);
         out.StrokeRound(address_.Bounds(), 4, 1, line);
     }
-    for (const float y : {navY + 44, area.B() - 30}) out.FillRect({x0, y, w, 1}, line);
+    if (!readOnlyBadge_.Empty()) {
+        const auto accent = theme_.ColorOf("surface.accent", Color{});
+        out.FillRound(readOnlyBadge_, 5, accent.WithAlpha(dark_ ? .22f : .12f));
+        TextSpec spec;
+        spec.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+        spec.size = 12;
+        spec.align = 1;
+        const auto id = renderer.AddText(L"只读", spec, readOnlyBadge_.w);
+        out.Text(id, {readOnlyBadge_.x, readOnlyBadge_.CY() - renderer.TextBounds(id).h / 2,
+                      readOnlyBadge_.w, renderer.TextBounds(id).h}, theme_.ColorOf("text.primary", text));
+    }
+    for (const float y : {navBottom, area.B() - 30}) out.FillRect({x0, y, w, 1}, line);
     if (viewMode_ == ViewMode::Details) out.FillRect({x0, navY + 75, w, 1}, line);
     const bool error = current_ && current_->complete && current_->error;
     const bool noRows = !list_->ItemCount();
+    const auto state = LayoutState(scroll_.Bounds());
     if (error || noRows) {
-        const Rect stateCard{scroll_.Bounds().x + 18.f, scroll_.Bounds().y + 24.f,
-                             std::max(1.f, scroll_.Bounds().w - 36.f), 150.f};
+        const auto& stateCard = state.card;
         out.FillRound(stateCard, 10.f, base);
         out.StrokeRound(stateCard, 10.f, 1.f, line.WithAlpha(.8f));
         const auto accent = theme_.ColorOf("surface.accent", Color{});
@@ -1608,7 +1711,10 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
     DrawIcons(renderer, out);
     if (IsVisible(&scroll_)) scroll_.Paint(renderer, out, scroll_.Style());
     for (auto* control : controls_) {
-        if (control != &scroll_ && IsVisible(control)) control->Paint(renderer, out, control->Style());
+        if (control == &scroll_ || !IsVisible(control)) continue;
+        if (control == &crumbs_) out.PushClip(crumbs_.Bounds());
+        control->Paint(renderer, out, control->Style());
+        if (control == &crumbs_) out.PopClip();
     }
     if (IsVisible(&viewDetails_)) {
         const auto accent = theme_.ColorOf("surface.accent", Color{});
@@ -1627,18 +1733,15 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
         drawMode(viewLarge_, ViewMode::LargeIcons);
     }
     if (error || noRows) {
-        const Rect stateCard{scroll_.Bounds().x + 18.f, scroll_.Bounds().y + 24.f,
-                             std::max(1.f, scroll_.Bounds().w - 36.f), 150.f};
         TextSpec title;
         title.family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
-        title.size = 15;
+        title.size = state.detail.Empty() ? 13.f : 15.f;
         title.weight = 600;
         title.align = 1;
+        title.ellipsis = true;
         TextSpec detail = title;
         detail.size = 12;
         detail.weight = 400;
-        detail.ellipsis = true;
-        const float titleY = stateCard.y + 22.f;
         std::wstring titleText;
         std::wstring detailText;
         if (!current_) {
@@ -1649,22 +1752,18 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
             detailText = visible_.empty() ? L"正在准备文件列表，请稍候。" : L"已显示部分结果，仍在读取目录。";
         } else if (error) {
             titleText = L"无法读取此位置";
-            detailText = current_->detail.empty()
-                ? L"Windows 错误 " + std::to_wstring(current_->error)
-                : current_->detail;
+            detailText = ReadFailure(*current_);
         } else if (!filter_.Text().empty()) {
             titleText = L"没有匹配项";
             detailText = L"筛选条件：“" + filter_.Text() + L"”";
         } else {
             titleText = AtComputer() ? L"未找到驱动器" : L"此文件夹为空";
-            detailText = AtComputer() ? L"当前没有可用的驱动器。" : L"可以使用“新建文件夹”开始整理此目录。";
+            detailText = AtComputer() ? L"连接设备后，请刷新驱动器列表。" :
+                         AtRemote() ? L"SFTP 仅支持只读浏览。" : L"可以使用“新建文件夹”开始整理此目录。";
         }
-        const auto titleId = renderer.AddText(titleText, title, std::max(1.f, scroll_.Bounds().w - 48.f));
-        const auto detailId = renderer.AddText(detailText, detail, std::max(1.f, scroll_.Bounds().w - 48.f));
-        out.Text(titleId, {stateCard.x + 18.f, titleY, stateCard.w - 36.f, 24},
-                theme_.ColorOf("text.primary", text));
-        out.Text(detailId, {stateCard.x + 18.f, titleY + 27.f, stateCard.w - 36.f, 20},
-                theme_.ColorOf("text.tertiary", text));
+        out.Text(renderer.AddText(titleText, title, state.title.w), state.title, theme_.ColorOf("text.primary", text));
+        if (!state.detail.Empty())
+            out.Text(renderer.AddText(detailText, detail, state.detail.w), state.detail, theme_.ColorOf("text.tertiary", text));
     }
     if (IsVisible(&rename_)) rename_.Paint(renderer, out, rename_.Style());
 
@@ -1680,10 +1779,10 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect) {
         status = std::to_wstring(VisibleRows()) + L" / " +
                  std::to_wstring(current_->rows.size()) + unit;
     if (!current_ || !current_->complete) status += L"    正在读取…";
+    else if (current_->error) status = ReadFailure(*current_);
     else if (!current_->detail.empty()) status = current_->detail;
-    else if (current_->error) status = L"无法读取目录，Windows 错误 " + std::to_wstring(current_->error);
     else {
-        if (IsRemotePath(current_->path)) status += L"    SFTP 只读浏览";
+        if (AtRemote()) status += L"    SFTP 只读浏览";
         else if (!current_->watching && !AtComputer()) status += L"    Watch 服务不可用";
     }
     if (const int count = SelectedCount()) status += L"    已选择 " + std::to_wstring(count) + L" 项";
