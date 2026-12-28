@@ -1,8 +1,41 @@
 # XG STUDIO Anvil FileDeck 会话交接
 
-交接日期：2026-12-27 · 本地分支：`main` · 最新功能提交：`8cb10e6`
+交接日期：2026-12-28 · 本地分支：`main` · 最新功能提交：`23bf845`
 
-当前已完成基础设置页、Git 工作区状态装饰、本地地址栏的“此电脑”导航、Shell 关联图标、目录监听状态文案、文件列表和 SFTP 的加载/空状态/错误恢复入口，以及一轮完整的工作台视觉层级优化。后续优先级见 [PLAN.md](PLAN.md)，开发与验收约束见 [AGENTS.md](AGENTS.md)。
+本轮完成了详细信息列宽与表头对齐、文件夹和终端连体标签、文件操作结果按标签回传，以及驱动器和 SFTP 状态提示。Release 构建、安装和 FileDeck **20/20** 项测试通过。开发约束见 [AGENTS.md](AGENTS.md)；[PLAN.md](PLAN.md) 记录的是 `8cb10e6` 时的计划，当前验证结果以本文为准。
+
+## 从哪里继续
+
+1. 先看 `git status --short --branch` 和 `git log -5 --oneline`。交接时 `src/ui/FileView.cpp`、`src/ui/FileView.h`、`tests/Integration.cpp`、`tests/LocalBenchmark.cpp` 有既存未提交改动，涉及默认排序直接引用快照、选区映射测试和基准计时。保留这些改动，提交其他工作时按代码块区分。
+2. `.build/Release` 和 `.build/package` 中的 `FileDeck.exe` 均由上述工作区构建，包含尚未提交的 `FileView` 快照优化。复核界面可直接查看下方列出的离屏截图。
+3. 后续优先复核真实设备状态、复制或移动冲突和系统撤销，再按 [PLAN.md](PLAN.md) 的 P2 清单测量性能。`ui.terminal-ui` 已完成剪贴板隔离并纳入常规回归。
+
+## 最近改动与代码入口
+
+### `23bf845` · 详细信息列宽和首帧绘制
+
+- `src/ui/FileView.cpp` 的 `ColumnsFor` 按**中央文件区宽度**（DIP）分配列宽。普通目录在 520 DIP 时，名称、类型、修改时间、大小分别占 188、88、140、104 DIP；超出部分按 38%、28%、22%、12% 分配。低于 520、410、260 DIP 时依次隐藏类型、修改时间、大小。
+- `FileView::Layout` 统一计算 `ColumnHeader` 的点击范围和内容区。点击列头任意位置可排序，再次点击反转方向；当前列显示强调色和箭头。文件大小靠右，滚动条有固定留位，重命名框限于名称列。
+- `FileNameLayout` 实测文字宽度，优先保留扩展名。当前 UI Pro 的字形渲染器跳过 DirectWrite 内联对象，所以文件名和标签标题使用文本字符 `…`。`FileView::Paint` 先让 `scroll_.Paint` 更新可见范围，再由 `DrawIcons` 绘制本帧文件行。
+- “此电脑”宽度达到 460 DIP 时并排显示名称和容量，较窄时将容量移到名称下方。窄栏 SFTP 只读徽章可能借用表头空间，`FileView::Hit` 会排除徽章区域。
+
+### `246dc8d`、`a90c615` · 文件夹和终端连体标签
+
+- `src/ui/Workbench.cpp`：`ComputeTabs`、`PaintTabs`、`PressTabs` 共用标签位置。活动项与内容区相接，非活动项之间保留单像素分隔线。标题过长时为关闭按钮留位，隐藏的关闭按钮区域只切换标签。
+- 窄栏出现前后切换按钮，文件区和终端分别记录可见起点。切换同屏标签时位置不动，选中项越界时才移动可见范围。
+
+### `60271d2` · 文件操作结果回到发起标签
+
+`Workbench::MakeFileTab` 将稳定的标签 ID 写入 `FileOperationRequest::origin`。`OperationFinished` 只向发起标签回传，标签关闭后忽略迟到结果。多个标签打开同一路径时，后台操作不会解除当前标签的操作锁。需要刷新后台目录时设 `refreshOnActivate`，由 `ResumeFileTab` 在切回时触发，避免取消前台枚举。
+
+### `cf6cbd6` · 位置状态、目录排序和性能基准
+
+- `LocalDirectory::BrowseComputer` 区分设备未就绪、光驱无介质和未查询容量的网络驱动器。移除设备后刷新不会把选区转给下一行。SFTP 显示只读徽章，折叠面包屑时保留可点击的连接根。两种位置的空状态均提供“刷新”。
+- `src/main/LocalDirectory.cpp` 的 `SortBatch` 在后台合并有序批次，`Listing::sortedByName` 让 `FileView::RebuildRows` 在名称升序时跳过重复排序。
+- `FileView.cpp` 的 `RecyclePrompt` 在多选移到回收站时列出最多三个名称，超出部分显示剩余数量。
+- `tests/LocalBenchmark.cpp` 提供独立的 `FileDeckBench` 目标。它在临时目录创建 10 万个文件，分别启用和关闭 Shell 图标，离屏测量加载、滚动和内存。运行命令见下文。
+
+## 既有功能
 
 ### `8cb10e6` · 工作台视觉层级优化
 
@@ -15,7 +48,7 @@
 ### `b3f72db` · 文件列表状态和远程连接错误恢复
 
 - `FileView` 在内容区显示正在读取、空目录、筛选无结果和读取失败状态。
-- 读取失败通过 ActionRegistry 提供“重试”，筛选无结果提供“清除筛选”，空目录提供“新建文件夹”；三个入口支持鼠标、键盘焦点和 Tooltip。
+- 读取失败通过 ActionRegistry 提供“重试”，筛选无结果提供“清除筛选”，本地空目录提供“新建文件夹”；三个入口支持鼠标、键盘焦点和 Tooltip。
 - SFTP 连接失败在远程文件面板显示连接目标、错误原因和“重试”入口。重试会重新打开连接对话框并预填目标，密码仍需重新输入。
 - `tests/Integration.cpp` 新增上述状态和远程重连入口的离屏覆盖。
 
@@ -24,14 +57,6 @@
 - “设置”可从“工具”菜单、更多操作和命令面板打开，也支持 `Ctrl+,`。当前设置包括跟随系统/浅色/深色主题，以及 Git 状态颜色开关，写入 `settings.json`。
 - Git 后台查询解析完整 `git status --porcelain=v1` 状态。文件名、文件夹名、文件夹标签和路径面板会按新增/未跟踪、修改、重命名、删除或冲突显示不同颜色；目录继承子项状态。
 - Git 状态装饰可在设置中关闭，主题切换会同步自绘标题栏。
-
-## 从哪里继续
-
-1. 在仓库根目录检查 `git status --short --branch` 和 `git log -5 --oneline`，确认本次交接后是否又有改动。
-2. 复核本轮功能时使用 `.build/Release` 或 `.build/package`。本轮已经重新安装，`.build/package` 包含 `8cb10e6` 的 `FileDeck.exe`、`filedeck-sidecar.exe` 和 app-local VC 运行库。
-3. 若没有新的功能指令，建议先补验“此电脑”在未就绪设备、窄窗口和高 DPI 下的表现，并在隔离会话运行 `ui.terminal-ui`；之后按 [PLAN.md](PLAN.md) 的 P2 手动验收和性能测量清单推进。
-
-## 本轮行为与代码入口
 
 ### `c41d185` · 地址栏与独立的“此电脑”页面
 
@@ -56,35 +81,49 @@
 
 ## 验证记录
 
-Release 构建通过。2026-12-27 在 `8cb10e6` 上复跑了下列筛选命令，**18/18 通过**，包括设置页离屏检查、工作台视觉截图、`core.remote` 和 `remote.sidecar`。
+2026-12-28 在上述工作区完成 Release 构建和安装。当前构建目录注册了 20 项 FileDeck 测试和 11 项 `XGUI.*` 依赖测试。以下命令选中全部 FileDeck 测试，最后一次完整回归 **20/20 通过**。默认构建不生成 UI Pro 的测试程序。
 
 ```powershell
 cmake --build .build --config Release --parallel 2
-ctest --test-dir .build -C Release -R '^(core\.|ui\.|remote\.)' -E '^ui\.terminal-ui$' --output-on-failure
+ctest --test-dir .build -C Release -R '^(core\.|ui\.|remote\.)' --output-on-failure
+cmake --install .build --config Release --prefix .build/package
 ```
 
-当前构建目录注册了 19 项 FileDeck 测试和 11 项 `XGUI.*` 依赖测试。上面的命令只运行 FileDeck 测试，并跳过会改写系统剪贴板的 `ui.terminal-ui`。该项留待隔离会话运行。默认构建没有生成这 11 个 UI Pro 测试程序。
+重点回归见 `tests/Integration.cpp`。表中缩放比例均为离屏验证。
 
 | 测试 | 已验证内容 |
 | --- | --- |
-| `core.local` | 临时目录枚举与监听、真实驱动器枚举、切回本地目录 |
+| `core.local` | 临时目录枚举与监听、本地快照排序标记、真实驱动器枚举、切回本地目录 |
 | `ui.navigation` | 模拟卷信息、面包屑点击、前进后退、根目录返回、按卷标筛选、操作禁用、宽度 252 和 420 下的首项点击 |
+| `ui.locations` | 100%、125%、150%、200% 下模拟未就绪设备、移除后刷新、错误重试、SFTP 根导航、只读徽章和操作限制 |
 | `ui.icons` | 同后缀复用、按路径取图、失败缓存、四种视图的 Shell 位图及远程条目 |
-| `ui.offscreen`、`ui.views`、`ui.tabs` | 10 万行虚拟化功能、视图切换、标签隔离 |
+| `ui.offscreen`、`ui.views` | 10 万行虚拟化、四种视图切换；`TestDetailColumns` 覆盖 252、360、410、520、840、1440 DIP，检查首帧对齐、整列头命中、排序和重命名边界 |
+| `ui.tabs` | 同路径标签的操作回执、关闭后的迟到结果、后台快照与终端会话隔离；`CheckTabStrips` 在 100%、125%、150% 对比接缝和分隔线像素，另测窄栏切换和关闭按钮 |
+| `ui.terminal-ui` | `IsolateTerminalClipboard()` 在 COM 初始化前切到非交互窗口站和桌面，隔离失败则退出；覆盖滚动、拖选和复制 |
 | `ui.workbench` | 设置页离屏打开/关闭、主题设置持久化、工作台布局和 Git 面板；顶栏、面板、标签和弹窗视觉状态 |
 | `core.operations`、`ui.operations` | 多源文件和嵌套目录复制、单文件移动、剪贴板替身及输入框焦点；空目录、筛选无结果和读取失败恢复入口 |
 | `core.remote` | sidecar 握手、连接失败事件，以及远程面板重新连接入口 |
 
-离屏预览在 `.build/`：`computer-breadcrumb.png`、`computer.png`、`icons.png`、`icons-large.png`、`light.png`、`dark.png`、`workbench-settings.png`。`computer.png` 使用模拟卷信息，实际磁盘容量不能从该图推断。
+离屏预览位于 `.build/`，由相应测试生成：
+
+- 表头与文件行：`details-wide.png`（100%）、`details-compact-125.png`（125%）、`details-dark-150.png`（150%）。窄栏截图中可对比同名 `.pdf` 和 `.json` 的扩展名。
+- 标签与工作台：`tabs-light.png`、`tabs-dark-150.png`、`tabs-narrow-150.png`、`workbench-light.png`、`workbench-dark.png`。
+- 位置状态：`computer.png`、`computer-devices-150.png`、`remote-empty-200.png`。驱动器截图使用模拟卷信息。
+
+单独运行性能基准时，先确认临时目录有足够空间。基准不在上述 20 项测试内；记录结果时注明代码版本、图标开关和计时是否包含像素回读。
+
+```powershell
+cmake --build .build --config Release --target FileDeckBench --parallel 2
+.\.build\Release\FileDeckBench.exe
+```
 
 ## 未验证项与已知限制
 
 - **安装包**：本轮已执行 `cmake --install .build --config Release --prefix .build/package`，并核对主程序、`filedeck-sidecar.exe` 和 app-local VC 运行库；全新环境启动和完整手动流程仍未验证。
-- **兼容性与性能**：高 DPI、Windows Server 2025 上的 Mica、DirectComposition 和字体回落未验证。首屏耗时、真实 10 万项目目录的滚动帧率和内存占用未测量。
-- **磁盘与文件操作**：空读卡器、无介质光驱、断开的映射盘，以及复制、移动的同名冲突和系统撤销仍需专项验收。
+- **兼容性与性能**：多显示器跨 DPI 切换、Windows Server 2025 上的 Mica、DirectComposition 和字体回落仍待专项验证。本轮未运行 `FileDeckBench`，首屏耗时、真实 10 万项目目录的滚动帧率和内存占用未验证。
+- **磁盘与文件操作**：空读卡器、无介质光驱和断开的映射盘已用模拟数据覆盖，真实设备仍待验证。复制、移动的同名冲突和系统撤销仍需专项验收。
 - **SFTP**：首版只读。`src/sidecar/server.go` 使用 `ssh.InsecureIgnoreHostKey()`，尚未校验服务器主机指纹，存在连接到冒充服务器的风险。
-
-本轮并行筛选时 `core.remote` 曾单次失败，随后单独重跑和最终完整回归均通过；若再遇到失败，先区分 C++ 端进程握手与 Go 端流测试，保留对应日志。Go 端 SFTP 流测试的收发时序已在 `8e3902e` 修正。
+- **间歇性测试失败**：较早两轮回归中，`core.remote` 的 `remote sidecar ready` 和 `core.shellmenu` 的 `dynamic shell submenu` 各失败一次，单独重跑及最终完整回归均通过。原因未确认；再现时先保存 `.build/Testing/Temporary/LastTest.log`，再针对失败项复测。
 
 ## 保留的开发约束
 
