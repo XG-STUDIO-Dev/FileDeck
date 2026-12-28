@@ -1374,12 +1374,12 @@ void Workbench::Layout(Renderer& renderer) {
         arrange(settingsDark_, {right - 80, themeY, 80, 34});
         arrange(settingsAnimations_, {sx, togglesY, half, 28});
         arrange(settingsGit_, {sx + half, togglesY, half, 28});
-        arrange(settingsMarquee_, {sx + half, togglesY + 30, half, 28});
+        arrange(settingsMarquee_, {sx, filesY + 40, half, 28});
         arrange(settingsHidden_, {sx, filesY + 12, half, 28});
         arrange(settingsExtensions_, {sx + half, filesY + 12, half, 28});
         for (int i = 0; i < 4; ++i) {
-            arrange(settingsSizes_[i], {right - 288 + i * 74, filesY + 62, 66, 32});
-            arrange(settingsViews_[i], {right - 360 + i * 92, filesY + 119, 84, 32});
+            arrange(settingsSizes_[i], {right - 288 + i * 74, filesY + 70, 66, 32});
+            arrange(settingsViews_[i], {right - 360 + i * 92, filesY + 120, 84, 32});
         }
         layoutDirty_ = false;
         return;
@@ -3401,7 +3401,7 @@ void Workbench::PaintSettings(Renderer& renderer) {
     };
     text(L"设置", {x, y, w, 36}, 26, true);
     if (!compactSettings_) text(L"外观", {x, y + 54, w, 22}, 15, true);
-    section(compactSettings_ ? 40.f : 84.f, compactSettings_ ? 130.f : 134.f);
+    section(compactSettings_ ? 40.f : 84.f, compactSettings_ ? 98.f : 134.f);
     text(L"应用主题", {x + 20, settingsSystem_.Bounds().y + 7, w - 350, 22}, 14, true);
     draw_.FillRect({x + 20, settingsAnimations_.Bounds().y - 10, w - 40, 1}, line);
     if (!compactSettings_) {
@@ -3411,9 +3411,9 @@ void Workbench::PaintSettings(Renderer& renderer) {
     const float files = compactSettings_ ? 198.f : 267.f;
     text(L"文件浏览", {x, y + files - 28, w, 22}, 15, true);
     section(files, h - files);
-    for (float dy : {52.f, 105.f}) draw_.FillRect({x + 20, y + files + dy, w - 40, 1}, line);
-    text(L"文件列表字体大小", {x + 20, y + files + 68, w - 350, 22}, 14, true);
-    text(L"新建和恢复标签的默认视图", {x + 20, y + files + 125, w - 410, 22}, 14, true);
+    for (float dy : {68.f, 112.f}) draw_.FillRect({x + 20, y + files + dy, w - 40, 1}, line);
+    text(L"文件列表字体大小", {x + 20, y + files + 76, w - 350, 22}, 14, true);
+    text(L"新建和恢复标签的默认视图", {x + 20, y + files + 126, w - 410, 22}, 14, true);
     if (!compactSettings_)
         text(L"当前已打开的标签保留各自的视图。", {x + 20, y + files + 154, w - 40, 22}, 12);
     for (auto* control : settingsControls_) control->Paint(renderer, draw_, control->Style());

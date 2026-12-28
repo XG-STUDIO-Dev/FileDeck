@@ -2752,7 +2752,7 @@ void TestSettings() {
         bench.Release(p);
         draw();
     };
-    click({375, 230});
+    click({64, 340});
     Check(!bench.MarqueeSelection(), "marquee selection setting toggles");
     click({64, 310});
     click({375, 310});
