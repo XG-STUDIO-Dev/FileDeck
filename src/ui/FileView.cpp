@@ -955,6 +955,7 @@ void FileView::StartOperation(FileOperationRequest request, std::wstring status)
 void FileView::OperationFinished(const FileOperationResult& result) {
     if (marquee_ && result.request.kind != FileOperationKind::Open) CancelPointer();
     operationPending_ = false;
+    layoutDirty_ = true;
     const auto& request = result.request;
     if (!current_ || current_->path != request.directory) return;
     if (!result.error.empty()) {

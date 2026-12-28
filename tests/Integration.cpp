@@ -123,13 +123,15 @@ void TestOperations() {
     });
     auto runRequest = [&](FileOperationRequest request) {
         const auto kind = request.kind;
+        request.origin = 42;
         queue.Enqueue(std::move(request));
         std::unique_lock lock(mutex);
         Check(ready.wait_for(lock, 5s, [&] { return worker != std::thread::id{}; }), "operation timeout");
         Check(worker != std::this_thread::get_id(), "operation must run in background");
         worker = {};
         auto results = queue.Take();
-        Check(results.size() == 1 && results.front().request.kind == kind && queue.Take().empty(), "take once");
+        Check(results.size() == 1 && results.front().request.kind == kind &&
+              results.front().request.origin == 42 && queue.Take().empty(), "take once with original owner");
         return std::move(results.front());
     };
     auto run = [&](FileOperationKind kind, std::vector<std::wstring> names = {}, std::wstring target = {}) {
@@ -852,6 +854,14 @@ void TestEditing() {
           !transferView.ActionEnabled("file.copy") && !transferView.ActionEnabled("file.cut") &&
           !transferView.ActionEnabled("file.paste"), "text input disables file transfer actions");
     transferView.Blur();
+    Check(transferView.KeyDown('V', shortcut::Ctrl) && transferRequests.size() == 1, "start second batch move");
+    transferView.OperationFinished({std::move(transferRequests.front()), L"操作已取消"});
+    auto remaining = std::make_shared<Listing>(*transferListing);
+    remaining->rows.erase(remaining->rows.begin());
+    transferView.Show(remaining);
+    Check(transferView.OperationStatus() == L"操作已取消" && transferView.SelectedCount() == 1 &&
+          transferView.KeyDown('C', shortcut::Ctrl) && clipboard.paths == std::vector<std::wstring>{path + L"\\beta.txt"},
+          "partial move keeps cancellation and selects only surviving names");
 
     popups.CloseAll();
     popups.Attach(nullptr, {});
@@ -2158,7 +2168,9 @@ void TestTabs() {
     std::error_code ignored;
     std::filesystem::remove(layout, ignored);
     std::vector<std::wstring> openedPaths;
-    Workbench workbench([&](std::wstring p) { openedPaths.push_back(std::move(p)); }, {}, {}, layout.wstring());
+    std::vector<FileOperationRequest> operations;
+    Workbench workbench([&](std::wstring p) { openedPaths.push_back(std::move(p)); }, {},
+                        [&](FileOperationRequest request) { operations.push_back(std::move(request)); }, layout.wstring());
     workbench.Show(MakeTabListing(L"C:\\Alpha", L"alpha-one.txt"));
     workbench.Draw(renderer, renderer.ClientRect());
     Check(workbench.FileTabCount() == 1 && workbench.CurrentPath() == L"C:\\Alpha", "initial folder tab");
@@ -2226,6 +2238,31 @@ void TestTabs() {
     }
     workbench.Draw(renderer, renderer.ClientRect());
     Check(renderer.SavePng(L"workbench-tabs.png"), "save tabs preview");
+
+    workbench.SelectFileTab(1);
+    auto beta = MakeTabListing(L"C:\\Beta", L"beta-two.txt");
+    beta->watching = false;
+    workbench.Show(beta);
+    const int mods = shortcut::Ctrl | shortcut::Shift;
+    Check(workbench.KeyDown('N', mods) && operations.size() == 1, "start operation on original tab");
+    workbench.NewFileTab(beta->path);
+    workbench.Show(beta);
+    Check(workbench.KeyDown('N', mods) && operations.size() == 2 && operations[0].origin != operations[1].origin,
+          "same path, separate operation owners");
+    openedPaths.clear();
+    operations[0].newName = L"新建文件夹";
+    workbench.OperationFinished({std::move(operations[0]), {}});
+    Check(openedPaths.empty() && workbench.OperationStatus() == L"正在创建文件夹…" && !workbench.KeyDown('N', mods),
+          "background result cannot interrupt active enumeration or unlock another tab");
+    workbench.CloseFileTab(2);
+    Check(openedPaths == std::vector<std::wstring>{beta->path} && workbench.OperationStatus() == L"已创建文件夹",
+          "reactivating the owner refreshes once and keeps its status");
+    workbench.Show(beta);
+    workbench.OperationFinished({std::move(operations[1]), L"操作已取消"});
+    Check(workbench.OperationStatus() == L"已创建文件夹" && workbench.KeyDown('N', mods) && operations.size() == 3,
+          "closed tab result ignored and original tab accepts the next operation");
+    workbench.OperationFinished({std::move(operations[2]), L"操作已取消"});
+    Check(workbench.OperationStatus() == L"操作已取消", "active cancellation reaches the owner");
     std::filesystem::remove_all(layout.parent_path(), ignored);
     popups.CloseAll();
 }

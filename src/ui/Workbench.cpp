@@ -374,8 +374,15 @@ std::unique_ptr<Workbench::FileTab> Workbench::MakeFileTab(const std::wstring& p
     tab->id = nextFileTabId_++;
     tab->requested = path;
     const uint64_t id = tab->id;
+    std::function<void(FileOperationRequest)> operation;
+    if (operationCallback_) {
+        operation = [this, id](FileOperationRequest request) {
+            request.origin = id;
+            operationCallback_(std::move(request));
+        };
+    }
     tab->view = std::make_unique<FileView>([this, id](std::wstring p) { OnTabOpen(id, std::move(p)); },
-                                           closeCallback_, operationCallback_, shellIcons_, iconCache_);
+                                           closeCallback_, std::move(operation), shellIcons_, iconCache_);
     tab->view->SetDark(dark_);
     tab->view->SetWorkbenchActions([this](Menu& menu) { FillOpMenu(menu); },
                                    [this](bool dark) { SetThemePreference(dark ? ThemePreference::Dark : ThemePreference::Light); },
@@ -405,12 +412,23 @@ std::unique_ptr<Workbench::TermTab> Workbench::MakeTermTab() {
 
 void Workbench::OnTabOpen(uint64_t id, std::wstring path) {
     for (auto& tab : fileTabs_) {
-        if (tab->id == id) {
-            tab->requested = path;
-            break;
-        }
+        if (tab->id != id) continue;
+        tab->requested = path;
+        // 整个窗口共用一个本地目录 worker，后台回执不能取消当前标签的枚举。
+        tab->refreshOnActivate = tab != fileTabs_[activeFile_];
+        if (!tab->refreshOnActivate && open_) open_(std::move(path));
+        return;
     }
-    if (open_) open_(std::move(path));
+}
+
+void Workbench::ResumeFileTab() {
+    auto& tab = fileTabs_[activeFile_];
+    if (!tab->view->Current()) {
+        RequestPathForActive(tab->requested);
+        return;
+    }
+    UpdatePath();
+    if (tab->refreshOnActivate) tab->view->Invoke("folder.refresh");
 }
 
 void Workbench::RequestPathForActive(const std::wstring& path) {
@@ -440,12 +458,7 @@ void Workbench::SelectFileTab(int index) {
     activeFile_ = static_cast<size_t>(index);
     termFocused_ = false;
     ActiveTerm().SetFocused(false);
-    auto& tab = fileTabs_[activeFile_];
-    if (!tab->view->Current() && !tab->requested.empty()) {
-        RequestPathForActive(tab->requested);
-    } else {
-        UpdatePath();
-    }
+    ResumeFileTab();
     layoutDirty_ = true;
 }
 
@@ -456,11 +469,7 @@ void Workbench::CloseFileTab(int index) {
     fileTabs_.erase(fileTabs_.begin() + idx);
     if (idx < activeFile_) --activeFile_;
     if (activeFile_ >= fileTabs_.size()) activeFile_ = fileTabs_.size() - 1;
-    if (closingActive) {
-        auto& tab = fileTabs_[activeFile_];
-        if (!tab->view->Current() && !tab->requested.empty()) RequestPathForActive(tab->requested);
-        else UpdatePath();
-    }
+    if (closingActive) ResumeFileTab();
     layoutDirty_ = true;
 }
 
@@ -513,7 +522,15 @@ void Workbench::UpdateMenu(ShellUpdate update) {
 }
 
 void Workbench::OperationFinished(const FileOperationResult& result) {
-    ActiveView().OperationFinished(result);
+    for (auto& tab : fileTabs_) {
+        if (tab->id != result.request.origin) continue;
+        tab->view->OperationFinished(result);
+        if (tab != fileTabs_[activeFile_] && result.request.kind != FileOperationKind::Open &&
+            tab->requested == result.request.directory)
+            tab->refreshOnActivate = true;
+        layoutDirty_ = true;
+        return;
+    }
 }
 
 int Workbench::LiveRows() const { return ActiveView().LiveRows(); }

@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -30,6 +31,7 @@ struct FileOperationRequest {
     std::vector<std::wstring> names;
     std::wstring newName;
     std::vector<std::wstring> sources;
+    uint64_t origin = 0;  // 由请求方标识，队列随回执原样返回。
 };
 
 struct FileOperationResult {

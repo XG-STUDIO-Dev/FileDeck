@@ -114,6 +114,7 @@ private:
     struct FileTab {
         uint64_t id = 0;
         std::wstring requested;
+        bool refreshOnActivate = false;
         std::unique_ptr<FileView> view;
     };
     struct TermTab {
@@ -142,6 +143,7 @@ private:
     std::unique_ptr<FileTab> MakeFileTab(const std::wstring& path);
     std::unique_ptr<TermTab> MakeTermTab();
     void OnTabOpen(uint64_t id, std::wstring path);
+    void ResumeFileTab();
     void RequestPathForActive(const std::wstring& path);
     TermTabsGeom ComputeTermTabs() const;
     FileTabsGeom ComputeFileTabs() const;
