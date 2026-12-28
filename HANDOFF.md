@@ -1,8 +1,8 @@
 # XG STUDIO Anvil FileDeck 会话交接
 
-交接日期：2026-12-28 · 本地分支：`main` · 最新功能提交：`23bf845`
+交接日期：2026-12-28 · 本地分支：`main` · 最新功能提交：`f21bbe7`
 
-本轮完成了详细信息列宽与表头对齐、文件夹和终端连体标签、文件操作结果按标签回传，以及驱动器和 SFTP 状态提示。Release 构建、安装和 FileDeck **20/20** 项测试通过。开发约束见 [AGENTS.md](AGENTS.md)；[PLAN.md](PLAN.md) 记录的是 `8cb10e6` 时的计划，当前验证结果以本文为准。
+本轮将文件夹和终端标签改为独立圆角样式，修复了局部重绘时活动标签遮住导航按钮上沿的问题。Release 构建、安装和 FileDeck **20/20** 项测试通过。开发约束见 [AGENTS.md](AGENTS.md)，后续计划见 [PLAN.md](PLAN.md)。
 
 ## 从哪里继续
 
@@ -12,6 +12,12 @@
 
 ## 最近改动与代码入口
 
+### `f21bbe7` · 独立标签与导航按钮局部重绘
+
+- `src/ui/Workbench.cpp` 的 `ComputeTabs` 和 `PaintTabs` 共用标签位置。标签栏高 36 DIP，上下各留 4 DIP，活动项用圆角底色和左侧强调条标示，栏底分隔线贯通。关闭按钮预留固定空间，悬停时标题长度保持不变。
+- 旧活动项的圆角矩形向下延伸约 10 DIP，靠裁剪隐藏下半部分。只重绘后退、前进、上一级或刷新时，裁剪区与标签栏没有交集，超出部分会盖住按钮组上沿。现在矩形本身就止于栏内。`FileView::PaintTooltip` 在上方空间不足时把提示移到按钮下方。
+- 复现和回归：`CheckTabStrips` 先构造可前进和后退的目录历史，再分别用四个按钮的 `Bounds().Inflate(3)` 重绘，逐像素对比导航栏与完整帧。旧实现会在这一步失败。
+
 ### `23bf845` · 详细信息列宽和首帧绘制
 
 - `src/ui/FileView.cpp` 的 `ColumnsFor` 按**中央文件区宽度**（DIP）分配列宽。普通目录在 520 DIP 时，名称、类型、修改时间、大小分别占 188、88、140、104 DIP；超出部分按 38%、28%、22%、12% 分配。低于 520、410、260 DIP 时依次隐藏类型、修改时间、大小。
@@ -19,9 +25,9 @@
 - `FileNameLayout` 实测文字宽度，优先保留扩展名。当前 UI Pro 的字形渲染器跳过 DirectWrite 内联对象，所以文件名和标签标题使用文本字符 `…`。`FileView::Paint` 先让 `scroll_.Paint` 更新可见范围，再由 `DrawIcons` 绘制本帧文件行。
 - “此电脑”宽度达到 460 DIP 时并排显示名称和容量，较窄时将容量移到名称下方。窄栏 SFTP 只读徽章可能借用表头空间，`FileView::Hit` 会排除徽章区域。
 
-### `246dc8d`、`a90c615` · 文件夹和终端连体标签
+### `246dc8d`、`a90c615` · 标签交互
 
-- `src/ui/Workbench.cpp`：`ComputeTabs`、`PaintTabs`、`PressTabs` 共用标签位置。活动项与内容区相接，非活动项之间保留单像素分隔线。标题过长时为关闭按钮留位，隐藏的关闭按钮区域只切换标签。
+- `src/ui/Workbench.cpp`：`PressTabs` 按绘制位置处理点击，隐藏的关闭按钮区域只切换标签。
 - 窄栏出现前后切换按钮，文件区和终端分别记录可见起点。切换同屏标签时位置不动，选中项越界时才移动可见范围。
 
 ### `60271d2` · 文件操作结果回到发起标签
@@ -98,7 +104,7 @@ cmake --install .build --config Release --prefix .build/package
 | `ui.locations` | 100%、125%、150%、200% 下模拟未就绪设备、移除后刷新、错误重试、SFTP 根导航、只读徽章和操作限制 |
 | `ui.icons` | 同后缀复用、按路径取图、失败缓存、四种视图的 Shell 位图及远程条目 |
 | `ui.offscreen`、`ui.views` | 10 万行虚拟化、四种视图切换；`TestDetailColumns` 覆盖 252、360、410、520、840、1440 DIP，检查首帧对齐、整列头命中、排序和重命名边界 |
-| `ui.tabs` | 同路径标签的操作回执、关闭后的迟到结果、后台快照与终端会话隔离；`CheckTabStrips` 在 100%、125%、150% 对比接缝和分隔线像素，另测窄栏切换和关闭按钮 |
+| `ui.tabs` | 同路径标签的操作回执、关闭后的迟到结果、后台快照与终端会话隔离；`CheckTabStrips` 在 100%、125%、150%、200% 检查标签留白、分隔线、四个导航按钮的局部重绘及刷新提示的显示和清除，另测窄栏切换和关闭按钮 |
 | `ui.terminal-ui` | `IsolateTerminalClipboard()` 在 COM 初始化前切到非交互窗口站和桌面，隔离失败则退出；覆盖滚动、拖选和复制 |
 | `ui.workbench` | 设置页离屏打开/关闭、主题设置持久化、工作台布局和 Git 面板；顶栏、面板、标签和弹窗视觉状态 |
 | `core.operations`、`ui.operations` | 多源文件和嵌套目录复制、单文件移动、剪贴板替身及输入框焦点；空目录、筛选无结果和读取失败恢复入口 |
@@ -107,7 +113,7 @@ cmake --install .build --config Release --prefix .build/package
 离屏预览位于 `.build/`，由相应测试生成：
 
 - 表头与文件行：`details-wide.png`（100%）、`details-compact-125.png`（125%）、`details-dark-150.png`（150%）。窄栏截图中可对比同名 `.pdf` 和 `.json` 的扩展名。
-- 标签与工作台：`tabs-light.png`、`tabs-dark-150.png`、`tabs-narrow-150.png`、`workbench-light.png`、`workbench-dark.png`。
+- 标签与工作台：`tabs-light.png`、`tabs-dark-150.png`、`tabs-narrow-150.png`、`tabs-navigation.png`（刷新提示）、`workbench-light.png`、`workbench-dark.png`。
 - 位置状态：`computer.png`、`computer-devices-150.png`、`remote-empty-200.png`。驱动器截图使用模拟卷信息。
 
 单独运行性能基准时，先确认临时目录有足够空间。基准不在上述 20 项测试内；记录结果时注明代码版本、图标开关和计时是否包含像素回读。
