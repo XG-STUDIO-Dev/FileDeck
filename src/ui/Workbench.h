@@ -14,6 +14,7 @@
 
 #include <array>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -206,7 +207,7 @@ private:
         unsigned glyph;
     };
     struct PanelRow {
-        enum Type { Header, Action, Path, Drive, Favorite, Info, Close, RemoteNew, RemoteRetry, RemoteConn,
+        enum Type { Header, Action, Path, Tagged, Drive, Favorite, Info, Close, RemoteNew, RemoteRetry, RemoteConn,
                     Branch, Change, Commit } type = Info;
         xgui::Rect rect;
         float used = -1;
@@ -258,6 +259,8 @@ private:
     void ActivateRow(const PanelRow& row, bool close);
     void RemoveFavorite(int index);
     bool AddFavoriteCurrent();
+    void EditTags(std::wstring path);
+    void SaveTags();
     void RestorePanels();
     void FillMoreMenu(xgui::Menu& menu);
     void UpdateTooltip(std::wstring key, xgui::Rect anchor, std::wstring text, int placement);
@@ -396,7 +399,10 @@ private:
     bool systemDark_ = false;
     std::map<std::string, bool> panels_, collapsed_;
     std::vector<std::wstring> favorites_;
-    std::vector<std::wstring> tabs_;
+    struct TaggedFolder { std::wstring path, labels; };
+    std::vector<TaggedFolder> tagged_;
+    std::wstring tagsFile_, tagTarget_, tagError_;
+    std::future<std::optional<std::vector<TaggedFolder>>> tagSave_;
     std::vector<QuickFolder> quick_;
     Snapshot drives_;
     std::wstring lastPath_;

@@ -110,6 +110,7 @@ public:
     }
     void SetPanelRestoreHook(std::function<void()> restore) { panelRestore_ = std::move(restore); }
     void SetFavoriteHook(std::function<bool()> add) { favoriteAdd_ = std::move(add); }
+    void SetTagHook(std::function<void(std::wstring)> edit) { editTags_ = std::move(edit); }
     struct ClipboardHooks {
         std::function<bool(const std::vector<std::wstring>&, bool)> set;
         std::function<bool(ClipboardFiles&)> read;
@@ -251,6 +252,7 @@ private:
     std::function<void(std::string_view)> panelToggle_;
     std::function<void()> panelRestore_;
     std::function<bool()> favoriteAdd_;
+    std::function<void(std::wstring)> editTags_;
     ClipboardHooks clipboardHooks_{
         [](const std::vector<std::wstring>& paths, bool move) { return SetClipboardFiles(paths, move); },
         [](ClipboardFiles& files) { return ReadClipboardFiles(files); },

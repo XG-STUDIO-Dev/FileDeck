@@ -348,6 +348,12 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
             [this] { PasteClipboard(); }},
         {"file.rename", L"重命名", 0xE70F, VK_F2,
             [this] { return selection_.size() == 1 && CanOperate(); }, [this] { BeginRename(); }},
+        {"folder.tags", L"编辑标签…", 0xE8EC, -1,
+            [this] {
+                return editTags_ && current_ && current_->complete && !current_->error && !navigating_ &&
+                       !AtComputer() && !AtRemote() && selection_.size() == 1 && VisibleRow(selection_.front())->directory;
+            },
+            [this] { editTags_(SelectedPaths().front()); }},
         {"file.delete", L"删除", 0xE74D, VK_DELETE,
             [this] { return !selection_.empty() && CanOperate(); }, [this] { ConfirmDelete(); }},
         {"file.selectAll", L"全选", 0xE8B3, shortcut::Ctrl | 'A',
@@ -564,6 +570,7 @@ bool FileView::ContextMenu(std::optional<Point> point) {
         commands = {&actions_.Get("folder.new"), &actions_.Get("folder.refresh"), &actions_.Get("favorite.add")};
     } else {
         if (selection_.size() == 1) commands = {&actions_.Get("file.open"), &actions_.Get("file.rename")};
+        if (ActionEnabled("folder.tags")) commands.push_back(&actions_.Get("folder.tags"));
         if (panes_.other && panes_.other() && !AtRemote()) {
             commands.push_back(&actions_.Get("pane.copy"));
             commands.push_back(&actions_.Get("pane.move"));

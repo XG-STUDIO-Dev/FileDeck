@@ -4,6 +4,7 @@
 
 #include <xgui/packs/Fluent2.h>
 #include <xgui/Popup.h>
+#include <xgfs/xgfs.h>
 
 #include <windows.h>
 #include <knownfolders.h>
@@ -42,7 +43,6 @@ constexpr float kTabGap = 4.f;
 constexpr size_t kMaxTermTabs = 16;
 constexpr float kPaletteRowH = 32.f;
 constexpr int kPaletteRows = 7;
-constexpr size_t kMaxTabs = 8;
 constexpr size_t kMaxFavorites = 12;
 constexpr int kFontSizes[]{12, 14, 16, 18};
 constexpr const char* kViewCommands[]{"view.details", "view.list", "view.medium", "view.large"};
@@ -371,6 +371,11 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
     bind(btnSplit_, "view.split");
     paletteInput_.SetPlaceholder(L"输入命令名称…");
     paletteInput_.SetOnChange([this](const std::wstring& text) {
+        if (!tagTarget_.empty()) {
+            tagError_.clear();
+            layoutDirty_ = true;
+            return;
+        }
         paletteQuery_ = text;
         RefreshPalette();
     });
@@ -423,6 +428,17 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
     ApplyAnimations();
     LoadQuickFolders();
     LoadLayout();
+    if (!layoutPath_.empty()) {
+        tagsFile_ = (std::filesystem::path(layoutPath_).parent_path() / L"tags.tsv").wstring();
+        std::string bytes;
+        if (xgfs::ReadFile(tagsFile_, bytes)) {
+            for (const auto& line : SplitLines(Wide(bytes))) {
+                const auto sep = line.find(L'\t');
+                if (sep != std::wstring::npos && sep && sep + 1 < line.size())
+                    tagged_.push_back({line.substr(0, sep), line.substr(sep + 1)});
+            }
+        }
+    }
     SetDark(settings_.theme == ThemePreference::Dark);
 }
 
@@ -558,6 +574,7 @@ std::unique_ptr<Workbench::FileTab> Workbench::MakeFileTab(const std::wstring& p
                              [this](std::string_view key) { TogglePanel(key); });
     tab->view->SetPanelRestoreHook([this] { RestorePanels(); });
     tab->view->SetFavoriteHook([this] { return AddFavoriteCurrent(); });
+    tab->view->SetTagHook([this](std::wstring path) { EditTags(std::move(path)); });
     if (shellMenuSend_) tab->view->SetShellMenu(shellMenuSend_);
     if (!viewFrame_.Empty()) tab->view->SetFrame(viewFrame_, topRect_);
     return tab;
@@ -870,11 +887,6 @@ void Workbench::UpdatePath(bool refresh) {
         QueryGit(path);
     }
     layoutDirty_ = true;
-    if (!changed || path == kComputerPath) return;
-    const auto it = std::find(tabs_.begin(), tabs_.end(), path);
-    if (it != tabs_.end()) tabs_.erase(it);
-    tabs_.insert(tabs_.begin(), path);
-    if (tabs_.size() > kMaxTabs) tabs_.resize(kMaxTabs);
 }
 
 void Workbench::QueryGit(const std::wstring& path) {
@@ -1664,10 +1676,14 @@ void Workbench::BuildPanels() {
             row.git = GitStatusForPath(path);
             return row;
         };
-        if (PanelVisible("panel.tabs") && section("panel.tabs", L"标签", tabs_.size())) {
-            for (const auto& path : tabs_) {
-                auto& row = place(path, FolderTabTitle(path), path.starts_with(L"sftp://") ? 0xE968 : 0xE8B7);
-                row.strong = path == lastPath_;
+        if (PanelVisible("panel.tabs") && section("panel.tabs", L"标签", tagged_.size())) {
+            if (tagged_.empty()) add(PanelRow::Info, L"右键文件夹添加标签", 0xE8EC);
+            const auto current = PathCompareKey(lastPath_);
+            for (const auto& folder : tagged_) {
+                auto& row = add(PanelRow::Tagged, FolderTabTitle(folder.path), 0xE8EC, 40.f);
+                row.path = folder.path;
+                row.trailing = folder.labels;
+                row.strong = PathCompareKey(row.path) == current;
             }
         }
         if (PanelVisible("panel.quick") && section("panel.quick", L"快速访问")) {
@@ -1804,6 +1820,7 @@ void Workbench::ActivateRow(const PanelRow& row, bool close) {
         layoutDirty_ = true;
         break;
     case PanelRow::Path:
+    case PanelRow::Tagged:
     case PanelRow::Drive:
         ActiveView().OpenFolder(row.path);
         break;
@@ -1970,6 +1987,53 @@ void Workbench::SubmitRemoteDialog() {
     remoteConnect_(hostPort, port, user, password);
 }
 
+void Workbench::EditTags(std::wstring path) {
+    ClearTooltip();
+    ActiveView().Blur();
+    OpenPalette();
+    tagTarget_ = std::move(path);
+    paletteItems_.clear();
+    paletteInput_.SetPlaceholder(L"输入标签，例如 review, done");
+    const auto key = PathCompareKey(tagTarget_);
+    for (const auto& folder : tagged_) {
+        if (PathCompareKey(folder.path) == key) {
+            paletteInput_.SetText(folder.labels);
+            break;
+        }
+    }
+}
+
+void Workbench::SaveTags() {
+    if (tagSave_.valid()) return;
+    const auto& input = paletteInput_.Text();
+    std::vector<std::wstring> seen;
+    std::wstring labels;
+    for (size_t start = 0; start < input.size();) {
+        const auto end = input.find_first_of(L",，\t\r\n", start);
+        const auto label = Trim(input.substr(start, end - start));
+        if (!label.empty() && std::find(seen.begin(), seen.end(), label) == seen.end()) {
+            seen.push_back(label);
+            if (!labels.empty()) labels += L", ";
+            labels += label;
+        }
+        if (end == std::wstring::npos) break;
+        start = end + 1;
+    }
+    auto folders = tagged_;
+    const auto key = PathCompareKey(tagTarget_);
+    std::erase_if(folders, [&](const auto& folder) { return PathCompareKey(folder.path) == key; });
+    if (!labels.empty()) folders.insert(folders.begin(), {tagTarget_, labels});
+    tagSave_ = std::async(std::launch::async, [file = tagsFile_, folders = std::move(folders)]() mutable
+            -> std::optional<std::vector<TaggedFolder>> {
+        std::string data;
+        for (const auto& folder : folders) data += Utf8(folder.path + L"\t" + folder.labels + L"\n");
+        if (file.empty() || !xgfs::EnsureDir(std::filesystem::path(file).parent_path().wstring()) ||
+            !xgfs::WriteFileAtomic(file, data)) return std::nullopt;
+        return std::move(folders);
+    });
+    layoutDirty_ = true;
+}
+
 void Workbench::OpenPalette() {
     if (paletteOpen_) return;
     if (settingsOpen_) CloseSettings();
@@ -1985,8 +2049,11 @@ void Workbench::OpenPalette() {
 }
 
 void Workbench::ClosePalette() {
-    if (!paletteOpen_) return;
+    if (!paletteOpen_ || tagSave_.valid()) return;
     paletteOpen_ = false;
+    tagTarget_.clear();
+    tagError_.clear();
+    paletteInput_.SetPlaceholder(L"输入命令名称…");
     paletteInput_.SetStateBit(ControlState::Focused, false);
     paletteInput_.SetText(L"");
     paletteQuery_.clear();
@@ -2313,6 +2380,8 @@ void Workbench::Move(xgui::Point point) {
         else if (row->type == PanelRow::Favorite && close) text = L"取消收藏";
         else if (row->type == PanelRow::RemoteConn && close) text = L"断开连接";
         else if (row->type == PanelRow::Drive) text = row->text + L"\n" + row->path + L"　" + row->detail;
+        else if (row->type == PanelRow::Tagged)
+            text = row->trailing + L"\n" + row->path + L"\n右键编辑标签";
         else if (row->type == PanelRow::Path || row->type == PanelRow::Favorite) text = row->path;
         else if (row->type == PanelRow::RemoteNew) text = L"新建 SFTP 连接";
         else if (row->type == PanelRow::RemoteRetry) text += L"；点击重新连接";
@@ -2356,8 +2425,13 @@ void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
     }
     if (paletteOpen_) {
         if (paletteRect_.Contains(point)) {
+            if (tagSave_.valid()) return;
             if (paletteInputRect_.Contains(point)) {
                 paletteInput_.OnPointerDown(point);
+                return;
+            }
+            if (!tagTarget_.empty()) {
+                if (point.y >= paletteRect_.y + 54 && point.y < paletteRect_.y + 84) SaveTags();
                 return;
             }
             const int index = PaletteRowAt(point);
@@ -2533,7 +2607,7 @@ FileDropLocation Workbench::DropAt(Point point) const {
         return {tab->requested, strip.Tab(hit.index)};
     }
     if (const auto* row = HitRow(point); row && row->enabled &&
-        (row->type == PanelRow::Path || row->type == PanelRow::Drive ||
+        (row->type == PanelRow::Path || row->type == PanelRow::Tagged || row->type == PanelRow::Drive ||
          (row->type == PanelRow::Favorite && !row->CloseRect().Contains(point))))
         return {row->path, row->VisibleRect()};
     return ActiveView().DropAt(point);
@@ -2571,6 +2645,10 @@ bool Workbench::ContextMenu(std::optional<xgui::Point> point) {
         return true;
     }
     if (!point) return ActiveView().ContextMenu();
+    if (const auto* row = HitRow(*point); row && row->type == PanelRow::Tagged) {
+        EditTags(row->path);
+        return true;
+    }
     if (!viewFrame_.Contains(*point)) return true;
     if (OtherAt(*point)) FocusOther();
     return ActiveView().ContextMenu(point);
@@ -2669,12 +2747,14 @@ bool Workbench::KeyDown(int key, int modifiers) {
         return true;
     }
     if (paletteOpen_) {
+        if (tagSave_.valid()) return true;
         if (key == VK_ESCAPE) {
             ClosePalette();
             return true;
         }
         if (key == VK_RETURN) {
-            ExecutePaletteActive();
+            if (!tagTarget_.empty()) SaveTags();
+            else ExecutePaletteActive();
             return true;
         }
         if (key == VK_UP || key == VK_DOWN) {
@@ -2752,7 +2832,7 @@ void Workbench::Char(wchar_t ch) {
         return;
     }
     if (paletteOpen_) {
-        paletteInput_.OnChar(ch);
+        if (!tagSave_.valid()) paletteInput_.OnChar(ch);
         layoutDirty_ = true;
         return;
     }
@@ -2786,6 +2866,15 @@ xgui::Input* Workbench::FocusedInput() {
 
 xgui::Rect Workbench::Tick(float seconds) {
     xgui::Rect dirty = settingsOpen_ ? Rect{} : ActiveView().Tick(seconds);
+    if (tagSave_.valid() && tagSave_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        if (auto folders = tagSave_.get()) {
+            tagged_ = std::move(*folders);
+            ClosePalette();
+        } else {
+            tagError_ = L"标签保存失败，请检查配置目录的写入权限";
+        }
+        layoutDirty_ = true;
+    }
     if (!settingsOpen_ && otherFile_) dirty = dirty.Union(otherFile_->view->Tick(seconds));
     if (tabDrag_ && tabDrag_->moved) {
         DragTab(mouse_, seconds);
@@ -3303,7 +3392,7 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
         draw_.Circle({cx + 4, cy - 2}, 2.f, fg);
     } else if (row.glyph && !iconFamily_.empty()) {
         auto ink = muted;
-        if (row.strong || row.type == PanelRow::RemoteNew || row.type == PanelRow::Path) ink = accent;
+        if (row.strong || row.type == PanelRow::RemoteNew || row.type == PanelRow::Path || row.type == PanelRow::Tagged) ink = accent;
         switch (row.glyph) {
         case 0xE896: case 0xEB9F: ink = Color::Hex(dark_ ? 0xFF68D4C1 : 0xFF067969); break;
         case 0xE8D6: case 0xE714: ink = Color::Hex(dark_ ? 0xFFC0ADFF : 0xFF7456AC); break;
@@ -3322,6 +3411,14 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
     if (commit || change || retry || drive) spec.size = 12;
     float right = close.Empty() ? r.R() - 8 : close.x - 4;
     const float textWidth = std::max(8.f, right - textX);
+    if (row.type == PanelRow::Tagged) {
+        spec.lineHeight = 17;
+        label(FitTitle(renderer, row.text, spec, textWidth), textX, fg, r.y + 3);
+        spec.size = 12;
+        spec.weight = 400;
+        label(FitTitle(renderer, row.trailing, spec, textWidth), textX, accent, r.y + 20);
+        return;
+    }
     if (drive) {
         spec.lineHeight = kDriveLineH;
         const auto title = FitTitle(renderer, row.text, spec, textWidth, row.text.rfind(L" ("));
@@ -3434,6 +3531,19 @@ void Workbench::PaintPalette(Renderer& renderer) {
     const int shown = std::clamp(static_cast<int>(paletteItems_.size()), 1, kPaletteRows);
     const int scroll = std::max(0, paletteActive_ - (shown - 1));
     const std::wstring family = theme_.TextOf("font.family", L"Microsoft YaHei UI");
+    if (!tagTarget_.empty()) {
+        TextSpec spec;
+        spec.family = family;
+        spec.size = 13;
+        const Rect row{paletteRect_.x + 6, listY, paletteRect_.w - 12, 30};
+        draw_.FillRound(row, 4, accent.WithAlpha(.12f));
+        const auto title = (tagSave_.valid() ? L"正在保存…  " : L"保存标签  ·  ") + FolderTabTitle(tagTarget_);
+        draw_.Text(FitTitle(renderer, title, spec, row.w - 24), row.Deflate({12, 5, 12, 5}), primary);
+        spec.size = 11;
+        const auto hint = tagError_.empty() ? L"逗号分隔多个标签，清空可移除   Enter 保存   Esc 取消" : tagError_;
+        draw_.Text(FitTitle(renderer, hint, spec, row.w - 12), {row.x + 6, row.B() + 5, row.w - 12, 18}, tertiary);
+        return;
+    }
     draw_.PushClip({paletteRect_.x + 4, listY, paletteRect_.w - 8, shown * kPaletteRowH});
     for (int r = 0; r < shown; ++r) {
         const int index = scroll + r;

@@ -1911,6 +1911,39 @@ void TestSidebars() {
     };
     draw();
     const xgui::Point left{50, 90}, right{710, 90}, path{710, 121};
+    Check(bench.DropAt(path).directory.empty(), "navigation does not create a tag");
+    auto parent = std::make_shared<Listing>();
+    parent->path = L"C:\\Projects";
+    parent->complete = true;
+    parent->rows.push_back(std::make_shared<Entry>(std::filesystem::path(listing->path).filename().wstring(), 0, true));
+    bench.Show(parent);
+    draw();
+    auto& popups = xgui::PopupHost::Instance();
+    popups.Attach(&renderer, renderer.ClientRect());
+    const auto bar = bench.FileTabBarRect();
+    Check(bench.ContextMenu(xgui::Point{bar.x + 80, bar.B() + 96}) && popups.Key(VK_DOWN) &&
+          popups.Key(VK_DOWN) && popups.Key(VK_DOWN) && popups.Key(VK_RETURN), "edit selected folder tags");
+    popups.Tick(.3f);
+    popups.Attach(nullptr, {});
+    Check(bench.FocusedInput(), "folder tag editor");
+    for (const auto ch : std::wstring_view(L"review， done, review")) bench.Char(ch);
+    draw();
+    Check(renderer.SavePng(L"sidebar-tag-editor.png"), "tag editor preview");
+    const auto save = [&] {
+        Check(bench.KeyDown(VK_RETURN), "save folder tags");
+        for (int i = 0; i < 200 && bench.FocusedInput(); ++i) {
+            Sleep(5);
+            bench.Tick(.01f);
+        }
+        Check(!bench.FocusedInput(), "tags saved");
+        draw();
+    };
+    save();
+    Check(bench.DropAt(path).directory == listing->path, "tag belongs to child folder");
+    click(path);
+    Check(opened == listing->path, "open tagged directory");
+    bench.Show(listing);
+    draw();
     auto* tools = dynamic_cast<xgui::ScrollView*>(bench.HitTest(left));
     auto* places = dynamic_cast<xgui::ScrollView*>(bench.HitTest(right));
     Check(tools && places && tools->MaxOffset() > 0 && places->MaxOffset() > 0, "both sidebars overflow");
@@ -1936,6 +1969,9 @@ void TestSidebars() {
         restored.Draw(renderer, renderer.ClientRect());
         auto* scroll = dynamic_cast<xgui::ScrollView*>(restored.HitTest(left));
         Check(scroll && scroll->MaxOffset() == tools->MaxOffset(), "restore collapsed section");
+        Check(restored.ContextMenu(path) && restored.FocusedInput() &&
+              restored.FocusedInput()->Text() == L"review, done", "persist and deduplicate tags");
+        Check(restored.KeyDown(VK_ESCAPE), "cancel tag edit");
     }
     click(left);
     Check(tools->MaxOffset() == initial, "expand toolbox");
@@ -1986,6 +2022,10 @@ void TestSidebars() {
     bench.TogglePanel("panel.toolbox");
     draw();
     Check(bench.PanelVisible("panel.toolbox") && tools->MaxOffset() == initial, "restore closed panel");
+    Check(bench.ContextMenu(path) && bench.FocusedInput(), "edit tags from sidebar");
+    bench.FocusedInput()->SetText(L"");
+    save();
+    Check(bench.DropAt(path).directory.empty(), "clearing labels removes tagged folder");
 }
 
 void TestFileDrag() {
