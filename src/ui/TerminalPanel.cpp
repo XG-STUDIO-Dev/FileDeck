@@ -913,6 +913,8 @@ void TerminalPanel::Paint(xgui::Renderer& renderer, xgui::DrawList& dl) {
 
 void TerminalPanel::SeedOffscreenTest(xgui::Renderer& renderer, const xgui::Rect& r, int lineCount, const std::string& tag) {
     impl_->process.Stop();
+    // 首帧启动的 PowerShell 可能已写入清屏序列，避免下一次 Poll 冲掉测试内容。
+    impl_->process.TakeOutput();
     impl_->rect = r;
     impl_->ComputeMetrics(renderer);
     const auto [gc, gr] = impl_->GridFor(r);
