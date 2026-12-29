@@ -7,9 +7,10 @@
 ## 从哪里继续
 
 1. 先看 `git status --short --branch`、`git diff --cached` 和 `git diff`。交接时有两处既存改动：`src/ui/TerminalPanel.cpp` **已暂存**，`SeedOffscreenTest` 停止 PowerShell 后清空残余输出；`tests/Integration.cpp` **未暂存**，包含 `SampleDrives`、`CheckDriveLines` 和驱动器离屏回归。两处均未纳入 GitHub 提交，后续提交请保留各自的暂存状态。
-2. 本轮使用 `.build/package-github` 验收。已核对 `FileDeck.exe`、`filedeck-sidecar.exe` 的 SHA-256，均与 `.build/Release` 中对应文件一致。安装时 `.build/package` 中的旧版本仍在运行，未替换。
-3. 字体优先复核跨显示器 DPI 切换和字体回落。其他待办包括真实设备状态、复制或移动冲突、系统撤销及 [PLAN.md](PLAN.md) 的 P2 性能测量。验收继续使用离屏渲染或隐藏窗口。
-4. [GitHub 仓库浏览与下载](PLAN.md#github-仓库浏览与下载) 已支持公开仓库只读浏览、UTF-8 文本预览和单文件下载。下一步可补分支和 Tag 选择器。私有仓库、递归下载和持久化仓库收藏仍未实现。
+2. 当前 Release x64 安装目录为 `.build/package`。主程序、sidecar 和 8 个 VC 运行库共 10 个文件的 SHA-256 均与 `.build/Release` 中对应文件一致。
+3. **下一项：本地复制、移动的同名冲突处理与系统撤销。** 从 `src/main/FileOperations.cpp` 的 `IFileOperation` 调用入手，核对取消、部分失败时的操作回执、选区和提示。验收继续使用离屏渲染或隐藏窗口。
+4. 维护者已完成回归和压力测试，确认 DPI 显示正常。后续按[性能记录](PLAN.md#12-性能记录与优化)定位瓶颈、优化并复测。
+5. [GitHub 公开仓库](PLAN.md#github-仓库浏览与下载)待做分支和 Tag 切换、仓库收藏、文件夹递归下载。私有仓库不在计划内。[SFTP](PLAN.md#sftp-远程文件) 待做上传下载与文件管理、SSH 主机指纹校验、传输进度与任务管理。
 
 ## 最近改动与代码入口
 
@@ -201,7 +202,7 @@ cmake --build .build --config Release --target FileDeckBench --parallel 2
 ## 未验证项与已知限制
 
 - **安装包**：含主程序、`filedeck-sidecar.exe` 和 app-local VC 运行库；全新环境启动和完整手动流程仍未验证。
-- **兼容性与性能**：多显示器跨 DPI 切换、Windows Server 2025 上的 Mica、DirectComposition 和字体回落仍待专项验证。本轮未运行 `FileDeckBench`，首屏耗时、真实 10 万项目目录的滚动帧率和内存占用未验证。
+- **兼容性与性能**：Windows Server 2025 上的 Mica、DirectComposition 和字体回落仍待专项验证。维护者反馈的性能数据未独立复测。内存数据仅覆盖空载状态，10 万文件目录下的内存占用未验证。
 - **磁盘与文件操作**：空读卡器、无介质光驱和断开的映射盘已用模拟数据覆盖，真实设备仍待验证。尚未在可见资源管理器窗口中人工互拖，同名冲突和系统撤销仍需专项验收。
 - **SFTP**：首版只读。`src/sidecar/server.go` 使用 `ssh.InsecureIgnoreHostKey()`，尚未校验服务器主机指纹，存在连接到冒充服务器的风险。
 - **间歇性测试失败**：`core.shellmenu` 的 `dynamic shell submenu` 曾多次在首次展开时返回空列表，单独重试通过，原因未确认。历史日志保留在 `.build/regression-shellmenu.log` 和 `.build/regression-random.log`。早前 `core.remote` 的 `remote sidecar ready` 也曾偶发失败。
