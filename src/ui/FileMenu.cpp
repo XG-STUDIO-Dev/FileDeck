@@ -347,7 +347,8 @@ void FileMenu::PaintPane(Pane& pane, Renderer& r, DrawList& draw, const StyleSna
         const auto* action = pane.id == 0 && i < actions_.size() ? actions_[i] : nullptr;
         const float cy = y + row_ / 2;
         auto fg = item.enabled ? text : disabled;
-        if (item.enabled && action && action->id == "file.delete") fg = style.ColorOf("menu.danger.fg", fg);
+        if (item.enabled && action && (action->id == "file.delete" || action->id == "recycle.purge"))
+            fg = style.ColorOf("menu.danger.fg", fg);
         if (pane.active == static_cast<int>(i) && item.enabled)
             draw.FillRound({box.x + 4, y, box.w - 8, row_}, 5, hover);
         auto write = [&](uint32_t id, float x, float width, Color color) {

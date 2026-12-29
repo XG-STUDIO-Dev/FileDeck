@@ -22,19 +22,26 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
 
+struct IFileOperation;
+struct IFileOperationProgressSink;
+
 namespace filedeck {
+
+struct RecycleInfo;
 
 bool IsValidFileName(std::wstring_view name);
 
 enum class FileOperationKind {
     Open,
-    OpenRecycleBin,
+    Restore,
+    Purge,
     Rename,
     Recycle,
     NewFolder,
@@ -52,6 +59,7 @@ struct FileOperationRequest {
     std::vector<std::wstring> sources;
     uint64_t origin = 0;  // 由请求方标识，队列随回执原样返回。
     std::wstring undoLabel;
+    std::vector<std::shared_ptr<const RecycleInfo>> recycled;
 };
 
 struct FileOperationResult {
@@ -59,8 +67,11 @@ struct FileOperationResult {
     std::wstring error;
     size_t completed = 0;
     size_t skipped = 0;
-    std::vector<std::wstring> moveSourceDirectories;
+    std::vector<std::wstring> affectedDirectories;
 };
+
+HRESULT PrepareRecycledItems(IFileOperation* operation, FileOperationResult& result,
+                             const std::function<IFileOperationProgressSink*()>& addSink);
 
 class FileOperationQueue {
 public:

@@ -214,7 +214,7 @@ struct StateLayout {
 
 StateLayout LayoutState(Rect viewport, const Snapshot& current, bool filtered) {
     const bool action = current && current->complete;
-    const bool folder = action && !current->error && !filtered && current->rows.empty() && current->path != kComputerPath;
+    const bool folder = action && !current->error && !filtered && current->rows.empty() && !IsVirtualFolder(current->path);
     const float cx = viewport.CX();
     const float width = std::max(1.f, viewport.w - 16);
     // 终端拉高后先收起插图和说明，最后一行留给标题和操作。
@@ -384,7 +384,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
             [this] { return current_ && current_->complete && current_->error; },
             [this] { Navigate(current_->path); }},
         {"file.open", L"打开", 0xE8E5, VK_RETURN,
-            [this] { return selection_.size() == 1 && (Selected()->directory || CanOperate() || AtRemote()); },
+            [this] { return !AtRecycleBin() && selection_.size() == 1 && (Selected()->directory || CanOperate() || AtRemote()); },
             [this] {
                 const auto row = Selected();
                 const bool remote = AtRemote();
@@ -422,17 +422,17 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
         {"folder.tags", L"编辑标签…", 0xE8EC, -1,
             [this] {
                 return editTags_ && current_ && current_->complete && !current_->error && !navigating_ &&
-                       !AtComputer() && !AtRemote() && selection_.size() == 1 && VisibleRow(selection_.front())->directory;
+                       !IsVirtualFolder(current_->path) && !AtRemote() && selection_.size() == 1 && VisibleRow(selection_.front())->directory;
             },
             [this] { editTags_(SelectedPaths().front()); }},
         {"file.delete", L"删除", 0xE74D, VK_DELETE,
             [this] { return !selection_.empty() && CanOperate(); }, [this] { ConfirmDelete(); }},
         {"recycle.open", L"打开回收站", 0xE74D, -1,
-            [this] { return operation_ && current_ && !operationPending_; },
-            [this] {
-                Blur();
-                StartOperation({FileOperationKind::OpenRecycleBin, {}}, L"正在打开回收站…");
-            }},
+            [this] { return !!open_; }, [this] { Navigate(kRecycleBinPath); }},
+        {"recycle.restore", L"还原", 0xE7A7, VK_RETURN,
+            [this] { return CanChangeRecycled(); }, [this] { ConfirmRecycleAction(true); }},
+        {"recycle.purge", L"彻底删除", 0xE74D, VK_DELETE,
+            [this] { return CanChangeRecycled(); }, [this] { ConfirmRecycleAction(false); }},
         {"file.selectAll", L"全选", 0xE8B3, shortcut::Ctrl | 'A',
             [this] { return !focused_ && !Rows().empty(); }, [this] { SelectAll(); }},
         {"folder.new", L"新建文件夹", 0xE710, shortcut::Ctrl | shortcut::Shift | 'N',
@@ -457,7 +457,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
                 Blur();
             }},
         {"favorite.add", L"添加到收藏夹", 0xE734, -1,
-            [this] { return static_cast<bool>(favoriteAdd_) && current_ && !AtComputer() && !AtGitHub(); },
+            [this] { return static_cast<bool>(favoriteAdd_) && current_ && !IsVirtualFolder(current_->path) && !AtGitHub(); },
             [this] {
                 if (favoriteAdd_)
                     operationStatus_ = favoriteAdd_() ? L"已添加到收藏夹" : L"已在收藏夹中";
@@ -560,8 +560,6 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
     filter_.SetOnSubmit([this](const std::wstring&) { Blur(); });
     rename_.SetOnSubmit([this](const std::wstring&) { SubmitRename(); });
     deleteDialog_.AttachTheme(&theme_);
-    deleteDialog_.SetTitle(L"移到回收站");
-    deleteDialog_.SetPrimaryText(L"移到回收站");
     deleteDialog_.SetCloseText(L"取消");
     deleteDialog_.SetOnClosed([this] { deleteDialog_.SetOnPrimary({}); });
     undoDialog_.AttachTheme(&theme_);
@@ -590,12 +588,26 @@ void FileView::AddMenu(std::string_view id, std::vector<std::string_view> comman
     });
 }
 
+const Action* FileView::MenuAction(std::string_view id) const {
+    if (AtRecycleBin()) {
+        if (id == "file.rename") id = "recycle.restore";
+        if (id == "file.delete") id = "recycle.purge";
+        if (id == "file.open" || id == "file.copy" || id == "file.cut" || id == "file.paste" ||
+            id == "file.undo" || id == "folder.new" || id == "folder.tags" || id == "favorite.add" ||
+            id == "pane.copy" || id == "pane.move") return nullptr;
+    } else if (id == "recycle.restore" || id == "recycle.purge") {
+        return nullptr;
+    }
+    return &Command(id);
+}
+
 void FileView::FillMenu(Menu& menu, const std::vector<std::string_view>& commands) {
     if (!animations_) menu.SetTiming(0, 0);
     menu.SetCheckGlyph(icons_ ? 0xE73E : 0);
     std::vector<std::function<void()>> items;
-    for (const auto command : commands) {
+    for (auto command : commands) {
         if (command.empty()) {
+            if (items.empty() || !items.back()) continue;
             menu.AddSeparator();
             items.emplace_back();
             continue;
@@ -610,7 +622,10 @@ void FileView::FillMenu(Menu& menu, const std::vector<std::string_view>& command
             items.push_back([this, command = std::string(command)] { if (panelToggle_) panelToggle_(command); });
             continue;
         }
-        const auto& action = actions_.Get(command);
+        const auto* shown = MenuAction(command);
+        if (!shown) continue;
+        const auto& action = *shown;
+        command = action.id;
         items.push_back([&action] { ActionRegistry::Invoke(action); });
         std::wstring title = action.title;
         if (command.starts_with("sort.")) title = L"按" + title + L"排序";
@@ -624,7 +639,7 @@ void FileView::FillMenu(Menu& menu, const std::vector<std::string_view>& command
         const auto index = command.starts_with("view.") ? menu.AddToggle(title, checked) :
             menu.AddItem(title, ShortcutLabel(action.key), icons_ ? action.glyph : 0);
         menu.SetEnabledItem(index, action.enabled());
-        if (command == "file.delete") menu.SetDanger(index, true);
+        if (command == "file.delete" || command == "recycle.purge") menu.SetDanger(index, true);
     }
     menu.SetOnPick([items = std::move(items)](size_t i) {
         if (i < items.size() && items[i]) items[i]();
@@ -656,7 +671,13 @@ bool FileView::ContextMenu(std::optional<Point> point) {
     }
 
     std::vector<const Action*> commands;
-    if (AtComputer()) {
+    if (AtRecycleBin()) {
+        if (!selection_.empty()) {
+            commands.push_back(&actions_.Get("recycle.restore"));
+            commands.push_back(&actions_.Get("recycle.purge"));
+        }
+        commands.push_back(&actions_.Get("folder.refresh"));
+    } else if (AtComputer()) {
         if (selection_.size() == 1) commands.push_back(&actions_.Get("file.open"));
         commands.push_back(&actions_.Get("folder.refresh"));
     } else if (AtGitHub()) {
@@ -766,9 +787,13 @@ void FileView::Visit(const std::wstring& path) {
 
     paths_.clear();
     std::vector<std::wstring> labels;
-    if (path == kComputerPath) {
+    const bool bin = path == kRecycleBinPath;
+    actions_.SetTitle("sort.type", bin ? L"原位置" : L"类型");
+    actions_.SetTitle("sort.time", bin ? L"删除时间" : L"修改时间");
+    filter_.SetPlaceholder(bin ? L"筛选名称或原位置" : actions_.Get("folder.filter").title);
+    if (IsVirtualFolder(path)) {
         paths_.push_back(path);
-        labels.emplace_back(L"此电脑");
+        labels.emplace_back(bin ? L"回收站" : L"此电脑");
     } else if (IsGitHubPath(path)) {
         GitHubLocation location;
         ParseGitHubPath(path, location);
@@ -944,6 +969,15 @@ void FileView::UpdateTooltip(Control* target) {
     }
 
     std::wstring text;
+    Rect anchor = target->Bounds();
+    if (target == &scroll_ && AtRecycleBin() && !marquee_) {
+        const auto index = ItemAt(pointer_);
+        if (const auto row = VisibleRow(index)) {
+            text = row->name + L"\n原位置：" + current_->RecycleData(*row).folder +
+                   L"\n删除时间：" + ModifiedLabel(row->modified);
+            anchor = ItemBounds(index).Intersect(scroll_.Bounds());
+        }
+    }
     if (target == &back_) text = actions_.Get("folder.back").title;
     else if (target == &forward_) text = actions_.Get("folder.forward").title;
     else if (target == &up_) text = actions_.Get("folder.up").title;
@@ -958,15 +992,16 @@ void FileView::UpdateTooltip(Control* target) {
         const auto& action = actions_.Get("file.selectAll");
         text = checkAll_.Checked() ? L"取消全选" : std::wstring(action.title) + L"　" + ShortcutLabel(action.key);
     } else if (target == &sortName_) text = L"按名称排序";
-    else if (target == &sortType_) text = L"按类型排序";
-    else if (target == &sortTime_) text = L"按修改时间排序";
+    else if (target == &sortType_) text = AtRecycleBin() ? L"按原位置排序" : L"按类型排序";
+    else if (target == &sortTime_) text = AtRecycleBin() ? L"按删除时间排序" : L"按修改时间排序";
     else if (target == &sortSize_) text = AtComputer() ? L"按总容量排序" : L"按大小排序";
     else if (target == &viewDetails_) text = actions_.Get("view.details").title;
     else if (target == &viewList_) text = actions_.Get("view.list").title;
     else if (target == &viewMedium_) text = actions_.Get("view.medium").title;
     else if (target == &viewLarge_) text = actions_.Get("view.large").title;
     else if (target == &address_) text = L"编辑地址　" + ShortcutLabel(actions_.Get("folder.address").key);
-    else if (target == &filter_) text = L"筛选当前文件夹　" + ShortcutLabel(actions_.Get("folder.filter").key);
+    else if (target == &filter_) text = (AtRecycleBin() ? L"筛选名称或原位置　" : L"筛选当前文件夹　") +
+                                         ShortcutLabel(actions_.Get("folder.filter").key);
     else if (target == &menuBar_) text = L"菜单";
     if (text.empty()) {
         ClearTooltip();
@@ -985,7 +1020,7 @@ void FileView::UpdateTooltip(Control* target) {
         tooltipVisible_ = false;
         layoutDirty_ = true;
     }
-    tooltipAnchor_ = target->Bounds();
+    tooltipAnchor_ = anchor;
 }
 
 void FileView::ClearTooltip() {
@@ -1026,7 +1061,7 @@ void FileView::PaintTooltip(Renderer& renderer, DrawList& out) {
 }
 
 void FileView::EditAddress() {
-    if (focused_ != &address_) address_.SetText(AtComputer() ? L"此电脑" : current_->path);
+    if (focused_ != &address_) address_.SetText(AtComputer() ? L"此电脑" : AtRecycleBin() ? L"回收站" : current_->path);
     FocusInput(address_, true);
 }
 
@@ -1055,7 +1090,7 @@ void FileView::SubmitAddress() {
         Navigate(kComputerPath);
         return;
     }
-    if (text == L"回收站" || CompareStringOrdinal(text.data(), static_cast<int>(text.size()),
+    if (text == L"回收站" || text == kRecycleBinPath || CompareStringOrdinal(text.data(), static_cast<int>(text.size()),
                                               L"shell:RecycleBinFolder", -1, TRUE) == CSTR_EQUAL) {
         Invoke("recycle.open");
         return;
@@ -1104,7 +1139,7 @@ void FileView::SubmitAddress() {
         } else Navigate(RemoteJoin(current_->path, value));
         return;
     }
-    if (AtComputer()) return;
+    if (IsVirtualFolder(current_->path)) return;
     Navigate((std::filesystem::path(current_->path) / target).lexically_normal().native());
 }
 
@@ -1142,6 +1177,8 @@ void FileView::SubmitRename() {
 void FileView::ConfirmDelete() {
     auto rows = SelectedRows();
     Blur();
+    deleteDialog_.SetTitle(L"移到回收站");
+    deleteDialog_.SetPrimaryText(L"移到回收站");
     deleteDialog_.SetText(RecyclePrompt(rows));
     deleteDialog_.SetOnPrimary([this, path = current_->path, rows = std::move(rows)] {
         if (!CanOperate() || path != current_->path || rows.size() != selection_.size()) return;
@@ -1155,6 +1192,38 @@ void FileView::ConfirmDelete() {
             request.names.push_back(selected->name);
         }
         StartOperation(std::move(request), L"正在移到回收站…");
+    });
+    deleteDialog_.Open();
+}
+
+bool FileView::CanChangeRecycled() const {
+    // 已显示的项目有完整 Shell 标识，执行前还会逐项核对，无需等整个回收站读完。
+    return operation_ && AtRecycleBin() && !current_->error && !navigating_ &&
+           !operationPending_ && !selection_.empty() && !deleteDialog_.IsOpen();
+}
+
+void FileView::ConfirmRecycleAction(bool restore) {
+    Blur();
+    const auto rows = SelectedRows();
+    const auto& first = current_->RecycleData(*rows.front());
+    const auto title = actions_.Get(restore ? "recycle.restore" : "recycle.purge").title;
+    std::wstring target = rows.size() == 1 ? L"“" + rows.front()->name + L"”" :
+                          L"选中的 " + std::to_wstring(rows.size()) + L" 个项目";
+    std::wstring text = restore ? L"将" + target + L"还原到原位置？同名项目将保留两份。"
+                                : L"彻底删除" + target + L"？此操作无法撤销。";
+    if (rows.size() == 1) text += L"\n原位置：" + first.folder + L"\n删除时间：" + ModifiedLabel(rows.front()->modified);
+    deleteDialog_.SetTitle(std::wstring(title) + L"回收站项目");
+    deleteDialog_.SetPrimaryText(title);
+    deleteDialog_.SetText(text);
+    FileOperationRequest request{restore ? FileOperationKind::Restore : FileOperationKind::Purge, kRecycleBinPath};
+    request.recycled.reserve(rows.size());
+    for (const auto& row : rows) request.recycled.push_back(current_->recycled.at(row->recycleIndex));
+    deleteDialog_.SetOnPrimary([this, restore, request = std::move(request)]() mutable {
+        if (!AtRecycleBin() || operationPending_ || navigating_ || current_->error ||
+            selection_.size() != request.recycled.size()) return;
+        for (size_t i = 0; i < selection_.size(); ++i)
+            if (current_->RecycleData(*Rows()[selection_[i]]).id != request.recycled[i]->id) return;
+        StartOperation(std::move(request), restore ? L"正在还原…" : L"正在彻底删除…");
     });
     deleteDialog_.Open();
 }
@@ -1254,11 +1323,11 @@ bool FileView::AtRemote() const {
 
 bool FileView::CanOperate() const {
     return operation_ && current_ && current_->complete && !current_->error && !navigating_ && !operationPending_ &&
-           !AtComputer() && !AtRemote();
+           !IsVirtualFolder(current_->path) && !AtRemote();
 }
 
 const Action& FileView::EmptyAction() const {
-    return actions_.Get(AtComputer() || AtRemote() ? "folder.refresh" : "folder.new");
+    return actions_.Get(AtComputer() || AtRecycleBin() || AtRemote() ? "folder.refresh" : "folder.new");
 }
 
 void FileView::StartOperation(FileOperationRequest request, std::wstring status) {
@@ -1276,7 +1345,7 @@ void FileView::StartOperation(FileOperationRequest request, std::wstring status)
 }
 
 void FileView::OperationFinished(const FileOperationResult& result, bool allowDialog) {
-    if (Selecting() && result.request.kind != FileOperationKind::Open && result.request.kind != FileOperationKind::OpenRecycleBin &&
+    if (Selecting() && result.request.kind != FileOperationKind::Open &&
         result.request.kind != FileOperationKind::QueryUndo) CancelPointer();
     operationPending_ = false;
     layoutDirty_ = true;
@@ -1290,6 +1359,29 @@ void FileView::OperationFinished(const FileOperationResult& result, bool allowDi
         }
     };
     const bool transfer = request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move;
+    if (request.kind == FileOperationKind::Restore || request.kind == FileOperationKind::Purge) {
+        operationStatus_ = result.error.empty() ?
+            (request.kind == FileOperationKind::Restore ? L"已还原 " : L"已彻底删除 ") +
+            std::to_wstring(result.completed) + L" 个项目" : result.error;
+        // 在同一份完整快照上只移除已确认成功的项目。刷新过或仍在分批读取时交给后台重新核对。
+        if (result.error.empty() && AtRecycleBin() && current_->complete && !navigating_ &&
+            result.completed && result.completed == request.recycled.size()) {
+            std::unordered_set<const RecycleInfo*> removed;
+            for (const auto& item : request.recycled) removed.insert(item.get());
+            auto updated = std::make_shared<Listing>(*current_);
+            for (auto& item : updated->recycled)
+                if (removed.contains(item.get())) item.reset();
+            const auto count = std::erase_if(updated->rows, [&](const Row& row) {
+                return !updated->recycled[row->recycleIndex];
+            });
+            if (count == result.completed) {
+                Show(std::move(updated));
+                return;
+            }
+        }
+        refresh();
+        return;
+    }
     if (!result.error.empty() && !transfer) {
         operationStatus_ = result.error;
         followUp_ = FollowUp::None;
@@ -1311,7 +1403,6 @@ void FileView::OperationFinished(const FileOperationResult& result, bool allowDi
         operationStatus_ = L"已请求系统撤销";
         refresh();
         return;
-    case FileOperationKind::OpenRecycleBin:
     case FileOperationKind::Open: operationStatus_.clear(); return;
     case FileOperationKind::Rename: operationStatus_ = L"已重命名"; break;
     case FileOperationKind::Recycle:
@@ -1604,7 +1695,8 @@ void FileView::UpdateRowHeight() {
     list_->SetRowHeight(height + extra * (AtComputer() && viewMode_ == ViewMode::Details ? 2.f : 1.f));
 }
 
-void FileView::RebuildRows() {
+void FileView::RebuildRows(const Listing* previousListing) {
+    if (AtRecycleBin() && hover_ == &scroll_) ClearTooltip();
     rowHover_.Finish();
     if (Selecting()) CancelPointer();
     layoutDirty_ = true;
@@ -1626,6 +1718,7 @@ void FileView::RebuildRows() {
                 if (!display_.showHidden && ((row->attributes & FILE_ATTRIBUTE_HIDDEN) ||
                     (AtRemote() && row->name.starts_with(L'.')))) continue;
                 if (query.empty() || ContainsInsensitive(row->name, query) ||
+                    (AtRecycleBin() && ContainsInsensitive(current_->RecycleData(*row).folder, query)) ||
                     (AtComputer() && ContainsInsensitive(current_->drives.at(row->name).title, query)))
                     projected_.push_back(row);
             }
@@ -1638,7 +1731,8 @@ void FileView::RebuildRows() {
             if (sortColumn_ == SortColumn::Modified && a->modified != b->modified)
                 return descending_ ? a->modified > b->modified : a->modified < b->modified;
             if (sortColumn_ == SortColumn::Type) {
-                const int byType = AtComputer() ? CompareNames(current_->drives.at(a->name).type, current_->drives.at(b->name).type)
+                const int byType = AtRecycleBin() ? CompareNames(current_->RecycleData(*a).folder, current_->RecycleData(*b).folder)
+                                 : AtComputer() ? CompareNames(current_->drives.at(a->name).type, current_->drives.at(b->name).type)
                                                 : CompareNames(TypeLabel(*a), TypeLabel(*b));
                 if (byType != CSTR_EQUAL) return descending_ ? byType == CSTR_GREATER_THAN : byType == CSTR_LESS_THAN;
             }
@@ -1652,7 +1746,18 @@ void FileView::RebuildRows() {
     selection_.clear();
     int focus = -1;
     rangeAnchor_ = -1;
-    if (!previous.empty()) {
+    if (!previous.empty() && AtRecycleBin()) {
+        const auto& old = previousListing ? *previousListing : *current_;
+        std::unordered_set<std::string_view> ids;
+        for (const auto& row : previous) ids.insert(old.RecycleData(*row).id);
+        for (int i = 0; i < VisibleRows(); ++i) {
+            const auto& id = current_->RecycleData(*Rows()[i]).id;
+            if (!ids.contains(id)) continue;
+            selection_.push_back(i);
+            if (selected && id == old.RecycleData(*selected).id) focus = i;
+            if (anchor && id == old.RecycleData(*anchor).id) rangeAnchor_ = i;
+        }
+    } else if (!previous.empty()) {
         // 监听可能更新大小并改变排序；用名称和类型恢复选区，避免把操作套到原行号的新项目上。
         const auto names = RowTypes(previous);
         for (int i = 0; i < VisibleRows(); ++i) {
@@ -1701,10 +1806,10 @@ void FileView::Show(Snapshot snapshot) {
         wrapColumns_ = 0;
         if (focused_ == &filter_) Blur();
     }
-    current_ = std::move(snapshot);
+    auto previousListing = std::exchange(current_, std::move(snapshot));
     if (changeRowHeight) UpdateRowHeight();
     if (pathChanged && !filter_.Text().empty()) SetFilter({});
-    else RebuildRows();
+    else RebuildRows(previousListing.get());
     SelectResult();
 }
 
@@ -2125,7 +2230,7 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl, Rect dirty) {
         checkbox.Arrange(check);
         checkbox.Paint(renderer, dl, checkbox.Style());
         const auto& row = *Rows()[i];
-        const GitStatus git = gitDecorations_ && gitStatuses_ && !gitStatuses_->empty() && !computer && !AtRemote()
+        const GitStatus git = gitDecorations_ && gitStatuses_ && !gitStatuses_->empty() && !computer && !AtRecycleBin() && !AtRemote()
             ? GitStatusForPath((std::filesystem::path(current_->path) / row.name).wstring())
             : GitStatus::None;
         const Color nameColor = GitStatusColor(git, dark_, primary);
@@ -2177,9 +2282,23 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl, Rect dirty) {
                                        nameSpec, name.w), name, nameColor);
                 dl.PopClip();
             }
-            if (!sortType_.content.Empty())
-                cell(AtGitHub() && (row.attributes & FILE_ATTRIBUTE_REPARSE_POINT) ? L"链接 / 子模块" : TypeLabel(row),
-                     sortType_.content.x, ty, sortType_.content.w, secondary, detailSpec);
+            if (!sortType_.content.Empty()) {
+                const auto& column = sortType_.content;
+                if (AtRecycleBin()) {
+                    const auto& folder = current_->RecycleData(row).folder;
+                    const Rect area{column.x, ty, column.w, lineHeight};
+                    const auto visible = area.Intersect(clip);
+                    if (!visible.Empty()) {
+                        dl.PushClip(visible);
+                        dl.Text(FileNameLayout(renderer, folder.empty() ? L"未知位置" : folder, false,
+                                               nameSpec, area.w), area, secondary);
+                        dl.PopClip();
+                    }
+                } else {
+                    cell(AtGitHub() && (row.attributes & FILE_ATTRIBUTE_REPARSE_POINT) ? L"链接 / 子模块" : TypeLabel(row),
+                         column.x, ty, column.w, secondary, detailSpec);
+                }
+            }
             if (!sortTime_.content.Empty())
                 cell(ModifiedLabel(row.modified), sortTime_.content.x, ty, sortTime_.content.w, secondary, detailSpec);
             if (!sortSize_.content.Empty() && !row.directory)
@@ -2211,7 +2330,7 @@ uint32_t FileIconCache::Upload(Renderer& renderer, const Image& image) {
 
 bool FileView::DrawShellIcon(Renderer& renderer, DrawList& dl, const Entry& row, Rect box) {
     if (!shellIcons_ || !current_) return false;
-    const std::wstring_view parent = AtRemote() ? std::wstring_view{} : current_->path;
+    const std::wstring_view parent = AtRemote() || AtRecycleBin() ? std::wstring_view{} : current_->path;
     auto key = AtComputer() ? ShellIconKey{ShellIconKey::Source::Item, row.name, false}
                             : ShellIconKey::ForEntry(parent, row.name, row.directory, !IconGrid());
     auto it = iconTextures_.find(key);
@@ -2345,6 +2464,9 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
         } else if (!display_.showHidden && !current_->rows.empty()) {
             titleText = L"没有可见项目";
             detailText = L"可在设置中开启“显示隐藏文件”。";
+        } else if (AtRecycleBin()) {
+            titleText = L"回收站为空";
+            detailText = L"移到回收站的文件和文件夹会显示在这里。";
         } else {
             titleText = AtComputer() ? L"未找到驱动器" : L"此文件夹为空";
             detailText = AtComputer() ? L"连接设备后，请刷新驱动器列表。" :
@@ -2377,6 +2499,8 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
     else if (!current_->detail.empty()) status = current_->detail;
     else {
         if (AtGitHub()) status += L"    GitHub 只读浏览";
+        else if (AtRecycleBin() && !Rows().empty()) status += L"    Enter 还原    Delete 彻底删除";
+        else if (AtRecycleBin()) status += L"    回收站";
         else if (AtRemote()) status += L"    SFTP 只读浏览";
         else if (!current_->watching && !AtComputer()) status += L"    Watch 服务不可用";
     }
@@ -2603,7 +2727,7 @@ void FileView::Press(Point p, bool doubleClick, int modifiers) {
             }
         }
         SelectRow(ItemAt(p), modifiers);
-        if (doubleClick && !modifiers) ActionRegistry::Invoke(actions_.Get("file.open"));
+        if (doubleClick && !modifiers) ActionRegistry::Invoke(actions_.Get(AtRecycleBin() ? "recycle.restore" : "file.open"));
     }
 }
 
@@ -2683,6 +2807,7 @@ bool FileView::Wheel(Point p, float steps) {
     if (focused_ == &rename_ || contextMenu_.IsOpen()) return false;
     followUp_ = FollowUp::None;
     if (!scroll_.Bounds().Contains(p) || !scroll_.OnWheel(p, steps)) return false;
+    if (AtRecycleBin()) ClearTooltip();
     if (!animations_) scroll_.Tick(kFinishMotionSeconds);
     return true;
 }

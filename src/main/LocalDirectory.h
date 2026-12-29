@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -30,6 +31,11 @@
 namespace filedeck {
 
 inline constexpr wchar_t kComputerPath[] = L"filedeck://computer";
+inline constexpr wchar_t kRecycleBinPath[] = L"filedeck://recycle-bin";
+
+inline bool IsVirtualFolder(std::wstring_view path) {
+    return path == kComputerPath || path == kRecycleBinPath;
+}
 
 struct DriveInfo {
     enum class State { Default, NotReady, NoDisc, Network };
@@ -45,8 +51,15 @@ struct Entry {
     bool directory;
     uint64_t modified = 0;   // FILETIME
     uint32_t attributes = 0;
+    uint32_t recycleIndex = 0;
 };
 using Row = std::shared_ptr<const Entry>;
+
+struct RecycleInfo {
+    std::string id;   // Shell 子项标识，仅在内存中传递，不当成文件路径解析。
+    std::wstring folder;
+    std::wstring parsingName;
+};
 
 struct FilePreview {
     std::wstring text, notice;
@@ -60,12 +73,15 @@ struct Listing {
     std::vector<Row> rows;
     // 仅“此电脑”按盘符根路径附加卷信息，普通目录不增加每行开销。
     std::unordered_map<std::wstring, DriveInfo> drives;
+    std::vector<std::shared_ptr<const RecycleInfo>> recycled;
+    const RecycleInfo& RecycleData(const Entry& entry) const { return *recycled.at(entry.recycleIndex); }
     uint32_t error = 0;
     std::wstring detail;   // 错误说明或远程只读提示
     std::shared_ptr<const FilePreview> preview;
     bool complete = false;
     bool watching = false;
     bool sortedByName = false;   // 文件夹优先，再按名称升序；部分快照也遵守此约定。
+    void SortBatch(size_t sorted);
 };
 using Snapshot = std::shared_ptr<const Listing>;
 
@@ -79,7 +95,9 @@ public:
 private:
     void Run();
     void BrowseComputer(uint64_t generation);
+    void BrowseRecycleBin(uint64_t generation);
     void Browse(const std::wstring& path, uint64_t generation);
+    void PublishBatch(Listing& list, size_t& sorted, uint64_t generation);
     void Publish(Snapshot snapshot, uint64_t generation);
 
     std::function<void()> notify_;

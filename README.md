@@ -8,11 +8,14 @@ Anvil FileDeck 是一个 **IDE 样式的 Windows 文件工作台**：在同一�
 | --- | --- |
 | 文件浏览 | 详细信息、列表、中图标、大图标四种视图；地址栏与面包屑、排序、筛选、隐藏文件；虚拟化列表可承载 10 万项目录 |
 | 文件操作 | 新建文件夹、重命名、移到回收站、打开；复制、剪切、粘贴、拖放与双栏跨栏操作，接入 Windows 冲突处理和系统撤销确认 |
+| 回收站 | 在当前标签页浏览 Windows 回收站，按名称或原位置筛选，查看删除时间；选中后可还原或彻底删除，执行前均需确认 |
 | 多标签与布局 | 文件夹标签与终端标签均为连体标签，支持拖动排序、关闭与恢复；左右侧栏、底部面板可关闭、拖拽缩放并持久化到 `layout.json` |
 | 终端 | ConPTY + libvterm，多终端标签、PowerShell 默认 shell、滚动、拖选和复制 |
 | 远程与 GitHub | Go sidecar（命名管道 IPC）：只读 SFTP；GitHub 公开仓库只读浏览、文本预览、单文件下载与一键克隆（支持镜像回退） |
 | Git | 工作区状态装饰（文件名 / 文件夹 / 标签 / 路径着色）与最近提交列表 |
 | 界面 | 自绘标题栏、浅色 / 深色主题、Windows Shell 文件图标（后台加载 + LRU 缓存）、Fluent 2 控件 |
+
+在右栏“快速访问”中点击“打开回收站”，或在地址栏输入 `回收站` / `shell:RecycleBinFolder`。按 `Alt+←` 返回原目录，`F5` 刷新外部变更。选中项目后按 `Enter` 还原到原位置，按 `Delete` 彻底删除。若原文件夹已不存在，请先重新创建该文件夹再还原。
 
 ## 技术栈
 
@@ -39,6 +42,7 @@ cmake --install .build --config Release --prefix .build/package
 - 主程序为 `.build/Release/FileDeck.exe`，可传入目录参数，默认打开当前工作目录。
 - 安装目录包含 `FileDeck.exe`、`filedeck-sidecar.exe`、app-local VC 运行库和 `licenses/libgit2/COPYING`。
 - 所有界面测试都使用离屏渲染，不需要在桌面上弹出可见窗口。测试与性能基准细节见 [HANDOFF.md](HANDOFF.md) 和 [PLAN.md](PLAN.md)。
+- `ui.recycle` 使用模拟数据验证回收站交互。另可手动运行 `.build\Release\FileDeckTests.exe recycle-live`：它会在当前目录创建临时文件和文件夹，移入 Windows 回收站，按原路径与随机名称核对后分别测试还原和彻底删除。此项需要支持回收站的本地卷，默认不随 CTest 运行。
 
 ## 目录结构
 

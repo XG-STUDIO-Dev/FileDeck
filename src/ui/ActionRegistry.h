@@ -47,6 +47,9 @@ public:
         throw std::out_of_range("Unknown FileDeck action");
     }
     const std::vector<Action>& All() const { return actions_; }
+    void SetTitle(std::string_view id, const wchar_t* title) {
+        for (auto& action : actions_) if (action.id == id) action.title = title;
+    }
     bool Enabled(std::string_view id) const {
         for (const auto& action : actions_) if (action.id == id) return action.enabled && action.enabled();
         return false;
@@ -55,7 +58,7 @@ public:
     bool HandleKey(int key) const {
         if (key <= 0) return false;
         for (const auto& action : actions_) {
-            if (key == action.key) return Invoke(action);
+            if (key == action.key && Invoke(action)) return true;
         }
         return false;
     }

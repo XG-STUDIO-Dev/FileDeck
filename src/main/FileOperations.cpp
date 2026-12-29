@@ -16,6 +16,7 @@
 
 #include "main/FileOperations.h"
 #include "main/FileDrag.h"
+#include "main/LocalDirectory.h"
 #include "main/ShellMenu.h"
 
 #include <shellapi.h>
@@ -102,13 +103,17 @@ HRESULT ShellOperation(HWND owner, FileOperationResult& result) {
     if (owner && FAILED(hr = op->SetOwnerWindow(owner))) return hr;
 
     const bool recycle = request.kind == FileOperationKind::Recycle;
+    const bool restore = request.kind == FileOperationKind::Restore;
+    const bool bin = restore || request.kind == FileOperationKind::Purge;
     const bool move = request.kind == FileOperationKind::Move;
     const bool transfer = move || request.kind == FileOperationKind::Copy;
     DWORD flags = FOF_NO_CONNECTED_ELEMENTS;
-    if (owner) flags |= FOFX_ADDUNDORECORD | FOFX_SHOWELEVATIONPROMPT;
-    else flags |= FOF_SILENT;
+    if (!owner) flags |= FOF_SILENT;
+    else if (!bin) flags |= FOFX_ADDUNDORECORD | FOFX_SHOWELEVATIONPROMPT;
     if (!transfer || !owner) flags |= FOF_NOERRORUI | FOFX_EARLYFAILURE;
     if (recycle) flags |= FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING | FOF_NOCONFIRMATION;
+    if (bin) flags |= FOF_NOCONFIRMATION;
+    if (restore) flags |= FOF_RENAMEONCOLLISION | FOFX_PRESERVEFILEEXTENSIONS;
     if (transfer) {
         // 正常跨目录传输由 Shell 询问冲突；同目录复制和无窗口操作始终保留两份。
         if (!owner || (!move && std::ranges::all_of(request.sources, [&](const auto& path) {
@@ -123,19 +128,24 @@ HRESULT ShellOperation(HWND owner, FileOperationResult& result) {
         if (FAILED(hr)) return hr;
     }
     const auto& items = transfer ? request.sources : request.names;
+    const auto count = bin ? request.recycled.size() : items.size();
     // 每个顶层项目独立记账，但整批只执行一次，保留 Shell 的批量冲突选择和撤销记录。
     std::vector<ComPtr<OperationSink>> sinks;
-    sinks.reserve(items.size());
+    sinks.reserve(count);
+    auto addSink = [&] { return sinks.emplace_back(Make<OperationSink>(recycle)).Get(); };
     std::unordered_set<std::wstring> parents;
     HRESULT failure = S_OK;
-    for (const auto& source : items) {
+    if (bin) {
+        hr = PrepareRecycledItems(op.Get(), result, addSink);
+        if (FAILED(hr)) return hr;
+    } else for (const auto& source : items) {
         if (move) {
             const auto parent = xgfs::Parent(source);
             if (EqualInsensitive(parent, request.directory)) {
                 ++result.skipped;
                 continue;
             }
-            if (parents.insert(parent).second) result.moveSourceDirectories.push_back(parent);
+            if (parents.insert(parent).second) result.affectedDirectories.push_back(parent);
         }
         ComPtr<IShellItem> item;
         const auto path = transfer ? source : xgfs::Join(request.directory, source);
@@ -146,15 +156,15 @@ HRESULT ShellOperation(HWND owner, FileOperationResult& result) {
             continue;
         }
         if (FAILED(hr)) return hr;
-        auto& sink = sinks.emplace_back(Make<OperationSink>(recycle));
+        auto* sink = addSink();
         if (!sink) return E_OUTOFMEMORY;
         if (transfer) {
             hr = request.kind == FileOperationKind::Copy ?
-                op->CopyItem(item.Get(), destination.Get(), nullptr, sink.Get()) :
-                op->MoveItem(item.Get(), destination.Get(), nullptr, sink.Get());
+                op->CopyItem(item.Get(), destination.Get(), nullptr, sink) :
+                op->MoveItem(item.Get(), destination.Get(), nullptr, sink);
         } else {
-            hr = recycle ? op->DeleteItem(item.Get(), sink.Get())
-                         : op->RenameItem(item.Get(), request.newName.c_str(), sink.Get());
+            hr = recycle ? op->DeleteItem(item.Get(), sink)
+                         : op->RenameItem(item.Get(), request.newName.c_str(), sink);
         }
         if (FAILED(hr)) return hr;
     }
@@ -171,27 +181,16 @@ HRESULT ShellOperation(HWND owner, FileOperationResult& result) {
     if (FAILED(failure)) return failure;
     if (FAILED(hr)) return hr;
     if (FAILED(checked)) return checked;
-    if (result.completed + result.skipped != items.size() || (aborted && result.completed == sinks.size()))
+    if (result.completed + result.skipped != count || (aborted && result.completed == sinks.size()))
         return HRESULT_FROM_WIN32(ERROR_CANCELLED);
     return S_OK;
 }
 
 HRESULT Execute(HWND owner, FileOperationResult& result) {
     auto& request = result.request;
-    if (request.kind == FileOperationKind::OpenRecycleBin) {
-        PIDLIST_ABSOLUTE bin = nullptr;
-        const auto hr = SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &bin);
-        if (FAILED(hr)) return hr;
-        SHELLEXECUTEINFOW info{};
-        info.cbSize = sizeof(info);
-        info.hwnd = owner;
-        info.fMask = SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
-        info.lpIDList = bin;
-        info.nShow = SW_SHOWNORMAL;
-        const auto opened = ShellExecuteExW(&info) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
-        CoTaskMemFree(bin);
-        return opened;
-    }
+    if (request.kind == FileOperationKind::Restore || request.kind == FileOperationKind::Purge)
+        return ShellOperation(owner, result);
+    if (IsVirtualFolder(request.directory)) return E_INVALIDARG;
     if (request.directory.empty()) return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
     if (request.kind == FileOperationKind::QueryUndo || request.kind == FileOperationKind::Undo) {
         const bool invoke = request.kind == FileOperationKind::Undo;

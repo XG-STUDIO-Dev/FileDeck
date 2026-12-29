@@ -116,12 +116,14 @@ public:
     void SetToolbarVisible(bool visible);
     ViewMode View() const { return viewMode_; }
     const Action& Command(std::string_view id) const { return actions_.Get(id); }
+    const Action* MenuAction(std::string_view id) const;
     void Draw(xgui::Renderer& renderer, xgui::Rect dirty);
     void Paint(xgui::Renderer& renderer, xgui::DrawList& out, xgui::Rect dirty);
     bool Invoke(std::string_view id);
     bool ActionEnabled(std::string_view id) const { return actions_.Enabled(id); }
     const std::vector<Action>& AllActions() const { return actions_.All(); }
     const Snapshot& Current() const { return current_; }
+    bool AtRecycleBin() const { return current_ && current_->path == kRecycleBinPath; }
     void SetPanelHooks(std::function<bool(std::string_view)> visible, std::function<void(std::string_view)> toggle) {
         panelVisible_ = std::move(visible);
         panelToggle_ = std::move(toggle);
@@ -238,6 +240,8 @@ private:
     void BeginRename();
     void SubmitRename();
     void ConfirmDelete();
+    void ConfirmRecycleAction(bool restore);
+    bool CanChangeRecycled() const;
     void ConfirmUndo(const FileOperationRequest& request);
     std::vector<std::wstring> SelectedPaths() const;
     bool CanTransferToOther() const;
@@ -262,7 +266,7 @@ private:
     bool IsVisible(const xgui::Control* control) const;
     void UpdateRowHeight();
     const std::vector<Row>& Rows() const { return visibleSnapshot_ ? visibleSnapshot_->rows : projected_; }
-    void RebuildRows();
+    void RebuildRows(const Listing* previousListing = nullptr);
     void Layout(xgui::Renderer& renderer);
     void DrawIcons(xgui::Renderer& renderer, xgui::DrawList& dl, xgui::Rect dirty);
     void PaintTooltip(xgui::Renderer& renderer, xgui::DrawList& out);

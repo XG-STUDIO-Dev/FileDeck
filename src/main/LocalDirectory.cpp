@@ -39,15 +39,6 @@ bool Before(const Row& a, const Row& b) {
     return order == CSTR_EQUAL ? a->name < b->name : order == CSTR_LESS_THAN;
 }
 
-void SortBatch(Listing& list, size_t sorted) {
-    auto& rows = list.rows;
-    const auto middle = rows.begin() + sorted;
-    if (!std::is_sorted(middle, rows.end(), Before)) std::sort(middle, rows.end(), Before);
-    if (sorted && middle != rows.end() && Before(*middle, middle[-1]))
-        std::inplace_merge(rows.begin(), middle, rows.end(), Before);
-    list.sortedByName = true;
-}
-
 Row MakeRow(const WIN32_FIND_DATAW& data) {
     return std::make_shared<Entry>(data.cFileName,
         (uint64_t{data.nFileSizeHigh} << 32) | data.nFileSizeLow,
@@ -73,7 +64,7 @@ void ApplyChanges(Listing& list, std::unordered_set<std::wstring>& names) {
     std::erase_if(list.rows, [&](const Row& row) { return names.contains(row->name); });
     const auto kept = list.rows.size();
     list.rows.insert(list.rows.end(), updates.begin(), updates.end());
-    SortBatch(list, kept);
+    list.SortBatch(kept);
 }
 
 }
@@ -117,6 +108,25 @@ void LocalDirectory::Publish(Snapshot snapshot, uint64_t generation) {
     if (notify) notify_();
 }
 
+void Listing::SortBatch(size_t sorted) {
+    const auto middle = rows.begin() + sorted;
+    if (!std::is_sorted(middle, rows.end(), Before)) std::sort(middle, rows.end(), Before);
+    if (sorted && middle != rows.end() && Before(*middle, middle[-1]))
+        std::inplace_merge(rows.begin(), middle, rows.end(), Before);
+    sortedByName = true;
+}
+
+void LocalDirectory::PublishBatch(Listing& list, size_t& sorted, uint64_t generation) {
+    {
+        // 首批可能仅有一项，允许补足一屏；其后等 UI 取走再复制索引。
+        std::lock_guard lock(mutex_);
+        if (pending_ && pending_->rows.size() >= 64) return;
+    }
+    list.SortBatch(sorted);
+    sorted = list.rows.size();
+    Publish(std::make_shared<const Listing>(list), generation);
+}
+
 void LocalDirectory::Run() {
     SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, nullptr);
     uint64_t current = 0;
@@ -129,6 +139,7 @@ void LocalDirectory::Run() {
         lock.unlock();
         if (path.empty()) continue; // 收起双栏或转到 SFTP 时停止原目录的监听。
         if (path == kComputerPath) BrowseComputer(current);
+        else if (path == kRecycleBinPath) BrowseRecycleBin(current);
         else Browse(xgfs::Normalize(path), current);
     }
 }
@@ -208,17 +219,7 @@ void LocalDirectory::Browse(const std::wstring& path, uint64_t generation) {
                 // 系统读取前两个特殊目录项的时间不计入首批，避免只提交一个文件。
                 if (list.rows.size() == 1) next = Clock::now() + 16ms;
                 if (Clock::now() < next) continue;
-                {
-                    // 首批可能仅有一项，允许补足一屏；其后等 UI 取走再复制索引。
-                    std::lock_guard lock(mutex_);
-                    if (pending_ && pending_->rows.size() >= 64) {
-                        next = Clock::now() + 16ms;
-                        continue;
-                    }
-                }
-                SortBatch(list, sorted);
-                sorted = list.rows.size();
-                Publish(std::make_shared<const Listing>(list), generation);
+                PublishBatch(list, sorted, generation);
                 next = Clock::now() + 16ms;
             } while (FindNextFileW(find, &data));
             const DWORD error = GetLastError();
@@ -226,7 +227,7 @@ void LocalDirectory::Browse(const std::wstring& path, uint64_t generation) {
             if (generation != generation_) return;
             if (error != ERROR_NO_MORE_FILES) list.error = error;
         }
-        SortBatch(list, sorted);
+        list.SortBatch(sorted);
         list.complete = true;
         if (list.error) list.watching = false;
         // 完整快照直接交给 UI，监听线程只在下次有变化时复制索引。

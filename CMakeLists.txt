@@ -106,6 +106,7 @@ add_library(filedeck_lib STATIC
     src/main/GitHubClone.cpp
     src/main/GitHubPath.cpp
     src/main/LocalDirectory.cpp
+    src/main/RecycleBin.cpp
     src/main/RemoteClient.cpp
     src/main/ShellIcons.cpp
     src/main/ShellMenu.cpp
@@ -118,7 +119,8 @@ target_include_directories(filedeck_lib PUBLIC src)
 target_compile_features(filedeck_lib PUBLIC cxx_std_20)
 target_compile_definitions(filedeck_lib PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(filedeck_lib PUBLIC /utf-8 /permissive- /W4)
-target_link_libraries(filedeck_lib PUBLIC XGCORE::xgcore XGUI::xgui XGUI::fluent2 shell32 ole32 PRIVATE filedeck_vterm libgit2package)
+target_link_libraries(filedeck_lib PUBLIC XGCORE::xgcore XGUI::xgui XGUI::fluent2 shell32 ole32
+                      PRIVATE filedeck_vterm libgit2package propsys oleaut32)
 
 add_executable(FileDeck WIN32 src/main/Main.cpp)
 target_link_libraries(FileDeck PRIVATE filedeck_lib imm32)
@@ -170,6 +172,7 @@ if(BUILD_TESTING)
     add_test(NAME core.shellmenu COMMAND FileDeckTests shellmenu)
     add_test(NAME ui.navigation COMMAND FileDeckTests navigation)
     add_test(NAME ui.locations COMMAND FileDeckTests locations)
+    add_test(NAME ui.recycle COMMAND FileDeckTests recycle)
     add_test(NAME ui.operations COMMAND FileDeckTests editing)
     add_test(NAME ui.context COMMAND FileDeckTests context)
     add_test(NAME ui.checkboxes COMMAND FileDeckTests checkboxes)

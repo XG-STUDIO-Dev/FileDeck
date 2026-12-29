@@ -94,7 +94,7 @@ void TestShell() {
     Check(noop.error.empty() && noop.skipped == 1 && !noop.completed && copies(src) == 2, "skip same-parent move");
     const auto move = run(Move, dst, {existing, xgfs::Join(src, L"missing.txt"), file});
     Check(!move.error.empty() && move.skipped == 1 && move.completed == 1 && !xgfs::Exists(file) &&
-          move.moveSourceDirectories == std::vector<std::wstring>{src} && copies(dst) == 2 &&
+          move.affectedDirectories == std::vector<std::wstring>{src} && copies(dst) == 2 &&
           xgfs::ReadFile(existing, data) && data == "old", "later move cannot mask a missing or skipped source");
     Check(!run(Copy, dst, {root}).error.empty() && !run(Move, dst, {dst}).error.empty(),
           "reject recursive paste before Shell execution");

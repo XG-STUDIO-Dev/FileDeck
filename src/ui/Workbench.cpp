@@ -92,6 +92,7 @@ std::wstring PathCompareKey(std::wstring p) {
 std::wstring FolderTabTitle(const std::wstring& path) {
     if (path.empty() || path == L".") return L"文件夹";
     if (path == kComputerPath) return L"此电脑";
+    if (path == kRecycleBinPath) return L"回收站";
     if (path.starts_with(L"sftp://")) {
         const size_t slash = path.find_last_of(L'/');
         return slash != std::wstring::npos && slash + 1 < path.size() ? path.substr(slash + 1) : path;
@@ -399,7 +400,9 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
         button.SetText(ActiveView().Command(id).title);
         button.SetVariant("subtle");
         const std::string command = id;
-        button.SetOnPress([this, command] { ActiveView().Invoke(command); });
+        button.SetOnPress([this, command] {
+            if (const auto* action = ActiveView().MenuAction(command)) ActiveView().Invoke(action->id);
+        });
     };
     bind(btnNew_, "folder.new");
     bind(btnRefresh_, "folder.refresh");
@@ -649,7 +652,7 @@ std::unique_ptr<Workbench::TermTab> Workbench::MakeTermTab() {
     tab->term->SetDark(dark_);
     tab->term->SetAnimations(settings_.animations);
     const auto& cur = ActiveView().Current();
-    if (cur && !cur->error && cur->path != kComputerPath && !cur->path.starts_with(L"sftp://") &&
+    if (cur && !cur->error && !IsVirtualFolder(cur->path) && !cur->path.starts_with(L"sftp://") &&
         !IsGitHubPath(cur->path))
         tab->term->SetCwd(cur->path);
     if (!terminalRect_.Empty()) tab->term->SetRect(terminalRect_);
@@ -845,14 +848,21 @@ void Workbench::OperationFinished(const FileOperationResult& result) {
             kind != FileOperationKind::QueryUndo && (tab->requested == result.request.directory || kind == FileOperationKind::Move))
             tab->refreshOnActivate = true;
         const bool undo = kind == FileOperationKind::Undo && result.error.empty();
-        if (kind == FileOperationKind::Copy || kind == FileOperationKind::Move || undo) {
+        const bool binChanged = kind == FileOperationKind::Recycle || kind == FileOperationKind::Restore ||
+                                kind == FileOperationKind::Purge || undo;
+        if (binChanged || kind == FileOperationKind::Copy || kind == FileOperationKind::Move) {
             const auto target = PathCompareKey(result.request.directory);
             for (const auto& dest : fileTabs_) {
-                if (dest == tab || dest->requested == kComputerPath || dest->requested.starts_with(L"sftp://") ||
+                if (dest->requested == kRecycleBinPath && binChanged) {
+                    if (dest != tab || result.request.directory != kRecycleBinPath)
+                        OnTabOpen(dest->id, kRecycleBinPath);
+                    continue;
+                }
+                if (dest == tab || IsVirtualFolder(dest->requested) || dest->requested.starts_with(L"sftp://") ||
                     IsGitHubPath(dest->requested)) continue;
                 const auto path = PathCompareKey(dest->requested);
-                if (!undo && path != target && !std::ranges::any_of(result.moveSourceDirectories,
-                    [&](const auto& source) { return PathCompareKey(source) == path; })) continue;
+                if (!undo && path != target && !std::ranges::any_of(result.affectedDirectories,
+                    [&](const auto& directory) { return PathCompareKey(directory) == path; })) continue;
                 if (dest != fileTabs_[activeFile_] && dest.get() != otherFile_) dest->refreshOnActivate = true;
                 else if (dest->view->AcceptsFiles() && !dest->view->Current()->watching &&
                          dest->view->Current()->path == dest->requested)
@@ -962,7 +972,7 @@ void Workbench::UpdatePath(bool refresh) {
     if (!changed && !refresh) return;
     lastPath_ = path;
     const bool remote = path.starts_with(L"sftp://") || IsGitHubPath(path);
-    const bool local = !path.empty() && !remote && path != kComputerPath && !current->error;
+    const bool local = !path.empty() && !remote && !IsVirtualFolder(path) && !current->error;
     const auto generation = gitState_->Reset();
     if (changed || !local) {
         git_ = {};
@@ -1329,15 +1339,18 @@ void Workbench::FillOpMenu(Menu& menu) {
     std::vector<std::string> picks;
     for (const char* id : ids) {
         if (!*id) {
+            if (picks.empty() || picks.back().empty()) continue;
             menu.AddSeparator();
             picks.emplace_back();
             continue;
         }
-        const auto& action = ActiveView().Command(id);
+        const auto* shown = ActiveView().MenuAction(id);
+        if (!shown) continue;
+        const auto& action = *shown;
         const size_t index = menu.AddItem(action.title, ShortcutLabel(action.key), iconFamily_.empty() ? 0 : action.glyph);
         menu.SetEnabledItem(index, action.enabled());
-        if (std::string_view(id) == "file.delete") menu.SetDanger(index, true);
-        picks.emplace_back(id);
+        if (action.id == "file.delete" || action.id == "recycle.purge") menu.SetDanger(index, true);
+        picks.emplace_back(action.id);
     }
     menu.AddSeparator();
     picks.emplace_back();
@@ -1366,10 +1379,13 @@ void Workbench::FillMoreMenu(Menu& menu) {
     menu.SetCheckGlyph(iconFamily_.empty() ? 0 : 0xE73E);
     std::vector<std::function<void()>> picks;
     auto addAction = [&](const char* id) {
-        const auto& action = ActiveView().Command(id);
+        const auto* shown = ActiveView().MenuAction(id);
+        if (!shown) return;
+        const auto& action = *shown;
         const size_t index = menu.AddItem(action.title, ShortcutLabel(action.key), iconFamily_.empty() ? 0 : action.glyph);
         menu.SetEnabledItem(index, action.enabled());
-        picks.push_back([this, id = std::string(id)] { ActiveView().Invoke(id); });
+        if (action.id == "recycle.purge") menu.SetDanger(index, true);
+        picks.push_back([this, id = action.id] { ActiveView().Invoke(id); });
     };
     auto addView = [&](const char* id, bool checked) {
         const auto& action = ActiveView().Command(id);
@@ -1380,6 +1396,10 @@ void Workbench::FillMoreMenu(Menu& menu) {
 
     addAction("folder.address");
     addAction("folder.filter");
+    if (ActiveView().AtRecycleBin()) {
+        addAction("recycle.restore");
+        addAction("recycle.purge");
+    }
     menu.AddSeparator();
     picks.emplace_back();
     addView("view.details", ActiveView().View() == FileView::ViewMode::Details);
@@ -1481,24 +1501,24 @@ void Workbench::FocusNextTopControl(bool reverse) {
     ClearKeyboardFocus();
     keyboardFocus_ = candidates[index];
     keyboardFocus_->SetStateBit(ControlState::Focused, true);
-    std::wstring text;
-    if (keyboardFocus_ == &paletteButton_) text = L"命令面板　" + ShortcutLabel(shortcut::Ctrl | shortcut::Shift | 'P');
-    else if (keyboardFocus_ == &moreButton_) text = L"更多操作";
-    else if (keyboardFocus_ == &btnSplit_) text = std::wstring(ActiveView().Command("view.split").title) + L"　" +
-                                                  ShortcutLabel(ActiveView().Command("view.split").key);
-    else if (keyboardFocus_ == &restorePanelsButton_) text = L"恢复所有面板";
-    else if (keyboardFocus_ == &btnNew_) text = std::wstring(ActiveView().Command("folder.new").title) + L"　" +
-                                                   ShortcutLabel(ActiveView().Command("folder.new").key);
-    else if (keyboardFocus_ == &btnRefresh_) text = std::wstring(ActiveView().Command("folder.refresh").title) + L"　" +
-                                                       ShortcutLabel(ActiveView().Command("folder.refresh").key);
-    else if (keyboardFocus_ == &btnRename_) text = std::wstring(ActiveView().Command("file.rename").title) + L"　" +
-                                                      ShortcutLabel(ActiveView().Command("file.rename").key);
-    else if (keyboardFocus_ == &btnDelete_) text = std::wstring(ActiveView().Command("file.delete").title) + L"　" +
-                                                     ShortcutLabel(ActiveView().Command("file.delete").key);
+    auto text = TopTooltip(keyboardFocus_);
     UpdateTooltip(L"keyboard-control-" +
                       std::to_wstring(reinterpret_cast<uintptr_t>(keyboardFocus_)) + L"|" + text,
                   keyboardFocus_->Bounds(), std::move(text), 1);
     layoutDirty_ = true;
+}
+
+std::wstring Workbench::TopTooltip(const Control* target) const {
+    if (target == &paletteButton_) return L"命令面板　" + ShortcutLabel(shortcut::Ctrl | shortcut::Shift | 'P');
+    if (target == &moreButton_) return L"更多操作";
+    if (target == &restorePanelsButton_) return L"恢复所有面板";
+    const Action* action = nullptr;
+    if (target == &btnSplit_) action = ActiveView().MenuAction("view.split");
+    else if (target == &btnNew_) action = ActiveView().MenuAction("folder.new");
+    else if (target == &btnRefresh_) action = ActiveView().MenuAction("folder.refresh");
+    else if (target == &btnRename_) action = ActiveView().MenuAction("file.rename");
+    else if (target == &btnDelete_) action = ActiveView().MenuAction("file.delete");
+    return action ? std::wstring(action->title) + L"　" + ShortcutLabel(action->key) : L"";
 }
 
 void Workbench::Layout(Renderer& renderer) {
@@ -1599,9 +1619,14 @@ void Workbench::Layout(Renderer& renderer) {
     const bool showActions = w >= 1040;
     const bool showIcons = w >= 1140 && !iconFamily_.empty();
     auto quick = [&](Button& button, const char* id, float width) {
-        const auto& command = ActiveView().Command(id);
-        button.SetStateBit(ControlState::Disabled, !command.enabled());
-        button.SetGlyph(showIcons ? command.glyph : 0);
+        const auto* command = ActiveView().MenuAction(id);
+        if (!command) {
+            arrange(button, {});
+            return;
+        }
+        button.SetText(command->title);
+        button.SetStateBit(ControlState::Disabled, !command->enabled());
+        button.SetGlyph(showIcons ? command->glyph : 0);
         if (showIcons) width += 24;
         arrange(button, showActions ? Rect{x, topRect_.y + 5, width, 30} : Rect{});
         if (showActions) x += width + 2;
@@ -1609,7 +1634,7 @@ void Workbench::Layout(Renderer& renderer) {
     quick(btnNew_, "folder.new", 94);
     quick(btnRefresh_, "folder.refresh", 56);
     quick(btnRename_, "file.rename", 68);
-    quick(btnDelete_, "file.delete", 56);
+    quick(btnDelete_, "file.delete", ActiveView().AtRecycleBin() ? 86 : 56);
     const bool showMore = w < 1040;
     const float right = client.R() - 8.f;
     const float moreWidth = showMore ? (w < 620.f ? 92.f : 104.f) : 0.f;
@@ -1698,11 +1723,13 @@ void Workbench::BuildPanels() {
         return !row.collapsed;
     };
     auto command = [&](const char* id) {
-        const auto& action = ActiveView().Command(id);
-        auto& row = add(PanelRow::Action, action.title, action.glyph);
-        row.id = id;
-        row.trailing = ShortcutLabel(action.key);
-        row.enabled = action.enabled();
+        const auto* action = ActiveView().MenuAction(id);
+        if (!action) return;
+        auto& row = add(PanelRow::Action, action->title, action->glyph);
+        row.id = action->id;
+        row.trailing = ShortcutLabel(action->key);
+        row.enabled = action->enabled();
+        row.strong = action->id == "recycle.open" && ActiveView().AtRecycleBin();
     };
     auto connections = [&](bool network) {
         auto& create = add(PanelRow::RemoteNew, network ? L"添加网络位置" : L"新建 SFTP 连接", 0xE710);
@@ -2045,7 +2072,7 @@ void Workbench::ActivateRow(const PanelRow& row, bool close) {
 }
 
 bool Workbench::AddFavoriteCurrent() {
-    if (lastPath_.empty() || lastPath_ == kComputerPath) return false;
+    if (lastPath_.empty() || IsVirtualFolder(lastPath_)) return false;
     const std::wstring key = PathCompareKey(lastPath_);
     if (std::any_of(favorites_.begin(), favorites_.end(),
                     [&](const std::wstring& path) { return PathCompareKey(path) == key; }))
@@ -2453,6 +2480,7 @@ void Workbench::RefreshPalette() {
     for (auto& ch : query) ch = static_cast<wchar_t>(towlower(ch));
     for (const auto& action : ActiveView().AllActions()) {
         if (std::string_view(action.id).starts_with("menu.")) continue;
+        if (ActiveView().MenuAction(action.id) != &action) continue;
         if (!query.empty()) {
             std::wstring title = action.title;
             for (auto& ch : title) ch = static_cast<wchar_t>(towlower(ch));
@@ -2507,7 +2535,7 @@ void Workbench::HoverTabs(const TabStrip& strip, Point point) {
             const auto& tab = *fileTabs_[hit.index];
             const auto& cur = tab.view->Current();
             const auto& path = cur ? cur->path : tab.requested;
-            title = path.empty() || path == kComputerPath ? FolderTabTitle(path) : path;
+            title = path.empty() || IsVirtualFolder(path) ? FolderTabTitle(path) : path;
         }
         UpdateTooltip(prefix + std::to_wstring(hit.index) + L"|" + title, strip.Tab(hit.index),
                       kind + L"　" + title, 1);
@@ -2687,20 +2715,7 @@ void Workbench::Move(xgui::Point point) {
     }
     if (target) {
         SetPanelHover(nullptr);
-        std::wstring text;
-        if (target == &paletteButton_) text = L"命令面板　" + ShortcutLabel(shortcut::Ctrl | shortcut::Shift | 'P');
-        else if (target == &moreButton_) text = L"更多操作";
-        else if (target == &btnSplit_) text = std::wstring(ActiveView().Command("view.split").title) + L"　" +
-                                               ShortcutLabel(ActiveView().Command("view.split").key);
-        else if (target == &restorePanelsButton_) text = L"恢复所有面板";
-        else if (target == &btnNew_) text = std::wstring(ActiveView().Command("folder.new").title) + L"　" +
-                                                ShortcutLabel(ActiveView().Command("folder.new").key);
-        else if (target == &btnRefresh_) text = std::wstring(ActiveView().Command("folder.refresh").title) + L"　" +
-                                                    ShortcutLabel(ActiveView().Command("folder.refresh").key);
-        else if (target == &btnRename_) text = std::wstring(ActiveView().Command("file.rename").title) + L"　" +
-                                                   ShortcutLabel(ActiveView().Command("file.rename").key);
-        else if (target == &btnDelete_) text = std::wstring(ActiveView().Command("file.delete").title) + L"　" +
-                                                  ShortcutLabel(ActiveView().Command("file.delete").key);
+        auto text = TopTooltip(target);
         UpdateTooltip(L"top-control-" + std::to_wstring(reinterpret_cast<uintptr_t>(target)) + L"|" + text,
                       target->Bounds(), std::move(text), 1);
         target->OnPointerMove(point);
@@ -2956,7 +2971,7 @@ FileDropLocation Workbench::DropAt(Point point) const {
         const auto hit = strip.Hit(point);
         if (hit.part != TabHit::Body && hit.part != TabHit::Close) return {};
         const auto& tab = fileTabs_[hit.index];
-        if (tab->requested == kComputerPath || tab->requested.starts_with(L"sftp://") || IsGitHubPath(tab->requested)) return {};
+        if (IsVirtualFolder(tab->requested) || tab->requested.starts_with(L"sftp://") || IsGitHubPath(tab->requested)) return {};
         if (const auto& cur = tab->view->Current(); cur && (!tab->view->AcceptsFiles() || cur->path != tab->requested))
             return {};
         return {tab->requested, strip.Tab(hit.index)};
@@ -3444,9 +3459,9 @@ void Workbench::PaintTopBar(Renderer& renderer) {
     draw_.FillRect(topRect_, card);
     draw_.FillRect({topRect_.x, topRect_.B() - 1, topRect_.w, 1}, line);
     draw_.FillRect({topRect_.x + 265, topRect_.y + 10, 1, 20}, line);
-    if (!btnNew_.Bounds().Empty()) {
-        const Rect actions{btnNew_.Bounds().x - 6.f, topRect_.y + 4.f,
-                           btnDelete_.Bounds().R() - btnNew_.Bounds().x + 12.f, 32.f};
+    if (!btnRefresh_.Bounds().Empty()) {
+        const float left = btnNew_.Bounds().Empty() ? btnRefresh_.Bounds().x : btnNew_.Bounds().x;
+        const Rect actions{left - 6.f, topRect_.y + 4.f, btnDelete_.Bounds().R() - left + 12.f, 32.f};
         draw_.FillRound(actions, 7.f, base);
         draw_.StrokeRound(actions, 7.f, 1.f, line.WithAlpha(.7f));
     }
@@ -3543,10 +3558,15 @@ void Workbench::PaintTabs(Renderer& renderer, const TabStrip& strip) {
             const auto& cur = tab.view->Current();
             const auto& path = cur ? cur->path : tab.requested;
             title = FolderTabTitle(path);
-            const auto git = GitStatusForPath(path);
+            const auto git = IsVirtualFolder(path) ? GitStatus::None : GitStatusForPath(path);
             fg = GitStatusColor(git, dark_, fg);
             if (showIcon) {
-                if (path == kComputerPath) {
+                if (path == kRecycleBinPath) {
+                    draw_.StrokeRound({iconX + 2, cy - 4, 10, 10}, 1, 1, icon);
+                    draw_.FillRect({iconX, cy - 5, 14, 1}, icon);
+                    draw_.FillRect({iconX + 5, cy - 7, 4, 2}, icon);
+                    for (float dx : {5.f, 8.f}) draw_.FillRect({iconX + dx, cy - 2, 1, 6}, icon);
+                } else if (path == kComputerPath) {
                     draw_.StrokeRound({iconX + .5f, cy - 5.5f, 13.f, 9.f}, 1.f, 1.f, icon);
                     draw_.FillRect({iconX + 6, cy + 3, 2, 2}, icon);
                     draw_.FillRect({iconX + 3, cy + 5, 8, 1}, icon);

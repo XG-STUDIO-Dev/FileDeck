@@ -209,6 +209,10 @@ void TestOperations() {
     FindClose(find);
     Check(std::wstring_view(file.cFileName) == L"笔记.TXT", "case changed on disk");
     Check(!run(Recycle, {L".."}).error.empty() && !run(Recycle, {L"missing.txt"}).error.empty(), "reject invalid recycle");
+    Check(!runRequest({NewFolder, kRecycleBinPath}).error.empty() &&
+          !runRequest({Purge, kRecycleBinPath, {L"笔记.TXT"}}).error.empty() &&
+          !runRequest({Restore, dir, {L"笔记.TXT"}}).error.empty() && xgfs::Exists(xgfs::Join(dir, L"笔记.TXT")),
+          "bin operations reject normal paths, names and missing shell identities");
     Check(!run(Rename, {L"missing.txt"}, L"new.txt").error.empty(), "missing source");
 }
 
@@ -702,6 +706,80 @@ void TestLocations() {
     }
 }
 
+void TestRecycleLive() {
+    using enum FileOperationKind;
+    using Item = std::shared_ptr<const RecycleInfo>;
+    std::wstring dir;
+    Check(xgfs::CreateTempDir(L".", dir), "create recycle test directory");
+    struct Cleanup {
+        std::wstring path;
+        ~Cleanup() { xgfs::Remove(path, true); }
+    } cleanup{dir};
+    dir = xgfs::Normalize(dir);
+    const auto token = xgsecure::RandomHex(12);
+    Check(token.size() == 24, "unique recycle test name");
+    const std::wstring stem = L"FileDeck-" + std::wstring(token.begin(), token.end());
+    const auto name = stem + L".txt";
+    const auto conflict = stem + L"-同名.txt";
+    const auto path = xgfs::Join(dir, name);
+    const auto occupied = xgfs::Join(dir, conflict);
+    const auto folder = xgfs::Join(dir, stem);
+    std::binary_semaphore done(0);
+    FileOperationQueue queue([&] { done.release(); });
+    auto run = [&](FileOperationKind kind, std::vector<Item> selected = {}) {
+        FileOperationRequest request{kind, kind == Recycle ? dir : kRecycleBinPath};
+        if (kind == Recycle) request.names = {name, stem, conflict};
+        request.recycled = std::move(selected);
+        queue.Enqueue(std::move(request));
+        Check(done.try_acquire_for(20s), "recycle operation timeout");
+        return queue.Take().front();
+    };
+    std::binary_semaphore ready(0);
+    LocalDirectory provider([&] { ready.release(); });
+    Check(xgfs::WriteFile(path, "content") && xgfs::WriteFile(occupied, "deleted") &&
+          CreateDirectoryW(folder.c_str(), nullptr) && run(Recycle).error.empty() &&
+          !xgfs::Exists(path) && !xgfs::Exists(folder) && !xgfs::Exists(occupied), "recycle temp files and folder");
+    Item fileItem, folderItem, conflictItem;
+    provider.Open(kRecycleBinPath);
+    for (;;) {
+        Check(ready.try_acquire_for(30s), "bin enumeration timeout");
+        const auto list = provider.Take();
+        Check(list && list->path == kRecycleBinPath && !list->error && list->sortedByName, "read sorted recycle bin");
+        if (!list->complete) continue;
+        for (const auto& row : list->rows) {
+            if (row->name != name && row->name != stem && row->name != conflict) continue;
+            const auto& data = list->recycled.at(row->recycleIndex);
+            if (_wcsicmp(data->folder.c_str(), dir.c_str())) continue;
+            Check(row->modified && !data->id.empty() && !data->parsingName.empty(), "recycle bin identity and date");
+            if (row->name == name) {
+                Check(!row->directory && row->size == 7, "recycled file metadata");
+                fileItem = data;
+            } else if (row->name == conflict) {
+                conflictItem = data;
+            } else {
+                Check(row->directory, "recycled folder metadata");
+                folderItem = data;
+            }
+        }
+        break;
+    }
+    Check(fileItem && folderItem && conflictItem, "find test items by exact original folder and name");
+    Check(xgfs::WriteFile(occupied, "new"), "create restore conflict");
+    const auto restored = run(Restore, {fileItem, conflictItem});
+    Check(restored.error.empty() && restored.completed == 2, "restore test files");
+    std::string content;
+    Check(xgfs::ReadFile(path, content) && content == "content", "restore data to original location");
+    Check(xgfs::ReadFile(occupied, content) && content == "new", "preserve existing file");
+    bool keptBoth = false;
+    for (const auto& entry : std::filesystem::directory_iterator(dir))
+        if (xgfs::ReadFile(entry.path().native(), content) && content == "deleted") keptBoth = true;
+    Check(keptBoth, "restore collision with a new name");
+    Check(!run(Purge, {folderItem, fileItem}).error.empty(), "reject stale batch before mutation");
+    const auto purged = run(Purge, {folderItem});
+    Check(purged.error.empty() && purged.completed == 1 && !run(Restore, {folderItem}).error.empty() &&
+          !xgfs::Exists(folder) && xgfs::Exists(path), "purge only test folder");
+}
+
 void TestEditing() {
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(840, 520), "editing renderer");
@@ -735,18 +813,18 @@ void TestEditing() {
     show(L"notes.txt");
     Check(view.KeyDown('L', shortcut::Ctrl) && view.FocusedInput(), "address for recycle bin");
     view.FocusedInput()->SetText(L"回收站");
-    Check(view.KeyDown(VK_RETURN) && requests.size() == 1 && requests.front().kind == OpenRecycleBin &&
-          requests.front().directory.empty() && opened.empty() && !view.FocusedInput(), "recycle bin shell request");
-    finish();
-    Check(view.Invoke("recycle.open") && requests.size() == 1 && requests.front().kind == OpenRecycleBin,
+    Check(view.KeyDown(VK_RETURN) && requests.empty() && opened == std::vector<std::wstring>{kRecycleBinPath} &&
+          !view.FocusedInput(), "recycle bin navigates in this view");
+    show(L"notes.txt");
+    Check(view.Invoke("recycle.open") && requests.empty() && opened.size() == 2 && opened.back() == kRecycleBinPath,
           "open recycle bin action");
-    finish({}, L"打开失败");
-    Check(view.OperationStatus() == L"打开失败" && view.Current()->path == path, "bin failure keeps current path");
+    show(L"notes.txt");
     view.KeyDown('L', shortcut::Ctrl);
     view.FocusedInput()->SetText(L"shell:recyclebinfolder");
-    Check(view.KeyDown(VK_RETURN) && requests.size() == 1 && requests.front().kind == OpenRecycleBin,
+    Check(view.KeyDown(VK_RETURN) && requests.empty() && opened.size() == 3 && opened.back() == kRecycleBinPath,
           "shell recycle bin alias is case insensitive");
-    finish();
+    opened.clear();
+    show(L"notes.txt");
     Check(!view.KeyDown(VK_F2) && !view.KeyDown(VK_DELETE), "no selection");
     view.Press({80, 125}, true);
     view.Release({80, 125});
@@ -3645,6 +3723,157 @@ void TestSettings() {
     Check(view.VisibleRows() == 0, "hide SFTP dotfiles");
 }
 
+void TestRecycleBin() {
+    using enum FileOperationKind;
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(1360, 800), "recycle bin renderer");
+    auto& popups = xgui::PopupHost::Instance();
+    popups.Attach(&renderer, renderer.ClientRect());
+    TemporarySettings config;
+    std::ofstream(std::filesystem::path(config.Layout()))
+        << R"({"panels":{"panel.terminal":false,"panel.tabs":false}})";
+    std::vector<std::wstring> left, right;
+    std::vector<FileOperationRequest> requests;
+    auto openLeft = [&](std::wstring path) { left.push_back(std::move(path)); };
+    auto openRight = [&](std::wstring path) { right.push_back(std::move(path)); };
+    Workbench bench(openLeft, {}, [&](FileOperationRequest r) { requests.push_back(std::move(r)); }, config.Layout());
+    int shellRequests = 0;
+    bench.SetShellMenu([&](ShellRequest) { ++shellRequests; });
+    auto draw = [&] {
+        popups.Tick(.3f);
+        bench.Draw(renderer, renderer.ClientRect());
+    };
+    auto click = [&](xgui::Point p) {
+        bench.Move(p);
+        bench.Press(p, false);
+        bench.Release(p);
+        draw();
+    };
+    const auto local = MakeTabListing(L"C:\\Work", L"report.txt");
+    bench.OpenFolders(local->path, openRight);
+    bench.ShowPane(local, false);
+    draw();
+    xgui::Point quick{1290, 126};
+    for (; quick.y < 350; quick.y += 30) {
+        bench.Move(quick);
+        if (bench.TooltipText() == L"打开回收站") break;
+    }
+    Check(quick.y < 350, "recycle bin shortcut in quick access");
+    click(quick);
+    Check(left.size() == 2 && left.back() == kRecycleBinPath && requests.empty() && bench.FileTabCount() == 1,
+          "quick access opens bin in the current tab without launching Explorer");
+
+    auto sample = [](bool reverse) {
+        auto bin = std::make_shared<Listing>();
+        bin->path = kRecycleBinPath;
+        bin->complete = true;
+        auto add = [&](const char* id, const wchar_t* folder, uint64_t size, uint64_t time) {
+            auto index = static_cast<uint32_t>(bin->recycled.size());
+            bin->recycled.push_back(std::make_shared<RecycleInfo>(id, folder));
+            bin->rows.push_back(std::make_shared<Entry>(L"report.txt", size, false, time, FILE_ATTRIBUTE_NORMAL, index));
+        };
+        if (!reverse) add("first", L"C:\\Work", 42, 133800000000000000ull);
+        add("second", L"D:\\Archive", 12000, 133900000000000000ull);
+        if (reverse) add("first", L"C:\\Work", 42, 133800000000000000ull);
+        return bin;
+    };
+    auto partial = sample(false);
+    partial->complete = false;
+    bench.ShowPane(partial, false);
+    draw();
+    const auto bar = bench.FileTabBarRect();
+    const xgui::Point tab{bar.x + 48, bar.CY()};
+    bench.Move(tab);
+    Check(bench.CurrentPath() == kRecycleBinPath && bench.TooltipText() == L"文件夹标签页　回收站" &&
+          bench.DropAt(tab).directory.empty() && bench.VisibleRows() == 2, "bin tab title, rows and drop guard");
+    Check(bench.KeyDown('L', shortcut::Ctrl) && bench.FocusedInput()->Text() == L"回收站", "bin address label");
+    bench.KeyDown(VK_ESCAPE);
+    Check(bench.KeyDown('F', shortcut::Ctrl), "filter bin");
+    for (wchar_t ch : std::wstring_view(L"archive")) bench.Char(ch);
+    Check(bench.VisibleRows() == 1 && bench.VisibleRow(0)->size == 12000, "filter by original location");
+    bench.KeyDown(VK_ESCAPE);
+    Check(bench.KeyDown(VK_DOWN) && bench.SelectedCount() == 1 && !bench.KeyDown(VK_F2) &&
+          !bench.KeyDown('C', shortcut::Ctrl) && !bench.KeyDown('V', shortcut::Ctrl) &&
+          !bench.KeyDown('N', shortcut::Ctrl | shortcut::Shift), "bin blocks normal file commands");
+    Check(bench.KeyDown(VK_RETURN) && popups.ModalBlocking() && popups.Key(VK_ESCAPE) && requests.empty(),
+          "items in a partial bin snapshot can already be selected for restore");
+    draw();
+    bench.ShowPane(sample(true), false);
+    draw();
+    Check(bench.SelectedCount() == 1 && bench.VisibleRow(0)->size == 12000 &&
+          renderer.SavePng(L"recycle-bin.png"), "same name entries stay distinct after refresh");
+    Check(bench.KeyDown(VK_DELETE) && popups.ModalBlocking() && requests.empty(), "purge requires confirmation");
+    draw();
+    Check(popups.Key(VK_ESCAPE) && requests.empty(), "cancel purge");
+    draw();
+    Check(bench.ContextMenu() && !shellRequests && popups.Key(VK_DOWN) && popups.Key(VK_RETURN) &&
+          popups.ModalBlocking() && requests.empty(), "bin context menu offers restore without shell verbs");
+    draw();
+    Check(popups.Key(VK_RETURN) && requests.size() == 1 && requests.back().kind == Restore &&
+          requests.back().directory == kRecycleBinPath && requests.back().recycled.size() == 1 &&
+          requests.back().recycled.front()->id == "first",
+          "restore uses selected shell id after reorder");
+    bench.OperationFinished({requests.back(), {}, 1});
+    Check(left.size() == 2 && bench.VisibleRows() == 1 && bench.VisibleRow(0)->size == 12000 &&
+          !bench.SelectedCount(), "restore removes only the selected duplicate without a full scan");
+    const auto remaining = sample(true);
+    remaining->rows.pop_back();
+    draw();
+    Check(!bench.SelectedCount() && bench.KeyDown(VK_DOWN) && bench.KeyDown(VK_DELETE) && popups.Key(VK_RETURN) &&
+          requests.size() == 2 && requests.back().kind == Purge &&
+          requests.back().recycled.size() == 1 && requests.back().recycled.front()->id == "second",
+          "purge only the selected duplicate");
+    bench.OperationFinished({requests.back(), {}, 1});
+    Check(left.size() == 2 && !bench.VisibleRows(), "purge updates the view immediately");
+    auto empty = std::make_shared<Listing>();
+    empty->path = kRecycleBinPath;
+    empty->complete = true;
+    draw();
+    Check(!bench.VisibleRows() && !bench.KeyDown(VK_DELETE) && renderer.SavePng(L"recycle-bin-empty.png"),
+          "empty bin has no delete action");
+    Check(bench.KeyDown(VK_LEFT, shortcut::Alt) && left.back() == local->path, "back from recycle bin");
+    bench.ShowPane(local, false);
+    draw();
+    Check(bench.KeyDown(VK_RIGHT, shortcut::Alt) && left.back() == kRecycleBinPath, "forward to recycle bin");
+    auto failed = std::make_shared<Listing>(*empty);
+    failed->error = ERROR_ACCESS_DENIED;
+    bench.ShowPane(failed, false);
+    draw();
+    const auto attempts = left.size();
+    Check(bench.KeyDown(VK_F5) && left.size() == attempts + 1 && left.back() == kRecycleBinPath &&
+          requests.size() == 2, "bin read error retries in place");
+    bench.ShowPane(sample(false), false);
+    draw();
+    Check(bench.KeyDown('A', shortcut::Ctrl) && bench.SelectedCount() == 2 && bench.KeyDown(VK_DELETE) &&
+          popups.ModalBlocking(), "confirm multiple recycled items");
+    bench.ShowPane(remaining, false);
+    draw();
+    Check(!popups.ModalBlocking() && requests.size() == 2, "changed selection dismisses stale confirmation");
+    bench.OpenPalette();
+    for (wchar_t ch : std::wstring_view(L"打开回收站")) bench.Char(ch);
+    Check(bench.KeyDown(VK_RETURN) && left.size() == attempts + 2 && left.back() == kRecycleBinPath &&
+          requests.size() == 2, "command palette uses in-app navigation");
+    bench.ShowPane(empty, false);
+    bench.SaveLayout();
+    Workbench restored(openLeft, {}, {}, config.Layout());
+    restored.OpenFolders({}, openRight);
+    Check(left.size() == attempts + 3 && left.back() == kRecycleBinPath, "reopen saved recycle bin tab");
+
+    bench.NewFileTab(local->path);
+    bench.ShowPane(local, false);
+    bench.ToggleSplit();
+    bench.ShowPane(empty, true);
+    draw();
+    Check(bench.KeyDown(VK_DOWN) && !bench.KeyDown('C', shortcut::Ctrl | shortcut::Shift) &&
+          bench.KeyDown(VK_DELETE) && popups.Key(VK_RETURN) && requests.back().kind == Recycle,
+          "local commands restored and transfer into bin blocked");
+    bench.OperationFinished({requests.back(), {}, 1});
+    Check(right.size() == 2 && right.back() == kRecycleBinPath && bench.CurrentPath() == local->path,
+          "recycling updates the opposite pane without changing focus");
+    popups.CloseAll();
+    popups.Attach(nullptr, {});
+}
+
 void TestPanes() {
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(1320, 800), "split renderer");
@@ -4148,8 +4377,9 @@ void TestTitleBar() {
 
 int main(int argc, char** argv) {
     if (argc != 2) return 1;
-    if (std::string_view(argv[1]) == "terminal-ui" && !IsolateTerminalClipboard()) {
-        std::fprintf(stderr, "Cannot isolate terminal clipboard (Windows error %lu)\n", GetLastError());
+    if ((std::string_view(argv[1]) == "terminal-ui" || std::string_view(argv[1]) == "recycle-live") &&
+        !IsolateTerminalClipboard()) {
+        std::fprintf(stderr, "Cannot isolate test window station (Windows error %lu)\n", GetLastError());
         return 1;
     }
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
@@ -4157,9 +4387,11 @@ int main(int argc, char** argv) {
     try {
         if (std::string_view(argv[1]) == "local") TestLocal();
         else if (std::string_view(argv[1]) == "operations") TestOperations();
+        else if (std::string_view(argv[1]) == "recycle-live") TestRecycleLive();
         else if (std::string_view(argv[1]) == "shellmenu") TestShellMenu();
         else if (std::string_view(argv[1]) == "navigation") TestNavigation();
         else if (std::string_view(argv[1]) == "locations") TestLocations();
+        else if (std::string_view(argv[1]) == "recycle") TestRecycleBin();
         else if (std::string_view(argv[1]) == "editing") TestEditing();
         else if (std::string_view(argv[1]) == "context") TestContext();
         else if (std::string_view(argv[1]) == "checkboxes") TestCheckboxes();

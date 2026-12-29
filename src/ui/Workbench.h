@@ -302,6 +302,7 @@ private:
     void RestorePanels();
     void FillMoreMenu(xgui::Menu& menu);
     void UpdateTooltip(std::wstring key, xgui::Rect anchor, std::wstring text, int placement);
+    std::wstring TopTooltip(const xgui::Control* target) const;
     void ClearTooltip();
     void FocusNextTopControl(bool reverse);
     void ClearKeyboardFocus();
