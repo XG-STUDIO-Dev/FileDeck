@@ -5,11 +5,10 @@
 ## 开发环境
 
 - Windows x64、Visual Studio 2022（C++ 桌面开发工作负载）、CMake 3.24+。
-- 准备 `XGStudio-cpp-Core` 与 `XGStudio-cpp-UI-Pro` 源码，把 `XGSTUDIO_ROOT` 指向它们的共同父目录。
+- `XGStudio-cpp-Core` 与 `XGStudio-cpp-UI-Pro` 已内置于 `third_party/XG-STUDIO-Dev/`，无需额外准备。若要用外部工作副本，配置时传 `-DXG_CORE_DIR=<path>`、`-DXG_UI_PRO_DIR=<path>`。
 - Go 1.26+（可选）：用于构建 `filedeck-sidecar.exe` 和运行侧载体测试。
 
 ```powershell
-$env:XGSTUDIO_ROOT = "D:\Xgstudio"
 cmake -S . -B .build -G "Visual Studio 17 2022" -A x64
 cmake --build .build --config Release --parallel 2
 ctest --test-dir .build -C Release -R '^(core\.|ui\.|remote\.)' --output-on-failure

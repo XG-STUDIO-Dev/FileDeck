@@ -7,12 +7,12 @@ See the LICENSE file for the full license text.
 Third-party components
 ----------------------
 
-XG STUDIO C++ UI Pro
+XG STUDIO C++ UI Pro (vendored at third_party/XG-STUDIO-Dev/XGStudio-cpp-UI-Pro)
   Copyright 2026 XGstudio
   Licensed under the Apache License, Version 2.0.
   https://github.com/XG-STUDIO-Dev/XGStudio-cpp-UI-Pro
 
-XG STUDIO C++ Core
+XG STUDIO C++ Core (vendored at third_party/XG-STUDIO-Dev/XGStudio-cpp-Core)
   Copyright 2026 XGstudio
   Licensed under the Apache License, Version 2.0.
   https://github.com/XG-STUDIO-Dev/XGStudio-cpp-Core

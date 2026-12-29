@@ -26,10 +26,9 @@ Anvil FileDeck 是一个 **IDE 样式的 Windows 文件工作台**：在同一�
 
 要求 Windows x64、Visual Studio 2022（“使用 C++ 的桌面开发”工作负载与 Windows SDK）、CMake 3.24+。可选安装 Go 1.26+ 用于构建 sidecar（找不到 `go` 时警告并跳过）。
 
-`XGSTUDIO_ROOT` 指向同时包含 `XGStudio-cpp-Core` 与 `XGStudio-cpp-UI-Pro` 源码库的父目录，也可以用 `-DXG_CORE_DIR=...` / `-DXG_UI_PRO_DIR=...` 分别指定。
+`XGStudio-cpp-Core` 与 `XGStudio-cpp-UI-Pro` 的源码快照已内置在 `third_party/XG-STUDIO-Dev/`，克隆后可直接配置。需要改用外部工作副本时，用 `-DXG_CORE_DIR=...` / `-DXG_UI_PRO_DIR=...` 指定。
 
 ```powershell
-$env:XGSTUDIO_ROOT = "D:\Xgstudio"
 cmake -S . -B .build -G "Visual Studio 17 2022" -A x64
 cmake --build .build --config Release --parallel 2
 ctest --test-dir .build -C Release -R '^(core\.|ui\.|remote\.)' --output-on-failure
@@ -49,6 +48,7 @@ cmake --install .build --config Release --prefix .build/package
 | `src/ui/` | 基于 UI Pro 的工作台：标签、文件列表、侧栏、终端面板、设置页 |
 | `src/sidecar/` | Go 远程 sidecar（SFTP + GitHub 公开仓库请求） |
 | `tests/` | C++ 集成测试与性能基准 |
+| `third_party/XG-STUDIO-Dev/XGStudio-cpp-UI-Pro/`、`third_party/XG-STUDIO-Dev/XGStudio-cpp-Core/` | 随仓库交付的 UI Pro 与 Core 源码快照，保留各自 Apache-2.0 许可 |
 | `third_party/neovim/libvterm/` | 内置 libvterm 源码，保留上游 MIT 许可 |
 | `assets/logo/` | Anvil FileDeck 图标与 Logo |
 

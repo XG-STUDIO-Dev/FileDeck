@@ -18,6 +18,7 @@
 | `src/ui/` | 基于 XG STUDIO C++ UI Pro 的界面：Dock 布局、ActionRegistry、文件列表以及左右栏/底部面板。 |
 | `src/sidecar/` | Go 远程文件 sidecar（独立进程 `filedeck-sidecar.exe`），第一版只支持 SFTP；不要把它用于本地目录热路径。 |
 | `assets/` | 图标、主题和静态资源。系列 Logo 在 `assets/logo/anvil-files-deck.svg`。 |
+| `third_party/XG-STUDIO-Dev/XGStudio-cpp-UI-Pro/`、`third_party/XG-STUDIO-Dev/XGStudio-cpp-Core/` | 随仓库交付的 UI Pro / Core 源码快照，构建默认使用这两份副本，保留各自 Apache-2.0 许可。 |
 | `third_party/<owner>/<repo>/` | 需要随仓库交付的第三方源码；不要只放一个 README 占位。 |
 
 技术选型：
@@ -107,7 +108,7 @@ C++ 统一使用 MSVC `/MD`（不用 `/MT`），VC 运行库随应用 app-local 
 
 ## 构建与验证
 
-Windows x64、Visual Studio 2022（桌面 C++ 工作负载、Windows SDK、VC 运行库）、CMake 3.24+。在 `V1` 下运行，`XGSTUDIO_ROOT` 环境变量指向两个源码库的共同父目录：
+Windows x64、Visual Studio 2022（桌面 C++ 工作负载、Windows SDK、VC 运行库）、CMake 3.24+。在 `V1` 下运行；构建默认使用 `third_party/XG-STUDIO-Dev/` 内随仓库交付的 UI Pro 与 Core 源码快照，不需要额外设置 `XGSTUDIO_ROOT`：
 
 ```powershell
 cmake -S . -B .build -G "Visual Studio 17 2022" -A x64
@@ -116,7 +117,7 @@ ctest --test-dir .build -C Release -R '^(core\.|ui\.|remote\.)' --output-on-fail
 cmake --install .build --config Release --prefix .build/package
 ```
 
-- 依赖目录默认名为 `XGStudio-cpp-Core` 和 `XGStudio-cpp-UI-Pro`。也可在首次配置时传 `-DXGSTUDIO_ROOT=<共同父目录>`，或分别用 CMake 变量 `XG_CORE_DIR`、`XG_UI_PRO_DIR` 指定源码根目录。
+- 如需使用外部工作副本，在首次配置时分别传 `-DXG_CORE_DIR=<源码目录>`、`-DXG_UI_PRO_DIR=<源码目录>`；更新内置快照时同步替换 `third_party/XG-STUDIO-Dev/` 下对应目录。
 - 程序为 `.build/Release/FileDeck.exe`，可传入一个目录参数，默认浏览当前工作目录。安装目录包含程序、`filedeck-sidecar.exe` 和 app-local VC 运行库；sidecar 由 CMake 调用 Go 工具链构建（找不到 `go` 时警告并跳过；也可用环境变量 `FILEDECK_SIDECAR` 覆盖 sidecar 路径）。
 - 上述 `ctest` 命令只选 FileDeck 测试。UI Pro 还会注册 `XGUI.*` 测试，默认构建不生成这些测试程序。性能基准 `FileDeckBench` 也要单独构建，运行前确认临时目录可容纳 10 万个文件。
 
