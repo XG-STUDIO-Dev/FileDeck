@@ -2,6 +2,7 @@
 
 #include "main/LocalDirectory.h"
 #include "main/FileOperations.h"
+#include "main/GitHubPath.h"
 #include "main/ShellIcons.h"
 #include "ui/FileMenu.h"
 #include "ui/GitStatus.h"
@@ -112,6 +113,18 @@ public:
     void SetPanelRestoreHook(std::function<void()> restore) { panelRestore_ = std::move(restore); }
     void SetFavoriteHook(std::function<bool()> add) { favoriteAdd_ = std::move(add); }
     void SetTagHook(std::function<void(std::wstring)> edit) { editTags_ = std::move(edit); }
+    using GitHubDownload = std::function<uint64_t(std::wstring, std::wstring)>;
+    void SetGitHubHooks(std::function<void()> open, GitHubDownload download) {
+        githubOpen_ = std::move(open);
+        githubDownload_ = std::move(download);
+    }
+    bool FinishGitHubDownload(uint64_t ticket, std::wstring status) {
+        if (!ticket || ticket != githubTicket_) return false;
+        githubTicket_ = 0;
+        operationStatus_ = std::move(status);
+        layoutDirty_ = true;
+        return true;
+    }
     struct ClipboardHooks {
         std::function<bool(const std::vector<std::wstring>&, bool)> set;
         std::function<bool(ClipboardFiles&)> read;
@@ -213,6 +226,10 @@ private:
     void PasteClipboard();
     bool AtComputer() const { return current_ && current_->path == kComputerPath; }
     bool AtRemote() const;
+    bool AtGitHub() const { return current_ && IsGitHubPath(current_->path); }
+    bool Previewing() const { return current_ && current_->preview; }
+    void LayoutPreview(xgui::Renderer& renderer, float width);
+    void DrawPreview(xgui::Renderer& renderer, xgui::DrawList& dl, xgui::Rect dirty);
     const Action& EmptyAction() const;
     bool CanOperate() const;
     void StartOperation(FileOperationRequest request, std::wstring status);
@@ -254,6 +271,14 @@ private:
     std::function<void()> panelRestore_;
     std::function<bool()> favoriteAdd_;
     std::function<void(std::wstring)> editTags_;
+    std::function<void()> githubOpen_;
+    GitHubDownload githubDownload_;
+    uint64_t githubTicket_ = 0;
+    struct PreviewLine {
+        uint32_t offset, length, number;
+    };
+    std::vector<PreviewLine> previewLines_;
+    int wrapColumns_ = 0;
     ClipboardHooks clipboardHooks_{
         [](const std::vector<std::wstring>& paths, bool move) { return SetClipboardFiles(paths, move); },
         [](ClipboardFiles& files) { return ReadClipboardFiles(files); },
@@ -292,6 +317,7 @@ private:
     enum class FollowUp { None, Select, Edit };
     FollowUp followUp_ = FollowUp::None;
     bool navigating_ = false;
+    bool openingGitHub_ = false;
     bool operationPending_ = false;
     bool revealSelection_ = false;
     bool icons_ = false;

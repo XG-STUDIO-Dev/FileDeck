@@ -1,17 +1,24 @@
 # XG STUDIO Anvil FileDeck 会话交接
 
-交接日期：2026-12-28 · 本地分支：`main`
+交接日期：2026-12-29 · 本地分支：`main`
 
-最近的界面改动是 `e84bb6c`：以文件夹标签为正文基准，默认列表字号改为 12 DIP，保留已保存的字号。开发约束见 [AGENTS.md](AGENTS.md)，用户设置见 [PLAN.md](PLAN.md#字号与字重)。
+最近的界面改动是 GitHub 公开仓库浏览和文件预览。开发约束见 [AGENTS.md](AGENTS.md)，用户设置见 [PLAN.md](PLAN.md#字号与字重)。
 
 ## 从哪里继续
 
-1. 先看 `git status --short --branch`、`git diff --cached` 和 `git diff`。交接时有两处既存改动：`src/ui/TerminalPanel.cpp` **已暂存**，`SeedOffscreenTest` 停止 PowerShell 后清空残余输出；`tests/Integration.cpp` **未暂存**，包含 `SampleDrives`、`CheckDriveLines` 和驱动器离屏回归。两处均未纳入字体提交，后续提交请保留各自的暂存状态。
-2. 使用 `.build/package` 验收。已核对 `FileDeck.exe`、`filedeck-sidecar.exe` 的 SHA-256，均与 `.build/Release` 中对应文件一致。`.build/package-tabs` 中两份文件均为旧版本。
+1. 先看 `git status --short --branch`、`git diff --cached` 和 `git diff`。交接时有两处既存改动：`src/ui/TerminalPanel.cpp` **已暂存**，`SeedOffscreenTest` 停止 PowerShell 后清空残余输出；`tests/Integration.cpp` **未暂存**，包含 `SampleDrives`、`CheckDriveLines` 和驱动器离屏回归。两处均未纳入 GitHub 提交，后续提交请保留各自的暂存状态。
+2. 本轮使用 `.build/package-github` 验收。已核对 `FileDeck.exe`、`filedeck-sidecar.exe` 的 SHA-256，均与 `.build/Release` 中对应文件一致。安装时 `.build/package` 中的旧版本仍在运行，未替换。
 3. 字体优先复核跨显示器 DPI 切换和字体回落。其他待办包括真实设备状态、复制或移动冲突、系统撤销及 [PLAN.md](PLAN.md) 的 P2 性能测量。验收继续使用离屏渲染或隐藏窗口。
-4. [GitHub 仓库浏览与下载](PLAN.md#github-仓库浏览与下载) 仅记录方案，维护者尚未决定启动。拟从公开仓库只读浏览和单文件下载开始，入口为左栏独立工具页。若获确认，先检查 `Workbench.cpp` 的 `kToolPages`、`PanelVisible` 和窄栏页签布局，以及 `FileView`、`RemoteClient`、`src/sidecar/protocol.go` 中的 SFTP 专用判断。当前远程 Provider 仍只有 SFTP。
+4. [GitHub 仓库浏览与下载](PLAN.md#github-仓库浏览与下载) 已支持公开仓库只读浏览、UTF-8 文本预览和单文件下载。下一步可补分支和 Tag 选择器。私有仓库、递归下载和持久化仓库收藏仍未实现。
 
 ## 最近改动与代码入口
+
+### GitHub 公开仓库
+
+- `github.open` 动作可从左栏 GitHub、文件菜单和命令面板调用。只有打开框将 `owner/repo` 识别为仓库简写，地址栏使用完整 GitHub 链接。`src/main/GitHubPath.cpp` 和 `src/sidecar/github.go` 对引用和文件名按路径段做 UTF-8 编解码。
+- `RemoteClient` 在后台通过同一条管道发送 SFTP 与 GitHub 请求。每栏独立跟踪票据，导航会取消旧请求。`githubList` 解析引用后固定提交；Contents API 的目录按批回传，对文件则在 `Listing::preview` 中提供内容或说明。超过 1 MiB 的文件先取元数据，再从 raw 响应中读取预览所需的前缀。
+- `FileView::LayoutPreview` 按可用宽度计算折行位置，`DrawPreview` 只渲染可见文本行。双栏下载复用 `pane.copy`，`FinishGitHubDownload` 匹配请求票据，目标已存在时拒绝覆盖。
+- `ui.github` 和 `remote.sidecar` 使用离屏数据或模拟 HTTP。联网验收单独运行 `.build/Release/FileDeckTests.exe github-live`，读取 `octocat/Hello-World` 并比对 README 的预览和下载内容，不在常规 CTest 中消耗匿名配额。
 
 ### 文件夹标签与正文排版
 
@@ -42,7 +49,7 @@
 ### 文件拖放、双栏和显示设置
 
 - `Main.cpp` 初始化 OLE，注册并撤销 `FileDrag.cpp` 的 `IDropTarget`。拖出使用 `SHDoDragDrop`。拖入先检查路径、修饰键和源允许的操作，释放时重新检查目标，交给 `FileOperationQueue`。移动由 `IFileOperation` 完成，避免源程序再次删除文件。
-- `Workbench::ToggleSplit`、`FocusOther` 和 `ShowPane` 分别处理双栏开关、焦点和快照投递。每个可见栏有独立的 `LocalDirectory` 和 SFTP 请求票据。切换焦点不重启枚举。`DragTab` 和 `MoveTab` 调整标签顺序，保留对应的 `FileView`、操作归属和终端会话。
+- `Workbench::ToggleSplit`、`FocusOther` 和 `ShowPane` 分别处理双栏开关、焦点和快照投递。每个可见栏有独立的 `LocalDirectory` 和远程请求票据。切换焦点不重启枚举。`DragTab` 和 `MoveTab` 调整标签顺序，保留对应的 `FileView`、操作归属和终端会话。
 - `Workbench::ApplyDisplaySettings` 同步已有视图，`MakeFileTab` 应用默认视图。隐藏文件在 `FileView::RebuildRows` 过滤，扩展名在绘制名称时处理。无目录参数启动时恢复上次的本地标签，首次启动使用当前工作目录。
 
 ### `badd8d2` · 滚动时的文件行裁剪
@@ -125,6 +132,11 @@
 
 ## 验证记录
 
+2026-12-29，GitHub 公开仓库：
+
+- Release 构建、`go vet ./...`、模拟 HTTP、命名管道测试和 `github-live` 通过。联网验证了 `octocat/Hello-World` 根目录、固定提交的 README 预览和下载，第二次下载拒绝覆盖。另用 `.build/package-github` 中的 sidecar 读取 `unicode-org/icu` 的 `UnicodeData.txt`（2,243,593 字节），预览返回 131,072 字节并标记截断。断流、取消和限流使用模拟服务验证。
+- 两轮完整回归均通过 27/28，`core.shellmenu` 在 `dynamic shell submenu` 失败，两次单独重跑均通过。早期增量构建时 `ui.github` 曾异常退出，清理相关对象文件并重新编译后连续通过。sidecar 冷启动时握手曾超时，管道连接改用 15 秒期限，两项进程集成测试均给启动和握手留出 30 秒。回归使用工作区版本，包含上文所列终端和驱动器测试改动。
+
 2026-12-28 的验证按功能记录，均使用当时的工作区。两轮字体验证均包含上文所列的终端和驱动器测试改动。
 
 - `e84bb6c`：Release 构建、22 项 `ui.*` 回归和安装到 `.build/package` 均成功。对比改动前后的 `tabs-light.png`、`sidebar-dark-125.png`、`tabs-dark-150.png`、`sidebar-hover-200.png`，四档缩放下文件夹标签文字采样区域均为 0 个差异像素。此轮未重跑 `core.*` 和 `remote.*`。
@@ -164,11 +176,13 @@ cmake --install .build --config Release --prefix .build/package
 | `ui.sidebars` | 左栏切页、滚动位置和选中页恢复，右栏分组折叠、目录标签、驱动器行间距、关闭命中、远程连接行、拖放高亮裁剪和 100%、125%、150%、200% 离屏状态 |
 | `core.operations`、`ui.operations` | 多源文件和嵌套目录复制、单文件移动、剪贴板替身及输入框焦点；空目录、筛选无结果和读取失败恢复入口 |
 | `core.remote` | sidecar 握手、连接失败事件，以及远程面板重新连接入口 |
+| `ui.github` | 打开仓库、文件链接、路径编码、只读文本预览、超长单行、空文件、二进制提示、历史、窄栏与双栏下载回执 |
 
 **字体复核**：构建后运行 `ctest --test-dir .build -C Release -R '^ui\.' --output-on-failure`。修改前先另存要比较的截图，重跑会覆盖同名文件。本机 `.build/weight-review.png` 和 `.build/tab-font-review.png` 分别是两轮手工拼接的对比图（左旧右新），未纳入版本控制。
 
 以下离屏预览位于 `.build/`，由相应测试生成：
 
+- GitHub：`github-dialog.png`、`github-preview.png`、`github-preview-split.png`、`github-preview-binary.png`。
 - 空文件夹：`empty-folder.png`、`empty-folder-dark-125.png`、`empty-folder-narrow-150.png`、`split-empty.png`。
 - 逐项勾选：`checkboxes.png`（同时勾选文件夹和文件，表头半选）、`view-medium.png`（深色图标视图）。
 - 表头与文件行：`details-scrolled.png`（首行滚出一半）、`details-wide.png`（100%）、`details-compact-125.png`（125%）、`details-dark-150.png`（150%）。窄栏截图中可对比同名 `.pdf` 和 `.json` 的扩展名。

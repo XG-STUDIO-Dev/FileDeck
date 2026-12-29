@@ -29,7 +29,7 @@ class FileRows final : public VirtualList {
 };
 
 bool IsRemotePath(std::wstring_view path) {
-    return path.starts_with(L"sftp://");
+    return path.starts_with(L"sftp://") || IsGitHubPath(path);
 }
 
 std::wstring RemoteRoot(std::wstring_view path) {
@@ -259,6 +259,7 @@ ColumnWidths ColumnsFor(float width, bool computer, float detailSize) {
 std::wstring PanelTitle(std::string_view id) {
     if (id == "panel.toolbox") return L"工具箱";
     if (id == "panel.remote") return L"远程文件";
+    if (id == "panel.github") return L"GitHub";
     if (id == "panel.git") return L"Git 更改";
     if (id == "panel.git.commits") return L"Git 提交";
     if (id == "panel.tabs") return L"标签";
@@ -347,7 +348,8 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
             [this] { return historyIndex_ + 1 < static_cast<int>(history_.size()); },
             [this] { Navigate(history_[historyIndex_ + 1], historyIndex_ + 1); }},
         {"folder.up", L"上一级", 0xE74A, VK_BACK,
-            [this] { return paths_.size() > 1; }, [this] { Navigate(paths_[paths_.size() - 2]); }},
+            [this] { return paths_.size() > 1 && paths_[paths_.size() - 2] != paths_.back(); },
+            [this] { Navigate(paths_[paths_.size() - 2]); }},
         {"folder.refresh", L"刷新", 0xE72C, VK_F5,
             [this] { return current_ != nullptr; }, [this] { Navigate(current_->path); }},
         {"folder.retry", L"重试读取", 0xE72C, -1,
@@ -360,6 +362,13 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
                 const bool remote = AtRemote();
                 if (AtComputer()) {
                     Navigate(row->name);
+                } else if (AtGitHub()) {
+                    if (row->attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                        operationStatus_ = L"暂不支持符号链接或子模块";
+                        layoutDirty_ = true;
+                    } else {
+                        Navigate(GitHubJoin(current_->path, row->name));
+                    }
                 } else if (row->directory) {
                     Navigate(remote ? RemoteJoin(current_->path, row->name)
                                     : (std::filesystem::path(current_->path) / row->name).native());
@@ -398,8 +407,10 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
             }},
         {"folder.address", L"编辑地址", 0xE70F, shortcut::Ctrl | 'L',
             [this] { return current_ != nullptr; }, [this] { EditAddress(); }},
+        {"github.open", L"打开 GitHub 仓库", 0xE8B5, -1,
+            [this] { return !!githubOpen_; }, [this] { githubOpen_(); }},
         {"folder.filter", L"筛选当前文件夹", 0xE71C, shortcut::Ctrl | 'F',
-            [] { return true; }, [this] { FocusInput(filter_, true); }},
+            [this] { return !Previewing(); }, [this] { FocusInput(filter_, true); }},
         {"folder.clearFilter", L"清除筛选", 0xE10C, -1,
             [this] { return current_ && !filter_.Text().empty(); },
             [this] {
@@ -407,7 +418,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
                 Blur();
             }},
         {"favorite.add", L"添加到收藏夹", 0xE734, -1,
-            [this] { return static_cast<bool>(favoriteAdd_) && current_ && !AtComputer(); },
+            [this] { return static_cast<bool>(favoriteAdd_) && current_ && !AtComputer() && !AtGitHub(); },
             [this] {
                 if (favoriteAdd_)
                     operationStatus_ = favoriteAdd_() ? L"已添加到收藏夹" : L"已在收藏夹中";
@@ -428,13 +439,13 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
         {"app.settings", L"设置", 0xE713, shortcut::Ctrl | VK_OEM_COMMA,
             [] { return true; }, [this] { if (settingsOpen_) settingsOpen_(); }},
         {"sort.name", L"名称", 0, -1,
-            [this] { return current_ != nullptr; }, [this] { SetSort(SortColumn::Name); }},
+            [this] { return current_ && !Previewing(); }, [this] { SetSort(SortColumn::Name); }},
         {"sort.size", L"大小", 0, -1,
-            [this] { return current_ != nullptr; }, [this] { SetSort(SortColumn::Size); }},
+            [this] { return current_ && !Previewing(); }, [this] { SetSort(SortColumn::Size); }},
         {"sort.time", L"修改时间", 0, -1,
-            [this] { return current_ && !AtComputer(); }, [this] { SetSort(SortColumn::Modified); }},
+            [this] { return current_ && !AtComputer() && !AtGitHub(); }, [this] { SetSort(SortColumn::Modified); }},
         {"sort.type", L"类型", 0, -1,
-            [this] { return current_ != nullptr; }, [this] { SetSort(SortColumn::Type); }},
+            [this] { return current_ && !Previewing(); }, [this] { SetSort(SortColumn::Type); }},
         {"view.details", L"详细信息", 0, -1,
             [] { return true; }, [this] { SetViewMode(ViewMode::Details); }},
         {"view.list", L"列表", 0, -1,
@@ -450,7 +461,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
         {"pane.copy", L"复制到另一栏", 0xE8C8, shortcut::Ctrl | shortcut::Shift | 'C',
             [this] { return CanTransferToOther(); }, [this] { TransferToOther(false); }},
         {"pane.move", L"移动到另一栏", 0xE8DE, shortcut::Ctrl | shortcut::Shift | 'M',
-            [this] { return CanTransferToOther(); }, [this] { TransferToOther(true); }}
+            [this] { return CanOperate() && CanTransferToOther(); }, [this] { TransferToOther(true); }}
     }), contextMenu_([this](ShellRequest::Kind kind, UINT id) { MenuCommand(kind, id); }) {
     for (auto* control : controls_) control->AttachTheme(&theme_);
     contextMenu_.AttachTheme(&theme_);
@@ -489,12 +500,12 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
     retry_.SetText(L"重试");
     clearFilter_.SetText(L"清除筛选");
     for (auto* button : {&retry_, &clearFilter_}) button->SetVariant("secondary");
-    AddMenu("menu.file", {"folder.address", "folder.refresh", "folder.up", "", "file.open",
+    AddMenu("menu.file", {"folder.address", "github.open", "folder.refresh", "folder.up", "", "file.open",
                           "file.copy", "file.cut", "file.paste", "", "folder.new", "file.rename", "file.delete",
                           "", "pane.copy", "pane.move", "", "favorite.add", "app.close"});
     AddMenu("menu.view", {"view.details", "view.list", "view.medium", "view.large", "",
                           "view.split", "pane.focus", "", "folder.filter", "sort.name", "sort.type", "sort.time", "sort.size", "", "view.dark",
-                           "", "panel.toolbox", "panel.remote", "panel.git", "panel.git.commits", "panel.tabs", "panel.quick",
+                           "", "panel.toolbox", "panel.remote", "panel.github", "panel.git", "panel.git.commits", "panel.tabs", "panel.quick",
                            "panel.favorites", "panel.pc", "panel.network", "panel.terminal", "", "panel.restore"});
     AddMenu("menu.tools", {"folder.refresh", "folder.address", "folder.filter", "", "file.selectAll",
                            "file.copy", "file.cut", "file.paste", "file.rename", "file.delete", "", "app.settings"});
@@ -597,6 +608,11 @@ bool FileView::ContextMenu(std::optional<Point> point) {
     if (AtComputer()) {
         if (selection_.size() == 1) commands.push_back(&actions_.Get("file.open"));
         commands.push_back(&actions_.Get("folder.refresh"));
+    } else if (AtGitHub()) {
+        if (selection_.size() == 1) commands.push_back(&actions_.Get("file.open"));
+        if (CanTransferToOther()) commands.push_back(&actions_.Get("pane.copy"));
+        if (Previewing()) commands.push_back(&actions_.Get("folder.up"));
+        commands.push_back(&actions_.Get("folder.refresh"));
     } else if (selection_.empty()) {
         commands = {&actions_.Get("folder.new"), &actions_.Get("folder.refresh"), &actions_.Get("favorite.add")};
     } else {
@@ -644,6 +660,8 @@ void FileView::UpdateMenu(ShellUpdate update) {
 void FileView::Navigate(std::wstring path, int historyTarget) {
     if (focused_ != &filter_) Blur();
     navigating_ = true;
+    openingGitHub_ = IsGitHubPath(path);
+    layoutDirty_ = true;
     followUp_ = FollowUp::None;
     historyTarget_ = historyTarget;
     open_(std::move(path));
@@ -665,6 +683,24 @@ void FileView::Visit(const std::wstring& path) {
     if (path == kComputerPath) {
         paths_.push_back(path);
         labels.emplace_back(L"此电脑");
+    } else if (IsGitHubPath(path)) {
+        GitHubLocation location;
+        ParseGitHubPath(path, location);
+        const auto root = MakeGitHubPath(location.owner, location.repo, location.ref);
+        labels.emplace_back(L"GitHub");
+        paths_.push_back(root);
+        labels.push_back(location.owner + L"/" + location.repo);
+        paths_.push_back(root);
+        if (!location.ref.empty()) {
+            labels.push_back(location.ref.size() > 8 ? location.ref.substr(0, 8) : location.ref);
+            paths_.push_back(root);
+        }
+        std::wstring at = root;
+        for (const auto& part : GitHubPathParts(path)) {
+            at = GitHubJoin(at, part);
+            labels.push_back(part);
+            paths_.push_back(at);
+        }
     } else if (IsRemotePath(path)) {
         const std::wstring root = RemoteRoot(path);
         labels.push_back(L"SFTP");
@@ -710,6 +746,7 @@ void FileView::Visit(const std::wstring& path) {
     deleteDialog_.Close();
     CancelShellMenu();
     followUp_ = FollowUp::None;
+    githubTicket_ = 0;
     operationStatus_.clear();
 }
 
@@ -914,8 +951,49 @@ void FileView::SubmitAddress() {
         text = text.substr(1, text.size() - 2);
     if (text.empty()) return;
 
+    if (IsGitHubPath(text) || text.starts_with(L"https://github.com/") || text.starts_with(L"http://github.com/")) {
+        if (const auto github = ParseGitHubInput(text)) Navigate(*github);
+        else {
+            operationStatus_ = L"GitHub 地址无效，请使用仓库、tree 或 blob 链接";
+            layoutDirty_ = true;
+        }
+        return;
+    }
     if (IsRemotePath(text)) {
         Navigate(std::wstring(text));
+        return;
+    }
+    if (text == L"此电脑" || text == kComputerPath) {
+        Navigate(kComputerPath);
+        return;
+    }
+    std::filesystem::path target(text);
+    if (target.has_root_name() && !target.has_root_directory() && !target.has_relative_path())
+        target /= L"\\";
+    if (target.is_absolute()) {
+        Navigate(target.lexically_normal().native());
+        return;
+    }
+    if (AtGitHub()) {
+        GitHubLocation location;
+        if (!ParseGitHubPath(current_->path, location)) return;
+        std::wstring value(text);
+        std::replace(value.begin(), value.end(), L'\\', L'/');
+        auto parts = GitHubPathParts(current_->path);
+        if (Previewing() && !parts.empty()) parts.pop_back();
+        if (value.starts_with(L'/')) parts.clear();
+        for (size_t pos = 0; pos < value.size();) {
+            const auto end = value.find(L'/', pos);
+            const auto part = value.substr(pos, end - pos);
+            if (part == L"..") {
+                if (!parts.empty()) parts.pop_back();
+            } else if (!part.empty() && part != L".") parts.push_back(part);
+            if (end == value.npos) break;
+            pos = end + 1;
+        }
+        auto path = MakeGitHubPath(location.owner, location.repo, location.ref);
+        for (const auto& part : parts) path = GitHubJoin(path, part);
+        Navigate(std::move(path));
         return;
     }
     if (AtRemote()) {
@@ -933,17 +1011,7 @@ void FileView::SubmitAddress() {
         } else Navigate(RemoteJoin(current_->path, value));
         return;
     }
-    if (text == L"此电脑" || text == kComputerPath) {
-        Navigate(kComputerPath);
-        return;
-    }
-    std::filesystem::path target(text);
-    if (target.has_root_name() && !target.has_root_directory() && !target.has_relative_path())
-        target /= L"\\";
-    if (AtComputer()) {
-        if (target.is_absolute()) Navigate(target.lexically_normal().native());
-        return;
-    }
+    if (AtComputer()) return;
     Navigate((std::filesystem::path(current_->path) / target).lexically_normal().native());
 }
 
@@ -1037,11 +1105,25 @@ void FileView::TransferFiles(std::wstring directory, std::vector<std::wstring> p
 
 bool FileView::CanTransferToOther() const {
     const auto* dest = panes_.other ? panes_.other() : nullptr;
-    return dest && !focused_ && !selection_.empty() && CanOperate() && dest->AcceptsFiles() &&
-           _wcsicmp(current_->path.c_str(), dest->Current()->path.c_str()) != 0;
+    if (!dest || focused_ || navigating_ || !dest->AcceptsFiles()) return false;
+    if (AtGitHub()) {
+        if (!githubDownload_ || githubTicket_ || current_->error) return false;
+        if (Previewing()) return current_->preview->downloadable;
+        const auto row = Selected();
+        return selection_.size() == 1 && row && !row->directory && !(row->attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+    }
+    return !selection_.empty() && CanOperate() && _wcsicmp(current_->path.c_str(), dest->Current()->path.c_str()) != 0;
 }
 
 void FileView::TransferToOther(bool move) {
+    if (AtGitHub()) {
+        if (move || !CanTransferToOther()) return;
+        const auto source = Previewing() ? current_->path : GitHubJoin(current_->path, Selected()->name);
+        githubTicket_ = githubDownload_(source, panes_.other()->Current()->path);
+        operationStatus_ = githubTicket_ ? L"正在下载 " + GitHubLeaf(source) + L"…" : L"无法开始下载";
+        layoutDirty_ = true;
+        return;
+    }
     const auto& directory = panes_.other()->Current()->path;
     auto paths = SelectedPaths();
     if (!ValidTransfer(paths, directory)) {
@@ -1394,6 +1476,10 @@ std::wstring FileView::DisplayName(const Entry& row) const {
 }
 
 void FileView::UpdateRowHeight() {
+    if (Previewing()) {
+        list_->SetRowHeight(static_cast<float>(std::max(14, display_.fontSize) + 7));
+        return;
+    }
     const float height = viewMode_ == ViewMode::Details ? (AtComputer() ? 56.f : 36.f) :
                          viewMode_ == ViewMode::List ? 30.f :
                          viewMode_ == ViewMode::MediumIcons ? 86.f : 116.f;
@@ -1489,7 +1575,14 @@ void FileView::Show(Snapshot snapshot) {
     if (pathChanged) Visit(snapshot->path);
     historyTarget_ = -1;
     navigating_ = false;
-    const bool changeRowHeight = AtComputer() != (snapshot->path == kComputerPath);
+    openingGitHub_ = false;
+    const bool changeRowHeight = AtComputer() != (snapshot->path == kComputerPath) ||
+                                 Previewing() != static_cast<bool>(snapshot->preview);
+    if (Previewing() || snapshot->preview) {
+        previewLines_.clear();
+        wrapColumns_ = 0;
+        if (focused_ == &filter_) Blur();
+    }
     current_ = std::move(snapshot);
     if (changeRowHeight) UpdateRowHeight();
     if (pathChanged && !filter_.Text().empty()) SetFilter({});
@@ -1630,7 +1723,7 @@ void FileView::Layout(Renderer& renderer) {
     button(refresh_, actions_.Get("folder.refresh"), 3, L"↻");
     retry_.SetStateBit(ControlState::Disabled, !actions_.Get("folder.retry").enabled());
     clearFilter_.SetStateBit(ControlState::Disabled, !actions_.Get("folder.clearFilter").enabled());
-    const float filterWidth = client.w >= 420 ? std::clamp(client.w * .24f, 132.f, 230.f) : 0.f;
+    const float filterWidth = !Previewing() && client.w >= 420 ? std::clamp(client.w * .24f, 132.f, 230.f) : 0.f;
     const float filterX = client.w - filterWidth - 12;
     const float pathX = 20.f + 4 * step;
     const float pathRight = filterWidth ? filterX - 14 : filterX;
@@ -1638,7 +1731,7 @@ void FileView::Layout(Renderer& renderer) {
     readOnlyBadge_ = {};
     if (AtRemote()) {
         // 折叠路径也要能点到 SFTP 根。窄栏借用表头；无表头时地址独占下一行。
-        if (path.w < 174 && viewMode_ == ViewMode::Details) {
+        if (path.w < 174 && viewMode_ == ViewMode::Details && !Previewing()) {
             readOnlyBadge_ = {client.x + 112, navY + 48, 40, 24};
         } else {
             readOnlyBadge_ = {path.R() - 34, navY + 10, 40, 24};
@@ -1663,7 +1756,11 @@ void FileView::Layout(Renderer& renderer) {
     mode(viewLarge_, modeWidth);
     const bool computer = AtComputer();
     const auto detailSize = DetailFontSize(display_.fontSize);
-    const auto cols = ColumnsFor(client.w, computer, detailSize);
+    auto cols = ColumnsFor(client.w, computer, detailSize);
+    if (AtGitHub()) {
+        cols.name += cols.time;
+        cols.time = 0;
+    }
     arrange(checkAll_, {client.x + kCheckLeft, navY + 60 - kCheckSize / 2, kCheckSize, kCheckSize});
     if (keyboardFocus_ == &checkAll_ && (!IsVisible(&checkAll_) || checkAll_.Disabled())) ClearKeyboardFocus();
     float columnX = client.x + kIconLeft;
@@ -1687,9 +1784,10 @@ void FileView::Layout(Renderer& renderer) {
     header(sortType_, actions_.Get("sort.type"), SortColumn::Type, cols.type);
     header(sortTime_, actions_.Get("sort.time"), SortColumn::Modified, cols.time);
     header(sortSize_, actions_.Get("sort.size"), SortColumn::Size, cols.size);
-    const float top = viewMode_ == ViewMode::Details ? navY + 78 : path.B() + 8;
+    const float top = Previewing() ? path.B() + 42 : viewMode_ == ViewMode::Details ? navY + 78 : path.B() + 8;
     const float width = std::max(1.f, client.w - 18);
-    UpdateGrid(width);
+    if (Previewing()) LayoutPreview(renderer, width);
+    else UpdateGrid(width);
     arrange(scroll_, {client.x + kViewportLeft, top, width, std::max(1.f, client.B() - top - 32)});
     const auto state = LayoutState(scroll_.Bounds(), current_, !filter_.Text().empty());
     if (IsVisible(&emptyAction_)) {
@@ -1722,8 +1820,10 @@ void FileView::Layout(Renderer& renderer) {
 
 bool FileView::IsVisible(const Control* control) const {
     if (control == &menuBar_) return toolbarVisible_;
+    if (Previewing() && (control == &filter_ || control == &checkAll_ || IsSortControl(control) ||
+                         control == &emptyAction_ || control == &clearFilter_)) return false;
     if (control == &viewDetails_ || control == &viewList_ || control == &viewMedium_ || control == &viewLarge_)
-        return toolbarVisible_ && (toolbar_.Empty() ? bounds_.w : toolbar_.w) >= 560;
+        return !Previewing() && toolbarVisible_ && (toolbar_.Empty() ? bounds_.w : toolbar_.w) >= 560;
     if (bounds_.w < 420) {
         if (control == &filter_) return focused_ == &filter_;
         if (control == &crumbs_ && focused_ == &filter_) return false;
@@ -1743,6 +1843,105 @@ bool FileView::IsVisible(const Control* control) const {
 
 bool FileView::IsSortControl(const Control* control) const {
     return control == &sortName_ || control == &sortType_ || control == &sortTime_ || control == &sortSize_;
+}
+
+namespace {
+constexpr float previewGutter = 64.f;
+
+TextSpec PreviewFont(int fontSize) {
+    return {.family = L"Consolas", .size = static_cast<float>(std::max(14, fontSize)), .weight = 400};
+}
+}
+
+void FileView::LayoutPreview(Renderer& renderer, float width) {
+    const auto font = PreviewFont(display_.fontSize);
+    const float cell = std::max(1.f, renderer.TextBounds(renderer.AddText(L"00000000", font)).w / 8);
+    const int columns = std::max(4, static_cast<int>((width - previewGutter - 24) / cell));
+    if (columns != wrapColumns_) {
+        wrapColumns_ = columns;
+        previewLines_.clear();
+        const auto& text = current_->preview->text;
+        uint32_t start = 0, lineNumber = 1, number = 1;
+        int used = 0;
+        // 仅存换行位置，长行续行不重复显示行号。保留 UTF-16 代理对。
+        for (uint32_t i = 0; i < text.size(); ++i) {
+            const auto ch = text[i];
+            if (ch == L'\r' || ch == L'\n') {
+                previewLines_.push_back({start, i - start, number});
+                if (ch == L'\r' && i + 1 < text.size() && text[i + 1] == L'\n') ++i;
+                start = i + 1;
+                number = ++lineNumber;
+                used = 0;
+                continue;
+            }
+            const int cells = ch == L'\t' ? 4 : ch < 128 ? 1 : 2;
+            if (used + cells > columns) {
+                previewLines_.push_back({start, i - start, number});
+                start = i;
+                number = 0;
+                used = 0;
+            }
+            used += cells;
+            if (IS_HIGH_SURROGATE(ch) && i + 1 < text.size() && IS_LOW_SURROGATE(text[i + 1])) ++i;
+        }
+        if (start < text.size()) previewLines_.push_back({start, static_cast<uint32_t>(text.size()) - start, number});
+    }
+    list_->SetItemCount(static_cast<int>(previewLines_.size()));
+}
+
+void FileView::DrawPreview(Renderer& renderer, DrawList& dl, Rect dirty) {
+    const auto& preview = *current_->preview;
+    const auto viewport = scroll_.Bounds();
+    const auto primary = theme_.ColorOf("text.primary", Color{});
+    const auto secondary = theme_.ColorOf("text.secondary", Color{});
+    const auto stroke = theme_.ColorOf("stroke.subtle", Color{});
+    const auto info = UiText(theme_, renderer);
+    const auto heading = Rect{bounds_.x, viewport.y - 36, bounds_.w, 32};
+    if (heading.Intersects(dirty)) {
+        dl.FillRect(heading, Color::Hex(dark_ ? 0xFF25262A : 0xFFF7F8FA));
+        dl.FillRect({heading.x, heading.B(), heading.w, 1.f / renderer.Scale()}, stroke);
+        const auto size = renderer.AddText(SizeLabel(preview.size), info);
+        const auto sizeBox = renderer.TextBounds(size);
+        const float width = std::max(1.f, heading.w - sizeBox.w - 48);
+        const auto name = FileNameLayout(renderer, GitHubLeaf(current_->path), true, info, width);
+        dl.Text(name, {heading.x + 16, heading.CY() - renderer.TextBounds(name).h / 2, width, 22}, primary);
+        dl.Text(size, {heading.R() - sizeBox.w - 16, heading.CY() - sizeBox.h / 2, sizeBox.w, 22}, secondary);
+    }
+    const auto clip = viewport.Intersect(dirty);
+    if (clip.Empty()) return;
+    dl.PushClip(clip);
+    if (previewLines_.empty()) {
+        auto message = info;
+        message.align = 1;
+        message.wrap = true;
+        const auto id = renderer.AddText(preview.notice.empty() ? L"此文件为空" : preview.notice, message, viewport.w - 24);
+        const auto h = renderer.TextBounds(id).h;
+        dl.Text(id, {viewport.x + 12, viewport.CY() - h / 2, viewport.w - 24, h}, secondary);
+    } else {
+        const auto font = PreviewFont(display_.fontSize);
+        const auto height = list_->RowHeight();
+        dl.FillRect({viewport.x + previewGutter - 12, viewport.y, 1, viewport.h}, stroke);
+        for (int i = list_->LastFirst(); i < std::min(list_->LastLast(), list_->ItemCount()); ++i) {
+            const auto& line = previewLines_[i];
+            const float y = viewport.y + i * height - scroll_.Offset();
+            if (y + height < clip.y || y > clip.B()) continue;
+            if (line.number) {
+                const auto id = renderer.AddText(std::to_wstring(line.number), info);
+                const auto box = renderer.TextBounds(id);
+                dl.Text(id, {viewport.x + previewGutter - 20 - box.w, y + (height - box.h) / 2, box.w, height}, secondary);
+            }
+            if (!line.length) continue;
+            std::wstring content;
+            for (auto ch : std::wstring_view(preview.text).substr(line.offset, line.length)) {
+                if (ch == L'\t') content += L"    ";
+                else content += ch;
+            }
+            const auto id = renderer.AddText(content, font);
+            dl.Text(id, {viewport.x + previewGutter, y + (height - renderer.TextBounds(id).h) / 2,
+                         viewport.w - previewGutter - 16, height}, primary);
+        }
+    }
+    dl.PopClip();
 }
 
 void FileView::DrawIcons(Renderer& renderer, DrawList& dl, Rect dirty) {
@@ -1807,7 +2006,7 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl, Rect dirty) {
         checkbox.Arrange(check);
         checkbox.Paint(renderer, dl, checkbox.Style());
         const auto& row = *Rows()[i];
-        const GitStatus git = current_ && !computer
+        const GitStatus git = current_ && !computer && !AtRemote()
             ? GitStatusForPath((std::filesystem::path(current_->path) / row.name).wstring())
             : GitStatus::None;
         const Color nameColor = GitStatusColor(git, dark_, primary);
@@ -1860,7 +2059,8 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl, Rect dirty) {
                 dl.PopClip();
             }
             if (!sortType_.content.Empty())
-                cell(TypeLabel(row), sortType_.content.x, ty, sortType_.content.w, secondary, detailSpec);
+                cell(AtGitHub() && (row.attributes & FILE_ATTRIBUTE_REPARSE_POINT) ? L"链接 / 子模块" : TypeLabel(row),
+                     sortType_.content.x, ty, sortType_.content.w, secondary, detailSpec);
             if (!sortTime_.content.Empty())
                 cell(ModifiedLabel(row.modified), sortTime_.content.x, ty, sortTime_.content.w, secondary, detailSpec);
             if (!sortSize_.content.Empty() && !row.directory)
@@ -1931,7 +2131,7 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
     out.FillRect({x0, navY, w, navBottom - navY}, base);
     out.FillRect({x0, area.B() - 30, w, 30}, base);
     const float px = 1.f / renderer.Scale();
-    if (viewMode_ == ViewMode::Details) {
+    if (!Previewing() && viewMode_ == ViewMode::Details) {
         const Rect band{x0, sortName_.Bounds().y, w, sortName_.Bounds().h};
         out.FillRect(band, Color::Hex(dark_ ? 0xFF25262A : 0xFFF7F8FA));
         out.FillRect({x0, band.B(), w, px}, line);
@@ -1975,8 +2175,9 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
     // VirtualList 在 Paint 中更新本帧可见行范围，文件单元格随后按该范围绘制。
     if (IsVisible(&scroll_) && scroll_.Bounds().Intersects(dirty)) {
         scroll_.Paint(renderer, out, scroll_.Style());
-        DrawIcons(renderer, out, dirty);
+        if (!Previewing()) DrawIcons(renderer, out, dirty);
     }
+    if (Previewing()) DrawPreview(renderer, out, dirty);
     for (auto* control : controls_) {
         if (control == &scroll_ || !IsVisible(control)) continue;
         if (control == &crumbs_) out.PushClip(crumbs_.Bounds());
@@ -2000,7 +2201,7 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
         drawMode(viewMedium_, ViewMode::MediumIcons);
         drawMode(viewLarge_, ViewMode::LargeIcons);
     }
-    if (!list_->ItemCount() && scroll_.Bounds().Intersects(dirty)) {
+    if (!Previewing() && !list_->ItemCount() && scroll_.Bounds().Intersects(dirty)) {
         const auto state = LayoutState(scroll_.Bounds(), current_, !filter_.Text().empty());
         if (!state.folder.Empty()) DrawEmptyFolder(out, state.folder, dark_);
         auto title = UiText(theme_, renderer, state.detail.Empty() ? kUiFontSize : state.folder.Empty() ? 15.f : 17.f);
@@ -2028,7 +2229,8 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
         } else {
             titleText = AtComputer() ? L"未找到驱动器" : L"此文件夹为空";
             detailText = AtComputer() ? L"连接设备后，请刷新驱动器列表。" :
-                         AtRemote() ? L"SFTP 仅支持只读浏览。" :
+                          AtGitHub() ? L"GitHub 仓库只支持只读浏览。" :
+                          AtRemote() ? L"SFTP 仅支持只读浏览。" :
                          L"拖入文件，或按 " + ShortcutLabel(actions_.Get("file.paste").key) + L" 粘贴";
         }
         const auto centered = [&](const std::wstring& content, const TextSpec& spec, Rect box, Color ink) {
@@ -2055,11 +2257,17 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
     else if (current_->error) status = ReadFailure(*current_);
     else if (!current_->detail.empty()) status = current_->detail;
     else {
-        if (AtRemote()) status += L"    SFTP 只读浏览";
+        if (AtGitHub()) status += L"    GitHub 只读浏览";
+        else if (AtRemote()) status += L"    SFTP 只读浏览";
         else if (!current_->watching && !AtComputer()) status += L"    Watch 服务不可用";
     }
+    if (Previewing()) {
+        if (current_->preview->truncated) status = L"仅预览前 128 KiB    " + status;
+        else if (current_->preview->notice.empty()) status = L"UTF-8    " + status;
+    }
     if (const int count = SelectedCount()) status += L"    已选择 " + std::to_wstring(count) + L" 项";
-    if (!operationStatus_.empty()) status = operationStatus_ + L"    " + status;
+    if (openingGitHub_) status = L"正在读取 GitHub…";
+    else if (!operationStatus_.empty()) status = operationStatus_ + L"    " + status;
     float statusRight = area.R() - 8;
     if (current_ && current_->watching && w >= 400) {
         const auto watchLabel = renderer.AddText(L"Watch 服务已开启", label);
@@ -2157,6 +2365,20 @@ bool FileView::KeyDown(int key, int modifiers) {
         }
         return true;
     }
+    if (Previewing()) {
+        const auto page = std::max(list_->RowHeight(), scroll_.ViewportHeight() - list_->RowHeight());
+        switch (key) {
+        case VK_ESCAPE: return Invoke("folder.up");
+        case VK_HOME: scroll_.ScrollTo(0); break;
+        case VK_END: scroll_.ScrollTo(scroll_.MaxOffset()); break;
+        case VK_UP: scroll_.ScrollTo(scroll_.Offset() - list_->RowHeight()); break;
+        case VK_DOWN: scroll_.ScrollTo(scroll_.Offset() + list_->RowHeight()); break;
+        case VK_PRIOR: scroll_.ScrollTo(scroll_.Offset() - page); break;
+        case VK_NEXT: scroll_.ScrollTo(scroll_.Offset() + page); break;
+        default: return actions_.HandleKey(key);
+        }
+        return true;
+    }
     if (!horizontal && key != VK_DOWN && key != VK_UP) return actions_.HandleKey(key);
     if (!list_->ItemCount()) return false;
     followUp_ = FollowUp::None;
@@ -2241,6 +2463,7 @@ void FileView::Press(Point p, bool doubleClick, int modifiers) {
     const int previous = focusIndex_;
     pressed_->OnPointerDown(p);
     if (pressed_ == &scroll_) {
+        if (Previewing()) return;
         if (scroll_.MaxOffset() > 0 && p.x >= scroll_.Bounds().R() - 16) return;
         pressedCheck_ = CheckAt(p);
         if (pressedCheck_ >= 0) {

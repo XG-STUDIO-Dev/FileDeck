@@ -32,6 +32,13 @@ struct Entry {
 };
 using Row = std::shared_ptr<const Entry>;
 
+struct FilePreview {
+    std::wstring text, notice;
+    uint64_t size = 0;
+    bool downloadable = false;
+    bool truncated = false;
+};
+
 struct Listing {
     std::wstring path;
     std::vector<Row> rows;
@@ -39,6 +46,7 @@ struct Listing {
     std::unordered_map<std::wstring, DriveInfo> drives;
     uint32_t error = 0;
     std::wstring detail;   // 错误说明或远程只读提示
+    std::shared_ptr<const FilePreview> preview;
     bool complete = false;
     bool watching = false;
     bool sortedByName = false;   // 文件夹优先，再按名称升序；部分快照也遵守此约定。

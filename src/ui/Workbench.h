@@ -34,7 +34,8 @@ public:
                        std::function<void(FileOperationRequest)> operation = {}, std::wstring layoutPath = {},
                        ShellIcons* icons = nullptr, std::function<void()> requestTick = {},
                        std::function<void(std::wstring, int, std::wstring, std::wstring)> remoteConnect = {},
-                       std::function<void(uint32_t)> remoteDisconnect = {});
+                       std::function<void(uint32_t)> remoteDisconnect = {},
+                       FileView::GitHubDownload githubDownload = {});
     ~Workbench();
 
     void SetDark(bool dark);
@@ -131,11 +132,13 @@ public:
     void SetRemoteConnections(std::vector<RemoteConnection> connections);
     void SetRemoteNotice(std::wstring text);
     void SetRemoteFailure(std::wstring target, std::wstring error);
-    void OpenRemoteDialog(std::wstring target = {});
+    enum class RemoteProvider { Sftp, GitHub };
+    void OpenRemoteDialog(std::wstring target = {}, RemoteProvider provider = RemoteProvider::Sftp);
     void CloseRemoteDialog();
     bool RemoteDialogOpen() const { return remoteOpen_; }
     const std::vector<RemoteConnection>& RemoteConnections() const { return remoteConns_; }
     const xgui::Rect& RemoteRetryRect() const { return remoteRetryRect_; }
+    void SetGitHubDownloadResult(const GitHubDownloadResult& result);
 
 private:
     struct FileTab {
@@ -213,6 +216,7 @@ private:
     };
     struct PanelRow {
         enum Type { Header, PageTitle, PageTab, Action, Path, Tagged, Drive, Favorite, Info, Close, RemoteNew, RemoteRetry, RemoteConn,
+                    GitHubRepo,
                     Branch, Change, Commit } type = Info;
         xgui::Rect rect;
         float used = -1;
@@ -292,6 +296,7 @@ private:
     std::function<void(std::wstring)> openRight_;
     std::function<void(std::wstring, int, std::wstring, std::wstring)> remoteConnect_;
     std::function<void(uint32_t)> remoteDisconnect_;
+    FileView::GitHubDownload githubDownload_;
     std::vector<std::unique_ptr<FileTab>> fileTabs_;
     size_t activeFile_ = 0;
     uint64_t nextFileTabId_ = 1;
@@ -388,8 +393,10 @@ private:
     bool remoteOpen_ = false;
     int remoteFocus_ = 0;
     std::wstring remoteError_, remotePending_, remoteNotice_;
+    bool githubDialog_ = false;
     std::wstring remoteFailureTarget_, remoteFailureReason_;
     std::vector<RemoteConnection> remoteConns_;
+    std::vector<std::wstring> githubRecent_;
     xgui::Rect remoteDialogRect_, remoteTargetRect_, remotePasswordRect_;
     xgui::Rect remoteRetryRect_;
 

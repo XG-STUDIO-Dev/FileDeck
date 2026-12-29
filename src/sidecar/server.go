@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"strconv"
 	"sync"
@@ -200,11 +201,88 @@ func (s *server) dispatch(f frame) {
 			s.dropConn(r.ConnID)
 			s.send(jsonFrame(frameDisconnected, f.req, r))
 		}
+	case frameGitHubList:
+		s.handleGitHubList(f.req, f.payload)
+	case frameGitHubDownload:
+		s.handleGitHubDownload(f.req, f.payload)
 	case frameHello:
 		s.send(errorFrame(f.req, "handshake", "already initialized"))
 	default:
 		s.send(errorFrame(f.req, "unknown_frame", "unknown frame type"))
 	}
+}
+
+func (s *server) handleGitHubList(req uint32, payload []byte) {
+	var r struct {
+		Location string `json:"location"`
+	}
+	if err := json.Unmarshal(payload, &r); err != nil || r.Location == "" {
+		s.send(errorFrame(req, "bad_request", "GitHub location is required"))
+		return
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	s.addCancel(req, cancel)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer cancel()
+		defer s.removeCancel(req)
+		reply, err := githubList(ctx, &http.Client{Timeout: 35 * time.Second}, r.Location)
+		if err != nil {
+			if ctx.Err() != nil {
+				s.send(errorFrame(req, "cancelled", "cancelled"))
+			} else {
+				s.send(errorFrame(req, "github_list_failed", err.Error()))
+			}
+			return
+		}
+		for {
+			batch := reply
+			n := min(listBatch, len(reply.Entries))
+			batch.Entries, reply.Entries = reply.Entries[:n], reply.Entries[n:]
+			batch.Done = len(reply.Entries) == 0
+			if ctx.Err() != nil {
+				s.send(errorFrame(req, "cancelled", "cancelled"))
+				return
+			}
+			f := jsonFrame(frameGitHubListChunk, req, batch)
+			if len(f.payload) > maxFrameSize {
+				s.send(errorFrame(req, "github_list_failed", "GitHub：响应过大"))
+				return
+			}
+			if !s.send(f) || batch.Done {
+				return
+			}
+		}
+	}()
+}
+
+func (s *server) handleGitHubDownload(req uint32, payload []byte) {
+	var r struct {
+		Location string `json:"location"`
+	}
+	if err := json.Unmarshal(payload, &r); err != nil || r.Location == "" {
+		s.send(errorFrame(req, "bad_request", "GitHub location is required"))
+		return
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	s.addCancel(req, cancel)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer cancel()
+		defer s.removeCancel(req)
+		err := githubDownload(ctx, &http.Client{Timeout: 2 * time.Minute}, r.Location, func(chunk []byte) bool {
+			return s.send(frame{typ: frameGitHubDownloadChunk, req: req, payload: chunk})
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				s.send(errorFrame(req, "cancelled", "cancelled"))
+			} else {
+				s.send(errorFrame(req, "github_download_failed", err.Error()))
+			}
+		}
+	}()
 }
 
 func (s *server) addCancel(req uint32, cancel context.CancelFunc) {

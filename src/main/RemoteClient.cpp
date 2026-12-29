@@ -1,4 +1,6 @@
 #include "main/RemoteClient.h"
+#include "main/FileOperations.h"
+#include "main/GitHubPath.h"
 
 #include <windows.h>
 
@@ -10,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <string_view>
 #include <thread>
@@ -39,6 +42,10 @@ enum FrameType : uint32_t {
     frameDisconnect = 18,
     frameDisconnected = 19,
     frameError = 20,
+    frameGitHubList = 21,
+    frameGitHubListChunk = 22,
+    frameGitHubDownload = 23,
+    frameGitHubDownloadChunk = 24,
 };
 
 std::string Utf8(const std::wstring& text) {
@@ -275,24 +282,20 @@ uint32_t GetU32(const uint8_t* p) {
 
 bool WriteAll(HANDLE pipe, const void* data, size_t size) {
     const auto* p = static_cast<const uint8_t*>(data);
+    OVERLAPPED op{};
+    op.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!op.hEvent) return false;
     while (size) {
         DWORD wrote = 0;
-        if (!WriteFile(pipe, p, static_cast<DWORD>(size), &wrote, nullptr) || !wrote) return false;
+        if (!WriteFile(pipe, p, static_cast<DWORD>(size), &wrote, &op)) {
+            if (GetLastError() != ERROR_IO_PENDING || !GetOverlappedResult(pipe, &op, &wrote, TRUE)) break;
+        }
+        if (!wrote) break;
         p += wrote;
         size -= wrote;
     }
-    return true;
-}
-
-bool ReadAll(HANDLE pipe, void* data, size_t size) {
-    auto* p = static_cast<uint8_t*>(data);
-    while (size) {
-        DWORD got = 0;
-        if (!ReadFile(pipe, p, static_cast<DWORD>(size), &got, nullptr) || !got) return false;
-        p += got;
-        size -= got;
-    }
-    return true;
+    CloseHandle(op.hEvent);
+    return size == 0;
 }
 
 struct RawFrame {
@@ -312,15 +315,40 @@ bool WriteRaw(HANDLE pipe, uint32_t type, uint32_t req, const std::string& paylo
     return payload.empty() || WriteAll(pipe, payload.data(), payload.size());
 }
 
-bool ReadRaw(HANDLE pipe, RawFrame& out) {
+bool ReadAll(HANDLE pipe, void* data, size_t size, HANDLE cancel, uint32_t ticket) {
+    auto* p = static_cast<uint8_t*>(data);
+    OVERLAPPED op{};
+    op.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!op.hEvent) return false;
+    while (size) {
+        DWORD got = 0;
+        if (!ReadFile(pipe, p, static_cast<DWORD>(size), &got, &op)) {
+            if (GetLastError() != ERROR_IO_PENDING) break;
+            // 保持读请求，取消帧也由后台线程发送，随后读完当前请求的结束帧。
+            HANDLE events[]{op.hEvent, cancel};
+            if (cancel && WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
+                if (!WriteRaw(pipe, frameCancel, ticket, "{\"reqId\":" + std::to_string(ticket) + "}"))
+                    CancelIoEx(pipe, &op);
+            }
+            if (!GetOverlappedResult(pipe, &op, &got, TRUE)) break;
+        }
+        if (!got) break;
+        p += got;
+        size -= got;
+    }
+    CloseHandle(op.hEvent);
+    return size == 0;
+}
+
+bool ReadRaw(HANDLE pipe, RawFrame& out, HANDLE cancel = nullptr, uint32_t ticket = 0) {
     uint8_t header[12];
-    if (!ReadAll(pipe, header, sizeof(header))) return false;
+    if (!ReadAll(pipe, header, sizeof(header), cancel, ticket)) return false;
     const uint32_t size = GetU32(header);
     if (size > kMaxFrame) return false;
     out.type = GetU32(header + 4);
     out.req = GetU32(header + 8);
     out.payload.resize(size);
-    return !size || ReadAll(pipe, out.payload.data(), size);
+    return !size || ReadAll(pipe, out.payload.data(), size, cancel, ticket);
 }
 
 uint64_t UnixToFileTime(int64_t seconds) {
@@ -363,12 +391,12 @@ std::wstring QuoteArg(const std::wstring& value) {
 }
 
 struct Command {
-    enum Kind { Connect, List, Disconnect, Cancel, Stop } kind = Stop;
+    enum Kind { Connect, List, GitHubList, GitHubDownload, Disconnect, Stop } kind = Stop;
     uint32_t req = 0;
     uint64_t ticket = 0;
     uint32_t connId = 0;
     int port = 22;
-    std::wstring host, user, password, target, remotePath, displayPath;
+    std::wstring host, user, password, target, remotePath, displayPath, destination;
 };
 
 }
@@ -392,6 +420,7 @@ struct RemoteClient::Impl {
             if (process) TerminateProcess(process, 0);
         }
         if (worker.joinable()) worker.join();
+        if (cancelEvent) CloseHandle(cancelEvent);
     }
 
     bool Ready() const { return ready.load(); }
@@ -436,8 +465,11 @@ struct RemoteClient::Impl {
 
     void CancelList(uint64_t ticket) {
         if (!ticket) return;
-        std::string payload = "{\"reqId\":" + std::to_string(static_cast<uint32_t>(ticket)) + "}";
-        Send(frameCancel, static_cast<uint32_t>(ticket), payload);
+        std::lock_guard lock(cmdMutex);
+        std::erase_if(commands, [ticket](const Command& cmd) {
+            return cmd.ticket == ticket && (cmd.kind == Command::List || cmd.kind == Command::GitHubList);
+        });
+        if (activeList == ticket && cancelEvent) SetEvent(cancelEvent);
     }
 
     std::wstring LastError() const {
@@ -476,6 +508,14 @@ struct RemoteClient::Impl {
         if (notify) notify();
     }
 
+    void PushGitHubDownload(GitHubDownloadResult result) {
+        {
+            std::lock_guard lock(resultMutex);
+            githubDownloads.push_back(std::move(result));
+        }
+        if (notify) notify();
+    }
+
     bool StartSidecar() {
         const std::wstring exe = DefaultSidecarPath();
         if (exe.empty() || GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -502,8 +542,10 @@ struct RemoteClient::Impl {
         }
         CloseHandle(pi.hThread);
         const std::wstring full = L"\\\\.\\pipe\\" + pipeName;
-        for (int attempt = 0; attempt < 400; ++attempt) {
-            const HANDLE handle = CreateFileW(full.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (std::chrono::steady_clock::now() < deadline) {
+            const HANDLE handle = CreateFileW(full.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                              FILE_FLAG_OVERLAPPED, nullptr);
             if (handle != INVALID_HANDLE_VALUE) {
                 {
                     std::lock_guard lock(writeMutex);
@@ -512,9 +554,7 @@ struct RemoteClient::Impl {
                 }
                 break;
             }
-            DWORD exitCode = STILL_ACTIVE;
-            if (GetExitCodeProcess(pi.hProcess, &exitCode) && exitCode != STILL_ACTIVE) break;
-            Sleep(5);
+            if (WaitForSingleObject(pi.hProcess, 10) != WAIT_TIMEOUT) break;
         }
         if (pipe == INVALID_HANDLE_VALUE || !pipe) {
             SetError(L"无法连接远程 sidecar 管道");
@@ -598,6 +638,7 @@ struct RemoteClient::Impl {
     }
 
     void HandleList(const Command& cmd) {
+        const bool github = cmd.kind == Command::GitHubList;
         RemoteListResult result;
         result.ticket = cmd.ticket;
         result.connId = cmd.connId;
@@ -607,26 +648,48 @@ struct RemoteClient::Impl {
             PushListing(std::move(result));
             return;
         }
-        const std::string payload = "{\"connId\":" + std::to_string(cmd.connId) + ",\"path\":" + Quote(cmd.remotePath) + "}";
-        if (!Send(frameList, static_cast<uint32_t>(cmd.ticket), payload)) {
+        const auto payload = github ? "{\"location\":" + Quote(cmd.remotePath) + "}" :
+            "{\"connId\":" + std::to_string(cmd.connId) + ",\"path\":" + Quote(cmd.remotePath) + "}";
+        if (!Send(github ? frameGitHubList : frameList, static_cast<uint32_t>(cmd.ticket), payload)) {
             result.error = L"远程列表请求发送失败";
             PushListing(std::move(result));
             return;
         }
         while (true) {
             RawFrame frame;
-            if (!ReadRaw(pipe, frame)) {
+            if (!ReadRaw(pipe, frame, cancelEvent, static_cast<uint32_t>(cmd.ticket))) {
                 result.error = L"远程 sidecar 连接已断开";
                 PushListing(std::move(result));
                 return;
             }
             if (frame.req != static_cast<uint32_t>(cmd.ticket)) continue;
-            if (frame.type == frameListChunk) {
+            if (frame.type == (github ? frameGitHubListChunk : frameListChunk)) {
                 Json json;
                 if (!JsonReader(frame.payload).Parse(json)) {
-                    result.error = L"列表响应无法解析";
+                    result.error = L"远程响应无法解析";
                     PushListing(std::move(result));
                     return;
+                }
+                if (github) {
+                    const auto path = Wide(json.StringOf("path"));
+                    GitHubLocation location;
+                    if (!ParseGitHubPath(path, location)) {
+                        result.error = L"GitHub 响应路径无效";
+                        PushListing(std::move(result));
+                        return;
+                    }
+                    result.path = path;
+                    result.detail = Wide(json.StringOf("detail"));
+                    if (json.BoolOf("truncated")) result.detail = L"已达 1000 项上限，目录可能不完整    " + result.detail;
+                }
+                if (const auto* file = json.Find("preview"); github && file && file->type == Json::Object) {
+                    auto preview = std::make_shared<FilePreview>();
+                    preview->text = Wide(file->StringOf("text"));
+                    preview->notice = Wide(file->StringOf("notice"));
+                    preview->size = static_cast<uint64_t>(std::max(0.0, file->NumberOf("size")));
+                    preview->downloadable = file->BoolOf("downloadable");
+                    preview->truncated = file->BoolOf("truncated");
+                    result.preview = std::move(preview);
                 }
                 if (const auto* entries = json.Find("entries"); entries && entries->type == Json::Array) {
                     for (const auto& item : entries->items) {
@@ -637,6 +700,7 @@ struct RemoteClient::Impl {
                         entry->directory = item.BoolOf("dir");
                         entry->modified = UnixToFileTime(static_cast<int64_t>(item.NumberOf("modTime")));
                         entry->attributes = entry->directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+                        if (item.BoolOf("link")) entry->attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
                         result.rows.push_back(std::move(entry));
                     }
                 }
@@ -651,13 +715,114 @@ struct RemoteClient::Impl {
                 Json json;
                 JsonReader(frame.payload).Parse(json);
                 const std::string code = json.StringOf("code");
-                if (code == "cancelled") {
-                    result.cancelled = true;
-                } else {
+                if (code == "cancelled") result.cancelled = true;
+                else {
                     std::wstring message = Wide(json.StringOf("message"));
-                    result.error = message.empty() ? L"无法读取远程目录" : L"无法读取远程目录：" + message;
+                    result.error = message.empty() ? L"无法读取远程位置" : github ? message : L"无法读取远程目录：" + message;
                 }
                 PushListing(std::move(result));
+                return;
+            }
+        }
+    }
+
+    void HandleGitHubDownload(const Command& cmd) {
+        GitHubDownloadResult result;
+        result.ticket = cmd.ticket;
+        result.source = cmd.remotePath;
+        const auto leaf = GitHubLeaf(cmd.remotePath);
+        if (!IsValidFileName(leaf)) {
+            result.error = L"此文件名无法保存在 Windows 上";
+            PushGitHubDownload(std::move(result));
+            return;
+        }
+        std::error_code ec;
+        const std::filesystem::path directory(cmd.destination);
+        if (!std::filesystem::is_directory(directory, ec)) {
+            result.error = L"本地目标目录不可用";
+            PushGitHubDownload(std::move(result));
+            return;
+        }
+        const auto final = directory / leaf;
+        if (std::filesystem::exists(final, ec)) {
+            result.error = L"目标文件已存在：" + final.wstring();
+            PushGitHubDownload(std::move(result));
+            return;
+        }
+        const auto part = directory / (L".filedeck-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                                       std::to_wstring(cmd.ticket) + L".part");
+        HANDLE output = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (output == INVALID_HANDLE_VALUE) {
+            result.error = L"无法创建本地目标文件";
+            PushGitHubDownload(std::move(result));
+            return;
+        }
+        auto cleanup = [&] {
+            if (output != INVALID_HANDLE_VALUE) CloseHandle(output);
+            std::filesystem::remove(part, ec);
+        };
+        if (!ready) {
+            cleanup();
+            result.error = LastError().empty() ? L"远程 sidecar 未就绪" : LastError();
+            PushGitHubDownload(std::move(result));
+            return;
+        }
+        const std::string payload = "{\"location\":" + Quote(cmd.remotePath) + "}";
+        if (!Send(frameGitHubDownload, static_cast<uint32_t>(cmd.ticket), payload)) {
+            cleanup();
+            result.error = L"GitHub 下载请求发送失败";
+            PushGitHubDownload(std::move(result));
+            return;
+        }
+        while (true) {
+            RawFrame frame;
+            if (!ReadRaw(pipe, frame)) {
+                cleanup();
+                result.error = L"远程 sidecar 连接已断开";
+                PushGitHubDownload(std::move(result));
+                return;
+            }
+            if (frame.req != static_cast<uint32_t>(cmd.ticket)) continue;
+            if (frame.type == frameGitHubDownloadChunk) {
+                if (frame.payload.empty()) {
+                    cleanup();
+                    result.error = L"GitHub 下载数据块为空";
+                    PushGitHubDownload(std::move(result));
+                    return;
+                }
+                const auto size = static_cast<DWORD>(frame.payload.size() - 1);
+                DWORD written = 0;
+                if (size && (!WriteFile(output, frame.payload.data() + 1, size, &written, nullptr) || written != size)) {
+                    Send(frameCancel, frame.req, "{\"reqId\":" + std::to_string(frame.req) + "}");
+                    cleanup();
+                    result.error = L"写入本地文件失败";
+                    PushGitHubDownload(std::move(result));
+                    return;
+                }
+                if ((static_cast<unsigned char>(frame.payload.front()) & 1) != 0) {
+                    const bool flushed = FlushFileBuffers(output) != FALSE;
+                    CloseHandle(output);
+                    output = INVALID_HANDLE_VALUE;
+                    if (!flushed || !MoveFileW(part.c_str(), final.c_str())) {
+                        cleanup();
+                        result.error = L"完成下载时无法写入目标文件";
+                        PushGitHubDownload(std::move(result));
+                        return;
+                    }
+                    result.destination = final.wstring();
+                    result.complete = true;
+                    PushGitHubDownload(std::move(result));
+                    return;
+                }
+                continue;
+            }
+            if (frame.type == frameError) {
+                Json json;
+                JsonReader(frame.payload).Parse(json);
+                cleanup();
+                result.error = Wide(json.StringOf("message"));
+                if (result.error.empty()) result.error = L"GitHub 下载失败";
+                PushGitHubDownload(std::move(result));
                 return;
             }
         }
@@ -703,13 +868,19 @@ struct RemoteClient::Impl {
                 event.target = cmd.target;
                 event.error = message;
                 PushEvent(std::move(event), false);
-            } else if (cmd.kind == Command::List) {
+            } else if (cmd.kind == Command::List || cmd.kind == Command::GitHubList) {
                 RemoteListResult result;
                 result.ticket = cmd.ticket;
                 result.connId = cmd.connId;
                 result.path = cmd.displayPath;
                 result.error = message;
                 PushListing(std::move(result));
+            } else if (cmd.kind == Command::GitHubDownload) {
+                GitHubDownloadResult result;
+                result.ticket = cmd.ticket;
+                result.source = cmd.remotePath;
+                result.error = message;
+                PushGitHubDownload(std::move(result));
             }
         }
     }
@@ -725,16 +896,19 @@ struct RemoteClient::Impl {
             {
                 std::unique_lock lock(cmdMutex);
                 cmdCv.wait(lock, [this] { return stopping || !commands.empty(); });
-                if (stopping && commands.empty()) break;
+                if (stopping) break;
                 cmd = std::move(commands.front());
                 commands.pop_front();
+                activeList = cmd.kind == Command::List || cmd.kind == Command::GitHubList ? cmd.ticket : 0;
+                if (cancelEvent) ResetEvent(cancelEvent);
             }
             switch (cmd.kind) {
             case Command::Stop: return;
             case Command::Connect: HandleConnect(cmd); break;
-            case Command::List: HandleList(cmd); break;
+            case Command::List:
+            case Command::GitHubList: HandleList(cmd); break;
+            case Command::GitHubDownload: HandleGitHubDownload(cmd); break;
             case Command::Disconnect: HandleDisconnect(cmd); break;
-            case Command::Cancel: break;
             }
         }
         CloseHandles();
@@ -767,6 +941,8 @@ struct RemoteClient::Impl {
     std::mutex cmdMutex;
     std::condition_variable cmdCv;
     std::deque<Command> commands;
+    HANDLE cancelEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    uint64_t activeList = 0;
     bool stopping = false;
     uint32_t controlSeq = 0;
     std::atomic<uint64_t> listSeq{0};
@@ -779,6 +955,7 @@ struct RemoteClient::Impl {
     std::vector<RemoteConnection> connections;
     std::vector<RemoteConnection> events;
     std::vector<RemoteListResult> listings;
+    std::vector<GitHubDownloadResult> githubDownloads;
 };
 
 RemoteClient::RemoteClient(std::function<void()> notify) : impl_(std::make_unique<Impl>(std::move(notify))) {}
@@ -808,6 +985,36 @@ uint64_t RemoteClient::List(uint32_t connId, const std::wstring& remotePath, con
 
 void RemoteClient::CancelList(uint64_t ticket) { impl_->CancelList(ticket); }
 
+uint64_t RemoteClient::GitHubList(const std::wstring& path) {
+    Command cmd;
+    cmd.kind = Command::GitHubList;
+    cmd.remotePath = path;
+    cmd.displayPath = path;
+    const uint64_t ticket = ++impl_->listSeq;
+    cmd.ticket = ticket;
+    {
+        std::lock_guard lock(impl_->cmdMutex);
+        impl_->commands.push_back(std::move(cmd));
+    }
+    impl_->cmdCv.notify_all();
+    return ticket;
+}
+
+uint64_t RemoteClient::GitHubDownload(const std::wstring& path, const std::wstring& directory) {
+    Command cmd;
+    cmd.kind = Command::GitHubDownload;
+    cmd.remotePath = path;
+    cmd.destination = directory;
+    const uint64_t ticket = ++impl_->listSeq;
+    cmd.ticket = ticket;
+    {
+        std::lock_guard lock(impl_->cmdMutex);
+        impl_->commands.push_back(std::move(cmd));
+    }
+    impl_->cmdCv.notify_all();
+    return ticket;
+}
+
 std::vector<RemoteConnection> RemoteClient::Connections() const {
     std::lock_guard lock(impl_->resultMutex);
     return impl_->connections;
@@ -824,6 +1031,13 @@ std::vector<RemoteListResult> RemoteClient::TakeListings() {
     std::lock_guard lock(impl_->resultMutex);
     std::vector<RemoteListResult> out;
     out.swap(impl_->listings);
+    return out;
+}
+
+std::vector<GitHubDownloadResult> RemoteClient::TakeGitHubDownloads() {
+    std::lock_guard lock(impl_->resultMutex);
+    std::vector<GitHubDownloadResult> out;
+    out.swap(impl_->githubDownloads);
     return out;
 }
 

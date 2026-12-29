@@ -25,8 +25,18 @@ struct RemoteListResult {
     uint32_t connId = 0;
     std::wstring path;
     std::vector<Row> rows;
+    std::shared_ptr<const FilePreview> preview;
+    std::wstring detail;
     std::wstring error;
     bool cancelled = false;
+    bool complete = false;
+};
+
+struct GitHubDownloadResult {
+    uint64_t ticket = 0;
+    std::wstring source;
+    std::wstring destination;
+    std::wstring error;
     bool complete = false;
 };
 
@@ -46,10 +56,13 @@ public:
     void Disconnect(uint32_t connId);
     uint64_t List(uint32_t connId, const std::wstring& remotePath, const std::wstring& displayPath);
     void CancelList(uint64_t ticket);
+    uint64_t GitHubList(const std::wstring& path);
+    uint64_t GitHubDownload(const std::wstring& path, const std::wstring& directory);
 
     std::vector<RemoteConnection> Connections() const;
     std::vector<RemoteConnection> TakeEvents();
     std::vector<RemoteListResult> TakeListings();
+    std::vector<GitHubDownloadResult> TakeGitHubDownloads();
 
 private:
     struct Impl;

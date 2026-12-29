@@ -33,6 +33,7 @@ constexpr float kPageTabH = 34.f;
 struct ToolPage { const char* id; const wchar_t* title; const wchar_t* compact; };
 constexpr ToolPage kToolPages[] = {
     {"panel.toolbox", L"工具箱", L"工具"}, {"panel.remote", L"远程文件", L"远程"},
+    {"panel.github", L"GitHub", L"GH"},
     {"panel.git", L"Git 更改", L"更改"}, {"panel.git.commits", L"Git 提交", L"提交"}
 };
 constexpr float kDrivePad = 4.f;
@@ -62,7 +63,7 @@ std::wstring LeafName(const std::wstring& path) {
 }
 
 std::wstring PathCompareKey(std::wstring p) {
-    const bool remote = p.starts_with(L"sftp://");
+    const bool remote = p.starts_with(L"sftp://") || IsGitHubPath(p);
     while (p.size() > (remote ? 8u : 3u) && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
     if (!remote) {
         for (auto& ch : p) ch = static_cast<wchar_t>(towlower(ch));
@@ -76,6 +77,13 @@ std::wstring FolderTabTitle(const std::wstring& path) {
     if (path.starts_with(L"sftp://")) {
         const size_t slash = path.find_last_of(L'/');
         return slash != std::wstring::npos && slash + 1 < path.size() ? path.substr(slash + 1) : path;
+    }
+    if (IsGitHubPath(path)) {
+        GitHubLocation location;
+        if (ParseGitHubPath(path, location)) {
+            if (!location.path.empty()) return GitHubLeaf(path);
+            return location.owner + L"/" + location.repo;
+        }
     }
     std::wstring p = path;
     while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
@@ -311,15 +319,17 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
                      std::function<void(FileOperationRequest)> operation, std::wstring layoutPath, ShellIcons* icons,
                      std::function<void()> requestTick,
                      std::function<void(std::wstring, int, std::wstring, std::wstring)> remoteConnect,
-                     std::function<void(uint32_t)> remoteDisconnect)
+                     std::function<void(uint32_t)> remoteDisconnect,
+                     FileView::GitHubDownload githubDownload)
     : open_(std::move(open)),
       remoteConnect_(std::move(remoteConnect)),
       remoteDisconnect_(std::move(remoteDisconnect)),
+      githubDownload_(std::move(githubDownload)),
       requestTick_(std::move(requestTick)),
       closeCallback_(std::move(close)),
       operationCallback_(std::move(operation)),
       shellIcons_(icons) {
-    for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.git.commits", "panel.tabs", "panel.quick",
+    for (const char* id : {"panel.toolbox", "panel.remote", "panel.github", "panel.git", "panel.git.commits", "panel.tabs", "panel.quick",
                            "panel.favorites", "panel.pc", "panel.network", "panel.terminal"})
         panels_[id] = true;
     layoutPath_ = std::move(layoutPath);
@@ -582,6 +592,7 @@ std::unique_ptr<Workbench::FileTab> Workbench::MakeFileTab(const std::wstring& p
     tab->view->SetPanelRestoreHook([this] { RestorePanels(); });
     tab->view->SetFavoriteHook([this] { return AddFavoriteCurrent(); });
     tab->view->SetTagHook([this](std::wstring path) { EditTags(std::move(path)); });
+    tab->view->SetGitHubHooks([this] { OpenRemoteDialog({}, RemoteProvider::GitHub); }, githubDownload_);
     if (shellMenuSend_) tab->view->SetShellMenu(shellMenuSend_);
     if (!viewFrame_.Empty()) tab->view->SetFrame(viewFrame_, topRect_);
     return tab;
@@ -595,7 +606,8 @@ std::unique_ptr<Workbench::TermTab> Workbench::MakeTermTab() {
     tab->term->SetDark(dark_);
     tab->term->SetAnimations(settings_.animations);
     const auto& cur = ActiveView().Current();
-    if (cur && !cur->error && cur->path != kComputerPath && !cur->path.starts_with(L"sftp://"))
+    if (cur && !cur->error && cur->path != kComputerPath && !cur->path.starts_with(L"sftp://") &&
+        !IsGitHubPath(cur->path))
         tab->term->SetCwd(cur->path);
     if (!terminalRect_.Empty()) tab->term->SetRect(terminalRect_);
     return tab;
@@ -837,6 +849,15 @@ void Workbench::SetDrives(Snapshot snapshot) {
 
 void Workbench::ShowTab(FileTab& tab, Snapshot snapshot) {
     if (snapshot->path == kComputerPath) SetDrives(snapshot);
+    if (snapshot->complete && !snapshot->error && IsGitHubPath(snapshot->path)) {
+        GitHubLocation location;
+        if (ParseGitHubPath(snapshot->path, location)) {
+            const auto root = MakeGitHubPath(location.owner, location.repo, location.ref);
+            githubRecent_.erase(std::remove(githubRecent_.begin(), githubRecent_.end(), root), githubRecent_.end());
+            githubRecent_.insert(githubRecent_.begin(), root);
+            if (githubRecent_.size() > 8) githubRecent_.pop_back();
+        }
+    }
     tab.view->Show(snapshot);
     tab.requested = snapshot->path;
     tab.refreshOnActivate = false;
@@ -866,7 +887,7 @@ void Workbench::TogglePanel(std::string_view id) {
 }
 
 void Workbench::RestorePanels() {
-    for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.git.commits", "panel.tabs", "panel.quick",
+    for (const char* id : {"panel.toolbox", "panel.remote", "panel.github", "panel.git", "panel.git.commits", "panel.tabs", "panel.quick",
                            "panel.favorites", "panel.pc", "panel.network", "panel.terminal"})
         panels_[id] = true;
     collapsed_.clear();
@@ -888,7 +909,7 @@ void Workbench::UpdatePath(bool refresh) {
     const bool changed = path != lastPath_;
     if (!changed && !refresh) return;
     lastPath_ = path;
-    const bool remote = path.starts_with(L"sftp://");
+    const bool remote = path.starts_with(L"sftp://") || IsGitHubPath(path);
     const bool local = !path.empty() && !remote && path != kComputerPath && !current->error;
     const auto generation = gitState_->Reset();
     if (changed || !local) {
@@ -1571,11 +1592,12 @@ void Workbench::Layout(Renderer& renderer) {
     }
     if (remoteOpen_) {
         const float pw = std::min(420.f, std::max(240.f, w - 80.f));
-        remoteDialogRect_ = {client.x + (w - pw) * .5f, client.y + 110.f + offset, pw, 178.f};
+        const float height = githubDialog_ ? 132.f : 178.f;
+        remoteDialogRect_ = {client.x + (w - pw) * .5f, client.y + 110.f + offset, pw, height};
         remoteTargetRect_ = {remoteDialogRect_.x + 16, remoteDialogRect_.y + 46, pw - 32, 34};
         remotePasswordRect_ = {remoteDialogRect_.x + 16, remoteDialogRect_.y + 92, pw - 32, 34};
         arrange(remoteTarget_, remoteTargetRect_);
-        arrange(remotePassword_, remotePasswordRect_);
+        arrange(remotePassword_, githubDialog_ ? Rect{} : remotePasswordRect_);
     }
     const auto toolbar = showMore ? topRect_.WithWidth(268) : topRect_;
     ActiveView().SetFrame(paneRects_[focusRight_], toolbar);
@@ -1651,6 +1673,7 @@ void Workbench::BuildPanels() {
         title.text = active->title;
         title.rect = leftRect_.WithHeight(kPageTitleH);
         const auto count = displayedPage_ == "panel.remote" ? remoteConns_.size() :
+                           displayedPage_ == "panel.github" ? githubRecent_.size() :
                            displayedPage_ == "panel.git" ? git_.changeCount :
                            displayedPage_ == "panel.git.commits" ? git_.commits.size() : 0;
         if (count) title.text += L"  (" + std::to_wstring(count) + L")";
@@ -1680,6 +1703,23 @@ void Workbench::BuildPanels() {
                 auto& row = add(PanelRow::RemoteRetry, remoteFailureTarget_, 0xE7BA, 44.f);
                 row.trailing = remoteFailureReason_.empty() ? L"连接失败" : remoteFailureReason_;
                 row.detail = row.text + L"  连接失败：" + row.trailing;
+            }
+        }
+        if (displayedPage_ == "panel.github") {
+            command("github.open");
+            if (Split() && ActiveView().ActionEnabled("pane.copy") && IsGitHubPath(lastPath_)) command("pane.copy");
+            if (githubRecent_.empty()) {
+                add(PanelRow::Info, L"输入 owner/repo 或粘贴 GitHub 链接", 0xE946);
+            } else {
+                for (const auto& path : githubRecent_) {
+                    GitHubLocation location;
+                    if (!ParseGitHubPath(path, location)) continue;
+                    auto& row = add(PanelRow::GitHubRepo, location.owner + L"/" + location.repo, 0xE8B5, 44.f);
+                    row.path = path;
+                    row.trailing = location.ref.empty() ? L"默认分支" : location.ref.substr(0, 8);
+                    row.detail = row.text + L"  " + location.ref;
+                    row.strong = lastPath_ == path || lastPath_.starts_with(path + L"/");
+                }
             }
         }
         if (displayedPage_ == "panel.git" || displayedPage_ == "panel.git.commits") {
@@ -1784,7 +1824,7 @@ xgui::Control* Workbench::HitControl(xgui::Point point) {
     }
     if (remoteOpen_) {
         if (remoteTargetRect_.Contains(point)) return &remoteTarget_;
-        if (remotePasswordRect_.Contains(point)) return &remotePassword_;
+        if (!githubDialog_ && remotePasswordRect_.Contains(point)) return &remotePassword_;
         return nullptr;
     }
     if (paletteOpen_) return paletteInputRect_.Contains(point) ? &paletteInput_ : nullptr;
@@ -1901,6 +1941,9 @@ void Workbench::ActivateRow(const PanelRow& row, bool close) {
             ActiveView().OpenFolder(row.path);
         }
         break;
+    case PanelRow::GitHubRepo:
+        ActiveView().OpenFolder(row.path);
+        break;
     case PanelRow::Close:
         TogglePanel(row.id);
         break;
@@ -1963,6 +2006,19 @@ void Workbench::SetRemoteFailure(std::wstring target, std::wstring error) {
     layoutDirty_ = true;
 }
 
+void Workbench::SetGitHubDownloadResult(const GitHubDownloadResult& result) {
+    const auto status = result.complete ? L"已下载到 " + result.destination : result.error;
+    const auto target = PathCompareKey(std::filesystem::path(result.destination).parent_path().wstring());
+    for (const auto& tab : fileTabs_) {
+        if (tab->view->FinishGitHubDownload(result.ticket, status)) layoutDirty_ = true;
+        if (result.complete && PathCompareKey(tab->requested) == target) {
+            if (tab.get() != otherFile_ && tab != fileTabs_[activeFile_]) tab->refreshOnActivate = true;
+            else if (const auto& cur = tab->view->Current(); cur && !cur->watching && cur->path == tab->requested)
+                tab->view->Invoke("folder.refresh");
+        }
+    }
+}
+
 void Workbench::BeginTransition() {
     ClearTooltip();
     SetPanelHover(nullptr);
@@ -1972,13 +2028,15 @@ void Workbench::BeginTransition() {
     layoutDirty_ = true;
 }
 
-void Workbench::OpenRemoteDialog(std::wstring target) {
+void Workbench::OpenRemoteDialog(std::wstring target, RemoteProvider provider) {
     if (remoteOpen_) return;
     if (paletteOpen_) ClosePalette();
     if (settingsOpen_) CloseSettings();
     remoteOpen_ = true;
+    githubDialog_ = provider == RemoteProvider::GitHub;
     BeginTransition();
     remoteError_.clear();
+    remoteTarget_.SetPlaceholder(githubDialog_ ? L"owner/repo 或 GitHub 链接" : L"user@host[:port]");
     remoteTarget_.SetText(std::move(target));
     remotePassword_.SetText(L"");
     FocusRemoteInput(0);
@@ -1991,6 +2049,8 @@ void Workbench::CloseRemoteDialog() {
     remotePassword_.SetStateBit(ControlState::Focused, false);
     remoteTarget_.SetText(L"");
     remotePassword_.SetText(L"");
+    githubDialog_ = false;
+    remoteTarget_.SetPlaceholder(L"user@host[:port]");
     remoteError_.clear();
     layoutDirty_ = true;
 }
@@ -2006,6 +2066,20 @@ void Workbench::FocusRemoteInput(int index) {
 
 void Workbench::SubmitRemoteDialog() {
     const std::wstring target = Trim(remoteTarget_.Text());
+    if (githubDialog_) {
+        const auto parsed = ParseGitHubInput(target);
+        if (!parsed) {
+            remoteError_ = L"格式应为 owner/repo 或 https://github.com/owner/repo";
+            layoutDirty_ = true;
+            return;
+        }
+        if (PanelVisible("panel.github")) leftPage_ = "panel.github";
+        CloseRemoteDialog();
+        termFocused_ = false;
+        ActiveTerm().SetFocused(false);
+        ActiveView().OpenFolder(*parsed);
+        return;
+    }
     const auto at = target.rfind(L'@');
     if (at == std::wstring::npos || at == 0 || at + 1 >= target.size()) {
         remoteError_ = L"格式应为 user@host[:port]";
@@ -2354,7 +2428,7 @@ void Workbench::Move(xgui::Point point) {
         ClearTooltip();
         if (pressedCtl_ == &remoteTarget_ || pressedCtl_ == &remotePassword_) { pressedCtl_->OnPointerMove(point); return; }
         if (remoteTargetRect_.Contains(point)) remoteTarget_.OnPointerMove(point);
-        else if (remotePasswordRect_.Contains(point)) remotePassword_.OnPointerMove(point);
+        else if (!githubDialog_ && remotePasswordRect_.Contains(point)) remotePassword_.OnPointerMove(point);
         return;
     }
     if (paletteOpen_) {
@@ -2476,7 +2550,7 @@ void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
             pressedCtl_ = &remoteTarget_;
             remoteTarget_.SetStateBit(ControlState::Pressed, true);
             remoteTarget_.OnPointerDown(point);
-        } else if (remotePasswordRect_.Contains(point)) {
+        } else if (!githubDialog_ && remotePasswordRect_.Contains(point)) {
             FocusRemoteInput(1);
             pressedCtl_ = &remotePassword_;
             remotePassword_.SetStateBit(ControlState::Pressed, true);
@@ -2663,12 +2737,12 @@ FileDropLocation Workbench::DropAt(Point point) const {
         const auto hit = strip.Hit(point);
         if (hit.part != TabHit::Body && hit.part != TabHit::Close) return {};
         const auto& tab = fileTabs_[hit.index];
-        if (tab->requested == kComputerPath || tab->requested.starts_with(L"sftp://")) return {};
+        if (tab->requested == kComputerPath || tab->requested.starts_with(L"sftp://") || IsGitHubPath(tab->requested)) return {};
         if (const auto& cur = tab->view->Current(); cur && (!tab->view->AcceptsFiles() || cur->path != tab->requested))
             return {};
         return {tab->requested, strip.Tab(hit.index)};
     }
-    if (const auto* row = HitRow(point); row && row->enabled &&
+    if (const auto* row = HitRow(point); row && row->enabled && !IsGitHubPath(row->path) &&
         (row->type == PanelRow::Path || row->type == PanelRow::Tagged || row->type == PanelRow::Drive ||
          (row->type == PanelRow::Favorite && !row->CloseRect().Contains(point))))
         return {row->path, row->VisibleRect()};
@@ -2754,7 +2828,8 @@ bool Workbench::Wheel(xgui::Point point, float steps) {
 int Workbench::Cursor() const {
     if (dragKind_ || hotSplit_) return (dragKind_ ? dragKind_ : hotSplit_) == 3 ? 4 : 3;
     if (tabDrag_) return 1;
-    if (remoteOpen_) return remoteTargetRect_.Contains(mouse_) || remotePasswordRect_.Contains(mouse_) ? 2 : 0;
+    if (remoteOpen_) return (remoteTargetRect_.Contains(mouse_) ||
+                             (!githubDialog_ && remotePasswordRect_.Contains(mouse_))) ? 2 : 0;
     if (paletteOpen_) return paletteInputRect_.Contains(mouse_) ? 2 : 0;
     if (settingsOpen_) {
         for (const auto* control : settingsControls_)
@@ -2801,7 +2876,7 @@ bool Workbench::KeyDown(int key, int modifiers) {
             return true;
         }
         if (key == VK_TAB) {
-            FocusRemoteInput(remoteFocus_ == 0 ? 1 : 0);
+            if (!githubDialog_) FocusRemoteInput(remoteFocus_ == 0 ? 1 : 0);
             return true;
         }
         (remoteFocus_ == 0 ? remoteTarget_ : remotePassword_).OnKeyDown(key);
@@ -2921,7 +2996,7 @@ void Workbench::PasteClipboardToTerminal() {
 
 xgui::Input* Workbench::FocusedInput() {
     if (settingsOpen_) return nullptr;
-    if (remoteOpen_) return remoteFocus_ == 0 ? &remoteTarget_ : &remotePassword_;
+    if (remoteOpen_) return githubDialog_ || remoteFocus_ == 0 ? &remoteTarget_ : &remotePassword_;
     if (paletteOpen_) return &paletteInput_;
     return ActiveView().FocusedInput();
 }
@@ -3396,7 +3471,10 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
     }
     if (pageTab) {
         auto id = renderer.AddText(row.text, spec);
-        if (renderer.TextBounds(id).w > r.w - 12) id = FitTitle(renderer, row.trailing, spec, r.w - 6);
+        if (renderer.TextBounds(id).w > r.w - 4) {
+            if (r.w <= 34) SetUiFont(spec, 11.f, renderer);
+            id = FitTitle(renderer, row.trailing, spec, r.w - 3);
+        }
         if (row.strong) draw_.FillRect({r.x, snap(r.y), r.w, 2}, accent);
         label(id, r.CX() - renderer.TextBounds(id).w * .5f, row.strong ? accent : hot ? primary : secondary);
         return;
@@ -3500,7 +3578,7 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
         return;
     }
     const float primaryY = tall ? r.y + 7 : cy - renderer.TextBounds(renderer.AddText(row.text, spec)).h * .5f;
-    if (tall && (row.type == PanelRow::RemoteConn || retry)) {
+    if (tall && (row.type == PanelRow::RemoteConn || row.type == PanelRow::GitHubRepo || retry)) {
         label(FitTitle(renderer, row.text, spec, textWidth), textX, fg, primaryY);
         TextSpec detailSpec = spec;
         SetUiFont(detailSpec, 11, renderer);
@@ -3534,19 +3612,23 @@ void Workbench::PaintRemoteDialog(Renderer& renderer) {
     draw_.FillRound(remoteDialogRect_, 8, overlay);
     draw_.StrokeRound(remoteDialogRect_, 8, 1, line);
     const auto title = UiText(theme_, renderer, 14);
-    const auto tid = renderer.AddText(L"新建 SFTP 连接", title, remoteDialogRect_.w - 32);
+    const auto tid = renderer.AddText(githubDialog_ ? L"打开 GitHub 仓库" : L"新建 SFTP 连接",
+                                      title, remoteDialogRect_.w - 32);
     draw_.Text(tid, {remoteDialogRect_.x + 16, remoteDialogRect_.y + 14, remoteDialogRect_.w - 32, 22}, primary);
     draw_.FillRect({remoteDialogRect_.x + 16, remoteDialogRect_.y + 40, remoteDialogRect_.w - 32, 1}, line);
     const auto label = UiText(theme_, renderer, 11);
-    const auto serverId = renderer.AddText(L"服务器", label, 80);
-    draw_.Text(serverId, {remoteDialogRect_.x + 16, remoteDialogRect_.y + 32, 80, 14}, tertiary);
-    const auto passId = renderer.AddText(L"密码", label, 80);
-    draw_.Text(passId, {remoteDialogRect_.x + 16, remoteDialogRect_.y + 78, 80, 14}, tertiary);
+    if (!githubDialog_) {
+        const auto serverId = renderer.AddText(L"服务器", label, 80);
+        draw_.Text(serverId, {remoteDialogRect_.x + 16, remoteDialogRect_.y + 32, 80, 14}, tertiary);
+        const auto passId = renderer.AddText(L"密码", label, 80);
+        draw_.Text(passId, {remoteDialogRect_.x + 16, remoteDialogRect_.y + 78, 80, 14}, tertiary);
+    }
     remoteTarget_.Paint(renderer, draw_, remoteTarget_.Style());
-    remotePassword_.Paint(renderer, draw_, remotePassword_.Style());
+    if (!githubDialog_) remotePassword_.Paint(renderer, draw_, remotePassword_.Style());
     auto foot = label;
     foot.ellipsis = true;
-    const std::wstring tip = remoteError_.empty() ? L"Tab 切换字段   Enter 连接   Esc 取消" : remoteError_;
+    const std::wstring tip = remoteError_.empty() ?
+        (githubDialog_ ? L"公开仓库、目录或文件链接    Enter 打开   Esc 取消" : L"Tab 切换字段   Enter 连接   Esc 取消") : remoteError_;
     const auto fid = renderer.AddText(tip, foot, remoteDialogRect_.w - 32);
     draw_.Text(fid, {remoteDialogRect_.x + 16, remoteDialogRect_.B() - 28, remoteDialogRect_.w - 32, 18},
                remoteError_.empty() ? tertiary : Color::Hex(dark_ ? 0xFFFF9B94 : 0xFFC42B1C));

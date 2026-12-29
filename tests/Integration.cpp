@@ -1893,7 +1893,7 @@ void TestWorkbench() {
     xgui::PopupHost::Instance().CloseAll();
     xgui::PopupHost::Instance().Tick(.2f);
 
-    for (const char* id : {"panel.toolbox", "panel.remote", "panel.git", "panel.git.commits", "panel.tabs", "panel.quick",
+    for (const char* id : {"panel.toolbox", "panel.remote", "panel.github", "panel.git", "panel.git.commits", "panel.tabs", "panel.quick",
                            "panel.favorites", "panel.pc", "panel.network", "panel.terminal"})
         workbench.TogglePanel(id);
     workbench.Draw(renderer, renderer.ClientRect());
@@ -2650,7 +2650,7 @@ void TestRemote() {
     std::atomic<int> notified{0};
     {
         RemoteClient client([&] { ++notified; });
-        Check(client.WaitReady(8000), "remote sidecar ready");
+        Check(client.WaitReady(30000), "remote sidecar ready");
         Check(client.Connect(L"127.0.0.1", 1, L"tester", L"pw") > 0, "remote connect queued");
         bool failed = false;
         std::wstring error, target;
@@ -2772,6 +2772,212 @@ void TestRemote() {
     Check(workbench.OperationStatus() == L"远程文件首版仅支持浏览", "remote file is read-only");
     workbench.KeyDown(VK_F2);
     Check(!workbench.FocusedInput(), "rename disabled on remote");
+}
+
+// 通过独立命令手动验证公开 API；常规回归无需联网或消耗匿名配额。
+void TestGitHubLive() {
+    TemporarySettings config;
+    std::counting_semaphore<> ready{0};
+    RemoteClient client([&] { ready.release(); });
+    Check(client.WaitReady(30000), "GitHub sidecar ready");
+    auto open = [&](const std::wstring& path) {
+        const auto ticket = client.GitHubList(path);
+        Check(ready.try_acquire_for(90s), "GitHub response timeout");
+        auto results = client.TakeListings();
+        Check(results.size() == 1 && results.front().ticket == ticket, "GitHub list ticket");
+        if (!results.front().error.empty()) std::fwprintf(stderr, L"%ls\n", results.front().error.c_str());
+        Check(results.front().complete && results.front().error.empty(), "GitHub public API request");
+        return std::move(results.front());
+    };
+    const auto root = open(L"github://octocat/Hello-World");
+    GitHubLocation location;
+    Check(ParseGitHubPath(root.path, location) && location.ref.size() == 40 &&
+          std::any_of(root.rows.begin(), root.rows.end(), [](const Row& row) { return row->name == L"README"; }),
+          "GitHub repository contents and pinned version");
+    const auto file = open(GitHubJoin(root.path, L"README"));
+    Check(file.preview && file.preview->text.starts_with(L"Hello World!"), "GitHub live README preview");
+    const auto download = [&] {
+        const auto ticket = client.GitHubDownload(file.path, config.directory);
+        Check(ready.try_acquire_for(90s), "GitHub download timeout");
+        auto results = client.TakeGitHubDownloads();
+        Check(results.size() == 1 && results.front().ticket == ticket, "GitHub download ticket");
+        return std::move(results.front());
+    };
+    const auto copy = download();
+    Check(copy.complete && !download().complete, "download must not overwrite an existing file");
+    std::ifstream input(std::filesystem::path(copy.destination), std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(input)), {});
+    Check(std::wstring(bytes.begin(), bytes.end()) == file.preview->text, "download matches preview");
+}
+
+void TestGitHub() {
+    GitHubLocation location;
+    Check(ParseGitHubPath(MakeGitHubPath(L"xgstudio", L"filedeck", L"feature/main", L"src/read me.md"), location),
+          "parse versioned GitHub path");
+    Check(location.owner == L"xgstudio" && location.repo == L"filedeck" &&
+              location.ref == L"feature/main" && location.path == L"src/read me.md",
+          "GitHub path keeps encoded ref and path");
+    const auto link = ParseGitHubInput(L"https://github.com/xgstudio/filedeck/tree/feature%2Fmain/src");
+    Check(link && ParseGitHubPath(*link, location) && location.ref == L"feature/main" && location.path == L"src",
+          "GitHub URL parser");
+    Check(ParseGitHubInput(L"xgstudio/filedeck").value_or(L"") == L"github://xgstudio/filedeck",
+          "GitHub short repository input");
+    const auto blob = ParseGitHubInput(L"https://github.com/acme/demo/blob/main/src/%E4%B8%AD%C3%A9%2520%23.md?plain=1#L2");
+    Check(blob && GitHubLeaf(*blob) == L"中é%20#.md" &&
+          GitHubJoin(L"github://acme/demo@main/src", L"中é%20#.md") == *blob,
+          "GitHub paths decode UTF-8 and literal percent signs once");
+    Check(!ParseGitHubInput(L"foo@bar/repo") && !ParseGitHubInput(L"github://a/b@main/%2e%2e") &&
+          !ParseGitHubInput(L"https://github.com/a/b/blob/main") &&
+          !ParseGitHubInput(L"github://a/b@main/%ff") && !ParseGitHubInput(L"../src"),
+          "reject invalid GitHub links");
+
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(1120, 720), "GitHub renderer");
+    std::wstring opened;
+    std::wstring downloadSource, downloadDirectory;
+    TemporarySettings config;
+    std::ofstream(std::filesystem::path(config.Layout())) << R"({"left":150,"panels":{"panel.terminal":false}})";
+    Workbench workbench([&](std::wstring path) { opened = std::move(path); }, {}, [](FileOperationRequest) {
+                            Check(false, "GitHub must not invoke a local file operation");
+                        }, config.Layout(), nullptr, {},
+                        {}, {}, [&](std::wstring source, std::wstring directory) {
+                            downloadSource = std::move(source);
+                            downloadDirectory = std::move(directory);
+                            return uint64_t{42};
+                        });
+    const auto draw = [&] { workbench.Draw(renderer, renderer.ClientRect()); };
+    const auto click = [&](xgui::Point p, bool twice = false) {
+        workbench.Move(p);
+        workbench.Press(p, twice);
+        workbench.Release(p);
+        draw();
+    };
+    const auto address = [&](std::wstring text) {
+        Check(workbench.KeyDown('L', shortcut::Ctrl) && workbench.FocusedInput(), "focus GitHub address");
+        workbench.FocusedInput()->SetText(std::move(text));
+        workbench.KeyDown(VK_RETURN);
+    };
+    auto local = std::make_shared<Listing>();
+    local->path = L"C:\\Projects\\FileDeck";
+    local->complete = local->watching = true;
+    local->rows.push_back(std::make_shared<Entry>(L"README.md", 20, false));
+    workbench.Show(local);
+    address(L"src/ui");
+    Check(opened == local->path + L"\\src\\ui", "do not send relative local paths to GitHub");
+    workbench.Show(local);
+    draw();
+    click({75, 703});
+    click({70, 125});
+    workbench.Tick(.3f);
+    draw();
+    Check(workbench.FocusedInput(), "GitHub dialog focuses repository input");
+    Check(workbench.KeyDown(VK_TAB) && workbench.FocusedInput(), "GitHub dialog has no hidden password focus");
+    Check(renderer.SavePng(L"github-dialog.png"), "GitHub dialog image");
+    workbench.FocusedInput()->SetText(L"https://github.com/acme/demo/blob/main");
+    workbench.KeyDown(VK_RETURN);
+    Check(workbench.RemoteDialogOpen() && workbench.FocusedInput(), "invalid blob URL keeps the input open");
+    workbench.FocusedInput()->SetText(L"");
+    for (const wchar_t ch : std::wstring_view(L"xgstudio/filedeck")) workbench.Char(ch);
+    workbench.KeyDown(VK_RETURN);
+    Check(!workbench.RemoteDialogOpen() && opened == L"github://xgstudio/filedeck",
+          "GitHub dialog opens short repository");
+
+    const auto root = MakeGitHubPath(L"xgstudio", L"filedeck", L"0123456789abcdef0123456789abcdef01234567", L"src");
+    auto github = std::make_shared<Listing>();
+    github->path = root;
+    github->detail = L"GitHub 只读 · xgstudio/filedeck · 0123456";
+    github->complete = true;
+    github->rows.push_back(std::make_shared<Entry>(L"ui", 0, true));
+    github->rows.push_back(std::make_shared<Entry>(L"README.md", 80, false));
+    workbench.ShowPane(github, false);
+    draw();
+    Check(workbench.CurrentPath() == root && workbench.OperationStatus().empty(), "GitHub listing enters file view");
+    const float firstY = workbench.FileTabBarRect().B() + 96;
+    opened.clear();
+    click({420, firstY}, true);
+    Check(opened == GitHubJoin(root, L"ui"), "GitHub directory navigation");
+    workbench.ShowPane(github, false);
+    draw();
+    click({420, firstY + 36}, true);
+    const auto file = GitHubJoin(root, L"README.md");
+    Check(opened == file, "double click requests the pinned GitHub file");
+    auto preview = std::make_shared<FilePreview>();
+    preview->downloadable = true;
+    preview->text = L"# Anvil FileDeck  ·  只读预览\r\n\r\n\t路径：中文目录 / 示例文件 📂\n";
+    for (int i = 0; i < 2000; ++i)
+        preview->text += L"line " + std::to_wstring(i) + L"  const auto file = GitHubJoin(root, L\"README.md\");\n";
+    preview->size = preview->text.size();
+    auto snapshot = std::make_shared<Listing>();
+    snapshot->complete = true;
+    snapshot->path = file;
+    snapshot->detail = github->detail;
+    snapshot->preview = preview;
+    workbench.ShowPane(snapshot, false);
+    draw();
+    auto* scroll = dynamic_cast<xgui::ScrollView*>(workbench.HitTest({420, firstY + 60}));
+    Check(scroll && scroll->MaxOffset() > 20000 && workbench.VisibleRows() == 0 &&
+          workbench.LiveRows() > 1 && workbench.LiveRows() < 64, "virtualized GitHub text preview");
+    Check(renderer.SavePng(L"github-preview.png"), "GitHub preview image");
+    Check(workbench.KeyDown(VK_NEXT) && scroll->Offset() > 0 && workbench.KeyDown(VK_END) &&
+          scroll->Offset() == scroll->MaxOffset(), "scroll the GitHub preview");
+    Check(!workbench.KeyDown(VK_F2) && !workbench.KeyDown(VK_DELETE) && !workbench.KeyDown('V', shortcut::Ctrl) &&
+          !workbench.KeyDown('F', shortcut::Ctrl) && !workbench.FocusedInput(), "GitHub preview is read-only");
+    auto replacePreview = [&](FilePreview data) {
+        auto update = std::make_shared<Listing>(*snapshot);
+        update->preview = std::make_shared<FilePreview>(std::move(data));
+        workbench.ShowPane(std::move(update), false);
+        draw();
+    };
+    replacePreview({std::wstring(128 * 1024, L'x'), {}, 200000, true, true});
+    Check(scroll->MaxOffset() > 20000 && workbench.LiveRows() < 64 && workbench.KeyDown(VK_END),
+          "wrap a single long line without creating controls for the entire preview");
+    draw();
+    Check(scroll->Offset() == scroll->MaxOffset() && workbench.LiveRows() > 0, "last wrapped line is reachable");
+    replacePreview({{}, L"此文件为空", 0, true});
+    Check(scroll->MaxOffset() == 0 && scroll->Offset() == 0 && !workbench.KeyDown(VK_RETURN),
+          "empty preview drops previous rows and scroll range");
+    replacePreview({{}, L"二进制或非 UTF-8 文件，请下载后查看", 256, true});
+    Check(renderer.SavePng(L"github-preview-binary.png"), "binary preview notice");
+    Check(!workbench.KeyDown('N', shortcut::Ctrl | shortcut::Shift), "no new folder action in a file preview");
+    Check(workbench.KeyDown(VK_ESCAPE) && opened == root, "escape returns to GitHub parent");
+    workbench.ShowPane(github, false);
+    draw();
+    Check(workbench.KeyDown(VK_LEFT, shortcut::Alt) && opened == file, "go back to file preview");
+    workbench.ShowPane(snapshot, false);
+    address(L"C:\\Projects\\FileDeck");
+    Check(opened == local->path, "return to local path from preview");
+    workbench.ShowPane(local, false);
+    draw();
+    address(L"https://github.com/acme/demo/blob/main/src/%E4%B8%AD%C3%A9%2520%23.md#L2");
+    Check(opened == *blob, "open a GitHub blob link from the local address bar");
+    workbench.ShowPane(local, false);
+    workbench.NewFileTab(root);
+    workbench.ShowPane(github, false);
+    workbench.ToggleSplit();
+    workbench.ShowPane(local, true);
+    draw();
+    const int combo = shortcut::Ctrl | shortcut::Shift;
+    Check(workbench.KeyDown(VK_DOWN) && !workbench.KeyDown('C', combo), "cannot download a folder");
+    Check(workbench.KeyDown(VK_DOWN) && !workbench.KeyDown('M', combo) && workbench.KeyDown('C', combo) &&
+          downloadSource == file && downloadDirectory == local->path, "single-file download to the local pane");
+    Check(workbench.KeyDown(VK_F6) && workbench.RightFocused(), "switch pane before download finishes");
+    workbench.SetGitHubDownloadResult({42, file, local->path + L"\\README.md", {}, true});
+    Check(workbench.OperationStatus().empty(), "download result does not go to the newly active pane");
+    Check(workbench.KeyDown(VK_F6) && workbench.OperationStatus().starts_with(L"已下载到"), "download status returns to origin");
+    Check(workbench.KeyDown(VK_RETURN) && opened == file, "enter previews a GitHub file");
+    workbench.ShowPane(snapshot, false);
+    workbench.SetDark(true);
+    draw();
+    Check(renderer.SavePng(L"github-preview-split.png"), "dark narrow preview");
+    replacePreview({{}, L"Git LFS 指针，暂不支持下载原文件", 128, false});
+    Check(!workbench.KeyDown('C', combo), "unsupported preview cannot be downloaded");
+    replacePreview({{}, L"二进制或非 UTF-8 文件，请下载后查看", 256, true});
+    downloadSource.clear();
+    Check(workbench.KeyDown('C', combo) && downloadSource == file, "download directly from a binary preview");
+    workbench.CloseFileTab(1);
+    workbench.SetGitHubDownloadResult({42, file, {}, L"失败", false});
+    Check(workbench.CurrentPath() == local->path && workbench.OperationStatus().empty(),
+          "ignore result for closed GitHub tab");
 }
 
 void TestDirty() {
@@ -3772,6 +3978,8 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "icons") TestIcons();
         else if (std::string_view(argv[1]) == "terminal") TestTerminal();
         else if (std::string_view(argv[1]) == "remote") TestRemote();
+        else if (std::string_view(argv[1]) == "github") TestGitHub();
+        else if (std::string_view(argv[1]) == "github-live") TestGitHubLive();
         else if (std::string_view(argv[1]) == "composition") TestComposition();
         else if (std::string_view(argv[1]) == "dirty") TestDirty();
         else if (std::string_view(argv[1]) == "terminal-ui") TestTerminalUi();

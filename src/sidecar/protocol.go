@@ -38,6 +38,10 @@ const (
 	frameDisconnect
 	frameDisconnected
 	frameError
+	frameGitHubList
+	frameGitHubListChunk
+	frameGitHubDownload
+	frameGitHubDownloadChunk
 )
 
 type frame struct {

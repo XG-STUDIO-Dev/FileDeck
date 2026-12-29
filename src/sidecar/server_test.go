@@ -2,14 +2,18 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -534,6 +538,247 @@ func TestCancelList(t *testing.T) {
 		if chunk.Done {
 			break
 		}
+	}
+}
+
+func TestGitHubPublicAPI(t *testing.T) {
+	oldBase := githubAPIBase
+	defer func() { githubAPIBase = oldBase }()
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/contents") && r.URL.Query().Get("ref") != sha {
+			t.Errorf("unversioned GitHub request: %s", r.URL)
+		}
+		switch r.URL.Path {
+		case "/repos/acme/demo":
+			_, _ = io.WriteString(w, `{"default_branch":"main"}`)
+		case "/repos/acme/demo/commits/main":
+			if r.Header.Get("Accept") != "application/vnd.github.sha" {
+				t.Error("commit lookup should request the SHA only")
+			}
+			_, _ = io.WriteString(w, sha+"\n")
+		case "/repos/acme/demo/contents":
+			if r.Header.Get("Accept") != "application/vnd.github.object+json" {
+				t.Error("contents request should support large files")
+			}
+			_, _ = io.WriteString(w, `{"type":"dir","entries":[{"name":"src","type":"dir","size":0},{"name":"README.md","type":"file","size":12}]}`)
+		case "/repos/acme/demo/contents/src":
+			_, _ = io.WriteString(w, `[{"name":"main.go","type":"file","size":17}]`)
+		case "/repos/acme/demo/contents/src/main.go":
+			if strings.Contains(r.Header.Get("Accept"), "raw") {
+				_, _ = io.WriteString(w, "hello from GitHub")
+			} else {
+				_, _ = io.WriteString(w, `{"type":"file","encoding":"base64","content":"aGVsbG8gZnJvbSBHaXRIdWI=","size":17}`)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	githubAPIBase = server.URL
+
+	ctx := context.Background()
+	list, err := githubList(ctx, server.Client(), "github://acme/demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list.Path != "github://acme/demo@"+sha || len(list.Entries) != 2 || list.Detail == "" {
+		t.Fatalf("unexpected GitHub list: %+v", list)
+	}
+	sub, err := githubList(ctx, server.Client(), "github://acme/demo@"+sha+"/src")
+	if err != nil || len(sub.Entries) != 1 || sub.Entries[0].Name != "main.go" {
+		t.Fatalf("unexpected GitHub subdirectory: %+v err=%v", sub, err)
+	}
+	file, err := githubList(ctx, server.Client(), sub.Path+"/main.go")
+	if err != nil || file.Preview == nil || file.Preview.Text != "hello from GitHub" ||
+		!file.Preview.Downloadable || file.Preview.Truncated || len(file.Entries) != 0 {
+		t.Fatalf("GitHub preview: %+v err=%v", file.Preview, err)
+	}
+	var downloaded []byte
+	eof := false
+	err = githubDownload(ctx, server.Client(), "github://acme/demo@"+sha+"/src/main.go", func(chunk []byte) bool {
+		flags, data, decodeErr := decodeTransferChunk(chunk)
+		if decodeErr != nil {
+			t.Errorf("decode GitHub download chunk: %v", decodeErr)
+			return false
+		}
+		downloaded = append(downloaded, data...)
+		eof = flags&1 != 0
+		return true
+	})
+	if err != nil || !eof {
+		t.Fatal(err)
+	}
+	if string(downloaded) != "hello from GitHub" {
+		t.Fatalf("unexpected GitHub download: %q", downloaded)
+	}
+}
+
+func TestGitHubPreviewAndErrors(t *testing.T) {
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	const root = "github://acme/demo@" + sha + "/"
+	const special = "github://acme/demo@feature%2Fmain/%E4%B8%AD%C3%A9%2520%23.md"
+	location, err := parseGitHubLocation(special)
+	if err != nil || location.Ref != "feature/main" || location.Path != "中é%20#.md" || makeGitHubLocation(location) != special {
+		t.Fatalf("GitHub path round trip: %+v, %v", location, err)
+	}
+	for _, value := range []string{"github://foo@bar/repo", root + "%2e%2e", root + "%2F", root + "%FF", root + "%00"} {
+		if _, err := parseGitHubLocation(value); err == nil {
+			t.Errorf("accepted invalid location %q", value)
+		}
+	}
+	large := strings.Repeat("a", githubPreviewLimit-1) + "文档"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/acme/demo/commits/feature/main" {
+			_, _ = io.WriteString(w, sha)
+			return
+		}
+		if r.URL.Query().Get("ref") != sha {
+			t.Errorf("wrong ref: %v", r.URL)
+		}
+		switch strings.TrimPrefix(r.URL.Path, "/repos/acme/demo/contents/") {
+		case "中é%20#.md":
+			data := []byte("\ufeff中文\r\n# README")
+			_ = json.NewEncoder(w).Encode(githubContent{Type: "file", Size: int64(len(data)), Encoding: "base64",
+				Content: base64.StdEncoding.EncodeToString(data)})
+		case "empty":
+			_, _ = io.WriteString(w, `{"type":"file","size":0}`)
+		case "binary":
+			_, _ = io.WriteString(w, `{"type":"file","size":2,"encoding":"base64","content":"AAA="}`)
+		case "invalid-utf8":
+			_ = json.NewEncoder(w).Encode(githubContent{Type: "file", Size: githubPreviewLimit + 1, Encoding: "base64",
+				Content: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x80}, githubPreviewLimit+1))})
+		case "link":
+			_, _ = io.WriteString(w, `{"type":"symlink","size":12}`)
+		case "large":
+			if strings.Contains(r.Header.Get("Accept"), "raw") {
+				_, _ = io.WriteString(w, large)
+			} else {
+				_ = json.NewEncoder(w).Encode(githubContent{Type: "file", Size: int64(len(large)), Encoding: "none"})
+			}
+		case "limited":
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", fmt.Sprint(time.Now().Add(time.Minute).Unix()))
+			w.WriteHeader(http.StatusForbidden)
+		case "interrupted":
+			w.Header().Set("Content-Length", "256")
+			_, _ = io.WriteString(w, "short")
+		case "pointer":
+			_, _ = io.WriteString(w, lfsHeader+"\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	oldBase := githubAPIBase
+	defer func() { githubAPIBase = oldBase }()
+	githubAPIBase = server.URL
+	ctx := context.Background()
+	get := func(path string) *githubPreview {
+		t.Helper()
+		reply, err := githubList(ctx, server.Client(), path)
+		if err != nil || reply.Preview == nil || !strings.HasPrefix(reply.Path, root) {
+			t.Fatalf("preview failed %s: %+v %v", path, reply, err)
+		}
+		return reply.Preview
+	}
+	if get(special).Text != "中文\r\n# README" || get(root+"empty").Notice == "" ||
+		get(root+"binary").Notice == "" || get(root+"invalid-utf8").Notice == "" || get(root+"link").Downloadable {
+		t.Fatal("GitHub file kind or BOM handling")
+	}
+	if p := get(root + "large"); !p.Truncated || p.Text != large[:githubPreviewLimit-1] || !p.Downloadable {
+		t.Fatal("preview must end on a valid UTF-8 boundary")
+	}
+	for path, want := range map[string]string{"limited": "限流", "missing": "未找到"} {
+		if _, err := githubList(ctx, server.Client(), root+path); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("expected %q, got %v", want, err)
+		}
+	}
+	for _, path := range []string{"interrupted", "pointer"} {
+		err := githubDownload(ctx, server.Client(), root+path, func(chunk []byte) bool {
+			if chunk[0]&1 != 0 {
+				t.Errorf("unexpected completion for %s", path)
+			}
+			return true
+		})
+		if err == nil {
+			t.Fatalf("expected failed download for %s", path)
+		}
+	}
+}
+
+func TestGitHubPipe(t *testing.T) {
+	started := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/pending") {
+			close(started)
+			<-r.Context().Done()
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/README") {
+			_, _ = io.WriteString(w, `{"type":"file","size":2,"encoding":"base64","content":"b2s="}`)
+			return
+		}
+		items := make([]githubContent, 1000)
+		for i := range items {
+			items[i] = githubContent{Name: fmt.Sprintf("file%d", i), Type: "file"}
+		}
+		_ = json.NewEncoder(w).Encode(items)
+	}))
+	oldBase := githubAPIBase
+	githubAPIBase = server.URL
+	t.Cleanup(func() {
+		server.Close()
+		githubAPIBase = oldBase
+	})
+	name, ln := listenTestPipe(t)
+	go func() {
+		conn, err := ln.Accept()
+		if err == nil {
+			_ = newServer(conn).serve()
+		}
+	}()
+	cli := dialPipeClient(t, name)
+	cli.hello()
+	request := func(path string) uint32 {
+		req := cli.nextReq()
+		cli.send(jsonFrame(frameGitHubList, req, map[string]string{"location": "github://acme/demo@0123456789abcdef0123456789abcdef01234567" + path}))
+		return req
+	}
+	req := request("/pending")
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("pending request did not reach HTTP server")
+	}
+	cli.send(jsonFrame(frameCancel, req, map[string]uint32{"reqId": req}))
+	assertErrorFrame(t, cli.recv(3*time.Second), "cancelled")
+	read := func(req uint32) githubListReply {
+		t.Helper()
+		f := cli.recv(3 * time.Second)
+		var reply githubListReply
+		if f.req != req || f.typ != frameGitHubListChunk || json.Unmarshal(f.payload, &reply) != nil {
+			t.Fatalf("unexpected GitHub reply: %d/%d", f.req, f.typ)
+		}
+		return reply
+	}
+	req = request("")
+	total := 0
+	for {
+		batch := read(req)
+		if len(batch.Entries) > listBatch || !batch.Truncated {
+			t.Fatal("unbounded batch or missing truncation warning")
+		}
+		total += len(batch.Entries)
+		if batch.Done {
+			break
+		}
+	}
+	if total != 1000 {
+		t.Fatalf("lost entries: %d", total)
+	}
+	if reply := read(request("/README")); !reply.Done || reply.Preview == nil || reply.Preview.Text != "ok" {
+		t.Fatalf("unexpected preview on pipe: %+v", reply)
 	}
 }
 

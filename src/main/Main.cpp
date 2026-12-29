@@ -1,6 +1,7 @@
 #include "main/Diagnostics.h"
 #include "main/FileDrag.h"
 #include "main/FileOperations.h"
+#include "main/GitHubPath.h"
 #include "main/LocalDirectory.h"
 #include "main/RemoteClient.h"
 #include "main/ShellMenu.h"
@@ -87,10 +88,13 @@ public:
                     operations_.Enqueue(std::move(request));
                 },
                 {}, &icons_, [hwnd] { PostMessageW(hwnd, workbenchReady, 0, 0); },
-                     [this](std::wstring host, int port, std::wstring user, std::wstring password) {
-                         remote_.Connect(host, port, user, password);
-                     },
-                     [this](uint32_t connId) { remote_.Disconnect(connId); }) {
+                      [this](std::wstring host, int port, std::wstring user, std::wstring password) {
+                          remote_.Connect(host, port, user, password);
+                      },
+                      [this](uint32_t connId) { remote_.Disconnect(connId); },
+                      [this](std::wstring source, std::wstring directory) {
+                          return remote_.GitHubDownload(source, directory);
+                      }) {
         view_.SetThemeNotification([hwnd](bool dark) { xgwindow::SetDarkTitleBar(hwnd, dark); });
         view_.SetShellMenu([this](filedeck::ShellRequest request) {
             request.shift = GetKeyState(VK_SHIFT) < 0;
@@ -175,13 +179,14 @@ public:
                 auto listing = std::make_shared<filedeck::Listing>();
                 listing->path = result.path;
                 listing->rows = std::move(result.rows);
-                listing->complete = result.error.empty() ? result.complete : true;
-                if (!result.error.empty()) {
-                    listing->error = 1;
-                    listing->detail = result.error;
-                }
+                listing->preview = std::move(result.preview);
+                listing->complete = result.complete || !result.error.empty();
+                listing->detail = result.error.empty() ? result.detail : result.error;
+                if (!result.error.empty()) listing->error = 1;
                 view_.ShowPane(std::move(listing), right);
             }
+            for (const auto& result : remote_.TakeGitHubDownloads())
+                view_.SetGitHubDownloadResult(result);
             InvalidateRect(hwnd_, nullptr, FALSE);
             Animate();
             return 0;
@@ -440,7 +445,10 @@ private:
             remote_.CancelList(ticket);
             ticket = 0;
         }
-        if (auto target = ParseRemotePath(path)) {
+        if (filedeck::IsGitHubPath(path)) {
+            local.Open({});
+            ticket = remote_.GitHubList(path);
+        } else if (auto target = ParseRemotePath(path)) {
             local.Open({});
             std::wstring display = L"sftp://" + std::to_wstring(target->connId) + L"/";
             if (target->remotePath != L".") display += target->remotePath;

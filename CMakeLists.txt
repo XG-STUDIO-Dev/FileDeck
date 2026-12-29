@@ -55,6 +55,7 @@ add_library(filedeck_lib STATIC
     src/main/Diagnostics.cpp
     src/main/FileDrag.cpp
     src/main/FileOperations.cpp
+    src/main/GitHubPath.cpp
     src/main/LocalDirectory.cpp
     src/main/RemoteClient.cpp
     src/main/ShellIcons.cpp
@@ -90,7 +91,7 @@ if(GO_EXECUTABLE)
     add_custom_target(filedeck_sidecar ALL
         COMMAND "${GO_EXECUTABLE}" build -ldflags "-H=windowsgui -s -w" -o "$<TARGET_FILE_DIR:FileDeck>/filedeck-sidecar.exe" .
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/src/sidecar"
-        COMMENT "Building Go SFTP sidecar"
+        COMMENT "Building Go SFTP and GitHub sidecar"
         VERBATIM)
     add_dependencies(FileDeck filedeck_sidecar)
     install(FILES "$<TARGET_FILE_DIR:FileDeck>/filedeck-sidecar.exe" DESTINATION .)
@@ -131,9 +132,10 @@ if(BUILD_TESTING)
     add_test(NAME ui.titlebar COMMAND FileDeckTests titlebar)
     add_test(NAME ui.terminal COMMAND FileDeckTests terminal)
     add_test(NAME core.remote COMMAND FileDeckTests remote)
+    add_test(NAME ui.github COMMAND FileDeckTests github)
     set_tests_properties(core.local core.operations core.shellmenu ui.navigation ui.locations ui.operations ui.context
                          ui.checkboxes ui.marquee ui.filedrag ui.panes ui.settings ui.offscreen ui.views ui.workbench ui.git ui.sidebars ui.animations ui.icons
-                         ui.composition ui.dirty ui.terminal-ui ui.tabs ui.titlebar PROPERTIES TIMEOUT 60)
+                         ui.composition ui.dirty ui.terminal-ui ui.tabs ui.titlebar ui.github PROPERTIES TIMEOUT 60)
     set_tests_properties(ui.terminal core.remote PROPERTIES TIMEOUT 90)
     if(GO_EXECUTABLE)
         add_test(NAME remote.sidecar COMMAND "${GO_EXECUTABLE}" test -count=1 -timeout 90s ./...
