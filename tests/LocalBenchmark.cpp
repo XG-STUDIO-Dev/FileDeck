@@ -132,6 +132,20 @@ void Measure(const std::wstring& dir, bool withIcons) {
     }
     Check(workbench.FileTabCount() == 3 && workbench.TerminalTabCount() == 3, "tab count");
     Memory("three file tabs + three terminals");
+
+    workbench.Blur();
+    Check(workbench.KeyDown('F', shortcut::Ctrl) && workbench.FocusedInput(), "focus filter");
+    auto* filter = workbench.FocusedInput();
+    std::vector<double> filters;
+    for (int i = 0; i < 11; ++i) {
+        const auto before = Clock::now();
+        filter->SetText(L".TXT");
+        filters.push_back(Elapsed(before));
+        Check(workbench.VisibleRows() == count / 8, "case-insensitive extension filter");
+        filter->SetText(L"");
+    }
+    std::sort(filters.begin(), filters.end());
+    std::printf("filter .TXT (without drawing): median %.2f ms\n", filters[filters.size() / 2]);
 }
 
 void Compare(const std::wstring& dir) {

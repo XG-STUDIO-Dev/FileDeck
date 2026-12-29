@@ -1,8 +1,10 @@
 #include "main/GitHubPath.h"
+#include "main/FileOperations.h"
 
 #include <windows.h>
 
 #include <cwctype>
+#include <filesystem>
 
 namespace filedeck {
 namespace {
@@ -156,6 +158,37 @@ std::vector<std::wstring> GitHubPathParts(std::wstring_view value) {
 
 bool IsGitHubPath(std::wstring_view value) {
     return value.starts_with(L"github://");
+}
+
+std::wstring DefaultCloneDirectory() {
+    std::wstring profile(GetEnvironmentVariableW(L"USERPROFILE", nullptr, 0), L'\0');
+    const auto n = GetEnvironmentVariableW(L"USERPROFILE", profile.data(), static_cast<DWORD>(profile.size()));
+    if (!n || n >= profile.size()) return {};
+    profile.resize(n);
+    return (std::filesystem::path(profile) / L"FileDeck" / L"GitHub" / L"Clone").wstring();
+}
+
+std::wstring CloneRepositoryName(std::wstring_view input) {
+    while (!input.empty() && std::iswspace(input.front())) input.remove_prefix(1);
+    // 接受 GitHub 复制出的 SSH 地址，但克隆始终走固定的公开 HTTPS 端点。
+    for (std::wstring_view prefix : {L"git@github.com:", L"ssh://git@github.com/", L"github.com/"}) {
+        if (input.starts_with(prefix)) {
+            input.remove_prefix(prefix.size());
+            break;
+        }
+    }
+    const auto path = ParseGitHubInput(input);
+    GitHubLocation location;
+    if (!path || !ParseGitHubPath(*path, location)) return {};
+    const auto hasSuffix = [&] {
+        return location.repo.size() >= 4 && _wcsicmp(location.repo.c_str() + location.repo.size() - 4, L".git") == 0;
+    };
+    if (hasSuffix()) location.repo.resize(location.repo.size() - 4);
+    if (!IsValidFileName(location.repo) || hasSuffix() ||
+        location.owner.size() > 39 || location.repo.size() > 100 ||
+        location.owner.find_first_of(L"._") != location.owner.npos ||
+        location.owner.front() == L'-' || location.owner.back() == L'-') return {};
+    return location.owner + L"/" + location.repo;
 }
 
 } // namespace filedeck

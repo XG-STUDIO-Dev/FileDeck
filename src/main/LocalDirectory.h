@@ -64,7 +64,7 @@ private:
     void Run();
     void BrowseComputer(uint64_t generation);
     void Browse(const std::wstring& path, uint64_t generation);
-    void Publish(const Listing& listing, uint64_t generation);
+    void Publish(Snapshot snapshot, uint64_t generation);
 
     std::function<void()> notify_;
     std::mutex mutex_;

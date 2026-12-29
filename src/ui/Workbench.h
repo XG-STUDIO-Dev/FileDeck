@@ -1,6 +1,7 @@
 #pragma once
 
 #include "main/RemoteClient.h"
+#include "main/GitHubClone.h"
 #include "ui/FileView.h"
 #include "ui/Motion.h"
 #include "ui/TerminalPanel.h"
@@ -11,6 +12,7 @@
 #include <xgui/components/Menu.h>
 #include <xgui/components/MenuBar.h>
 #include <xgui/components/ScrollView.h>
+#include <xgui/components/Switch.h>
 
 #include <array>
 #include <functional>
@@ -93,7 +95,8 @@ public:
     void TogglePanel(std::string_view id);
     void OpenPalette();
     void ClosePalette();
-    void OpenSettings();
+    enum class SettingsPage { General, Files, GitHub, About };
+    void OpenSettings(SettingsPage page = SettingsPage::General);
     void CloseSettings();
     bool SettingsOpen() const { return settingsOpen_; }
     TerminalPanel& Terminal() { return ActiveTerm(); }
@@ -132,13 +135,17 @@ public:
     void SetRemoteConnections(std::vector<RemoteConnection> connections);
     void SetRemoteNotice(std::wstring text);
     void SetRemoteFailure(std::wstring target, std::wstring error);
-    enum class RemoteProvider { Sftp, GitHub };
+    enum class RemoteProvider { Sftp, GitHub, Clone };
     void OpenRemoteDialog(std::wstring target = {}, RemoteProvider provider = RemoteProvider::Sftp);
     void CloseRemoteDialog();
     bool RemoteDialogOpen() const { return remoteOpen_; }
     const std::vector<RemoteConnection>& RemoteConnections() const { return remoteConns_; }
     const xgui::Rect& RemoteRetryRect() const { return remoteRetryRect_; }
     void SetGitHubDownloadResult(const GitHubDownloadResult& result);
+    void SetCloneHooks(std::function<std::wstring()> pick, std::function<void(CloneRequest)> start,
+                       std::function<void()> cancel);
+    void SetCloneUpdate(CloneUpdate update);
+    std::wstring CloneDirectory() const;
 
 private:
     struct FileTab {
@@ -196,7 +203,7 @@ private:
         size_t changeCount = 0;
         std::vector<std::pair<std::wstring, std::wstring>> changes;
         std::vector<std::wstring> commits;
-        GitStatusMap statuses;
+        std::shared_ptr<const GitStatusMap> statuses;
     };
     struct GitState {
         std::mutex mutex;
@@ -216,7 +223,7 @@ private:
     };
     struct PanelRow {
         enum Type { Header, PageTitle, PageTab, Action, Path, Tagged, Drive, Favorite, Info, Close, RemoteNew, RemoteRetry, RemoteConn,
-                    GitHubRepo,
+                    GitHubRepo, CloneStatus,
                     Branch, Change, Commit } type = Info;
         xgui::Rect rect;
         float used = -1;
@@ -250,10 +257,16 @@ private:
     void PaintSplitter(xgui::Renderer& renderer, int kind, const xgui::Rect& rect);
     void PaintPalette(xgui::Renderer& renderer);
     void PaintSettings(xgui::Renderer& renderer);
+    void LayoutSettings(xgui::Renderer& renderer, float offset);
+    void SelectSettingsPage(SettingsPage page);
     void PaintRemoteDialog(xgui::Renderer& renderer);
     void BeginTransition();
     void PaintTerminal(xgui::Renderer& renderer);
     void SubmitRemoteDialog();
+    void StartClone();
+    void PickCloneFolder(bool save);
+    void ShowCloneStatus();
+    void FocusGitHubControl(bool reverse);
     void FocusRemoteInput(int index);
     void PasteClipboardToTerminal();
     void FillOpMenu(xgui::Menu& menu);
@@ -321,19 +334,24 @@ private:
     std::wstring iconFamily_;
     xgui::Button paletteButton_, moreButton_, restorePanelsButton_, btnNew_, btnRefresh_, btnRename_, btnDelete_, btnSplit_;
     xgui::Button settingsSystem_, settingsLight_, settingsDark_, settingsClose_;
-    xgui::Checkbox settingsAnimations_, settingsGit_, settingsMarquee_, settingsHidden_, settingsExtensions_;
+    xgui::Switch settingsAnimations_, settingsGit_, settingsMarquee_, settingsHidden_, settingsExtensions_, settingsMirrors_;
+    xgui::Button settingsPick_, settingsReset_;
+    std::array<xgui::Button, 4> settingsNav_;
     std::array<xgui::Button, 4> settingsSizes_, settingsViews_;
-    std::array<xgui::Control*, 17> settingsControls_{
+    std::array<xgui::Control*, 24> settingsControls_{
         &settingsSystem_, &settingsLight_, &settingsDark_, &settingsAnimations_, &settingsGit_, &settingsMarquee_,
         &settingsHidden_, &settingsExtensions_,
         &settingsSizes_[0], &settingsSizes_[1], &settingsSizes_[2], &settingsSizes_[3],
-        &settingsViews_[0], &settingsViews_[1], &settingsViews_[2], &settingsViews_[3], &settingsClose_};
+        &settingsViews_[0], &settingsViews_[1], &settingsViews_[2], &settingsViews_[3],
+        &settingsPick_, &settingsReset_, &settingsMirrors_, &settingsClose_,
+        &settingsNav_[0], &settingsNav_[1], &settingsNav_[2], &settingsNav_[3]};
     MotionInput paletteInput_, remoteTarget_, remotePassword_;
     std::unique_ptr<xgui::Menu> moreMenu_;
     std::vector<xgui::Control*> controls_;
     std::vector<xgui::Control*> topButtons_;
 
     xgui::Rect bounds_;
+    float layoutScale_ = 0;
     xgui::Rect captionRect_, topRect_, leftRect_, rightRect_, bottomRect_, viewFrame_;
     int captionHot_ = 0;
     uint32_t logoBmp_ = 0xFFFFFFFFu;
@@ -387,6 +405,8 @@ private:
     int paletteActive_ = 0;
     xgui::Rect paletteRect_, paletteInputRect_;
     xgui::Rect settingsRect_;
+    SettingsPage settingsPage_ = SettingsPage::General;
+    std::array<xgui::Rect, 5> settingRows_{};
     bool compactSettings_ = false;
     bool settingsOpen_ = false;
 
@@ -394,6 +414,14 @@ private:
     int remoteFocus_ = 0;
     std::wstring remoteError_, remotePending_, remoteNotice_;
     bool githubDialog_ = false;
+    bool cloneDialog_ = false, pickingFolder_ = false, cloning_ = false, showingClone_ = false;
+    std::function<std::wstring()> pickDirectory_;
+    std::function<void(CloneRequest)> startClone_;
+    std::function<void()> cancelClone_;
+    CloneUpdate cloneUpdate_;
+    std::wstring cloneTarget_, cloneDirectory_, cloneParent_;
+    xgui::Button githubBrowse_, githubClone_, githubPick_, githubClose_;
+    std::array<xgui::Button*, 4> githubButtons_{&githubPick_, &githubBrowse_, &githubClone_, &githubClose_};
     std::wstring remoteFailureTarget_, remoteFailureReason_;
     std::vector<RemoteConnection> remoteConns_;
     std::vector<std::wstring> githubRecent_;
@@ -407,6 +435,8 @@ private:
         bool gitDecorations = true;
         bool animations = true;
         bool marqueeSelection = true;
+        bool mirrors = true;
+        std::wstring cloneDirectory;
         FileView::DisplaySettings display;
         FileView::ViewMode defaultView = FileView::ViewMode::Details;
     } settings_;

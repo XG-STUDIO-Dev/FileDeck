@@ -18,6 +18,7 @@ bool IsValidFileName(std::wstring_view name);
 
 enum class FileOperationKind {
     Open,
+    OpenRecycleBin,
     Rename,
     Recycle,
     NewFolder,

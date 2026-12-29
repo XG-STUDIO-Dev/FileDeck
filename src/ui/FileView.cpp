@@ -290,12 +290,8 @@ std::wstring PanelTitle(std::string_view id) {
 bool ContainsInsensitive(std::wstring_view text, std::wstring_view query) {
     if (query.empty()) return true;
     if (query.size() > text.size()) return false;
-    for (size_t i = 0; i + query.size() <= text.size(); ++i) {
-        if (CompareStringOrdinal(text.data() + i, static_cast<int>(query.size()),
-                                 query.data(), static_cast<int>(query.size()), TRUE) == CSTR_EQUAL)
-            return true;
-    }
-    return false;
+    return FindStringOrdinal(FIND_FROMSTART, text.data(), static_cast<int>(text.size()),
+                             query.data(), static_cast<int>(query.size()), TRUE) >= 0;
 }
 
 Color GitStatusColor(GitStatus status, bool dark, const Color& fallback) {
@@ -415,6 +411,12 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
             [this] { editTags_(SelectedPaths().front()); }},
         {"file.delete", L"删除", 0xE74D, VK_DELETE,
             [this] { return !selection_.empty() && CanOperate(); }, [this] { ConfirmDelete(); }},
+        {"recycle.open", L"打开回收站", 0xE74D, -1,
+            [this] { return operation_ && current_ && !operationPending_; },
+            [this] {
+                Blur();
+                StartOperation({FileOperationKind::OpenRecycleBin, {}}, L"正在打开回收站…");
+            }},
         {"file.selectAll", L"全选", 0xE8B3, shortcut::Ctrl | 'A',
             [this] { return !focused_ && !Rows().empty(); }, [this] { SelectAll(); }},
         {"folder.new", L"新建文件夹", 0xE710, shortcut::Ctrl | shortcut::Shift | 'N',
@@ -428,6 +430,8 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
             [this] { return current_ != nullptr; }, [this] { EditAddress(); }},
         {"github.open", L"打开 GitHub 仓库", 0xE8B5, -1,
             [this] { return !!githubOpen_; }, [this] { githubOpen_(); }},
+        {"github.clone", L"克隆 GitHub 仓库", 0xE896, -1,
+            [this] { return !!githubClone_; }, [this] { githubClone_(); }},
         {"folder.filter", L"筛选当前文件夹", 0xE71C, shortcut::Ctrl | 'F',
             [this] { return !Previewing(); }, [this] { FocusInput(filter_, true); }},
         {"folder.clearFilter", L"清除筛选", 0xE10C, -1,
@@ -457,6 +461,8 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
             [] { return true; }, [this] { if (changeTheme_) changeTheme_(!dark_); else SetDark(!dark_); }},
         {"app.settings", L"设置", 0xE713, shortcut::Ctrl | VK_OEM_COMMA,
             [] { return true; }, [this] { if (settingsOpen_) settingsOpen_(); }},
+        {"app.about", L"关于 FileDeck", 0xE946, -1,
+            [this] { return !!aboutOpen_; }, [this] { aboutOpen_(); }},
         {"sort.name", L"名称", 0, -1,
             [this] { return current_ && !Previewing(); }, [this] { SetSort(SortColumn::Name); }},
         {"sort.size", L"大小", 0, -1,
@@ -519,17 +525,19 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
     retry_.SetText(L"重试");
     clearFilter_.SetText(L"清除筛选");
     for (auto* button : {&retry_, &clearFilter_}) button->SetVariant("secondary");
-    AddMenu("menu.file", {"folder.address", "github.open", "folder.refresh", "folder.up", "", "file.open",
+    AddMenu("menu.file", {"folder.address", "github.open", "github.clone", "folder.refresh", "folder.up", "", "file.open",
                           "file.copy", "file.cut", "file.paste", "file.undo", "", "folder.new", "file.rename", "file.delete",
-                          "", "pane.copy", "pane.move", "", "favorite.add", "app.close"});
+                          "recycle.open", "", "pane.copy", "pane.move", "", "favorite.add", "app.close"});
     AddMenu("menu.view", {"view.details", "view.list", "view.medium", "view.large", "",
                           "view.split", "pane.focus", "", "folder.filter", "sort.name", "sort.type", "sort.time", "sort.size", "", "view.dark",
                            "", "panel.toolbox", "panel.remote", "panel.github", "panel.git", "panel.git.commits", "panel.tabs", "panel.quick",
                            "panel.favorites", "panel.pc", "panel.network", "panel.terminal", "", "panel.restore"});
     AddMenu("menu.tools", {"folder.refresh", "folder.address", "folder.filter", "", "file.selectAll",
-                           "file.copy", "file.cut", "file.paste", "file.rename", "file.delete", "", "app.settings"});
+                           "file.copy", "file.cut", "file.paste", "file.rename", "file.delete", "", "app.settings", "app.about"});
     AddMenu("menu.window", {"app.close"});
     crumbs_.SetOnItemClick([this](int i) { Navigate(paths_.at(i)); });
+    crumbOverflow_.SetVariant("transparent");
+    crumbOverflow_.SetOnPress([this] { ShowHiddenCrumbs(); });
     address_.SetPlaceholder(L"输入文件夹路径");
     address_.SetOnSubmit([this](const std::wstring&) { SubmitAddress(); });
     filter_.SetPlaceholder(actions_.Get("folder.filter").title);
@@ -637,6 +645,7 @@ bool FileView::ContextMenu(std::optional<Point> point) {
         commands.push_back(&actions_.Get("folder.refresh"));
     } else if (AtGitHub()) {
         if (selection_.size() == 1) commands.push_back(&actions_.Get("file.open"));
+        if (ActionEnabled("github.clone")) commands.push_back(&actions_.Get("github.clone"));
         if (CanTransferToOther()) commands.push_back(&actions_.Get("pane.copy"));
         if (Previewing()) commands.push_back(&actions_.Get("folder.up"));
         commands.push_back(&actions_.Get("folder.refresh"));
@@ -698,7 +707,37 @@ void FileView::Navigate(std::wstring path, int historyTarget) {
     open_(std::move(path));
 }
 
+void FileView::ShowHiddenCrumbs() {
+    if (!crumbs_.Folded() || paths_.empty() || (crumbMenu_ && crumbMenu_->IsOpen())) return;
+    auto menu = std::make_unique<Menu>();
+    menu->AttachTheme(&theme_);
+    menu->SetOwner(&crumbOverflow_);
+    menu->SetAnchor(crumbOverflow_.ScreenBounds());
+    menu->SetPlacement(1);
+    menu->SetGap(4);
+    if (!animations_) menu->SetTiming(0, 0);
+    std::vector<size_t> hidden;
+    size_t visible = 0;
+    for (size_t i = 0; i < paths_.size(); ++i) {
+        if (crumbs_.VisibleIndexAt(visible) == static_cast<int>(i)) {
+            ++visible;
+            continue;
+        }
+        hidden.push_back(i);
+    }
+    // 末项本身超宽时控件也会折叠，菜单仍可查看完整名称。
+    if (hidden.empty()) hidden.push_back(paths_.size() - 1);
+    for (auto i : hidden) menu->AddItem(crumbs_.Items()[i], icons_ ? 0xE8B7 : 0);
+    menu->SetOnPick([this, hidden = std::move(hidden)](size_t i) {
+        if (i < hidden.size() && hidden[i] < paths_.size()) Navigate(paths_[hidden[i]]);
+    });
+    crumbMenu_ = std::move(menu);
+    ClearTooltip();
+    crumbMenu_->Open();
+}
+
 void FileView::Visit(const std::wstring& path) {
+    if (crumbMenu_) crumbMenu_->Close();
     // 等目录快照抵达再移动历史游标，取消的导航不应留下记录。
     if (historyTarget_ >= 0 && history_[historyTarget_] == path) {
         historyIndex_ = historyTarget_;
@@ -855,8 +894,8 @@ void FileView::ClearKeyboardFocus() {
 }
 
 void FileView::FocusNextControl(bool reverse) {
-    std::array<Control*, 19> candidates{
-        &menuBar_, &back_, &forward_, &up_, &refresh_, &address_, &filter_,
+    std::array<Control*, 20> candidates{
+        &menuBar_, &back_, &forward_, &up_, &refresh_, &crumbOverflow_, &address_, &filter_,
         &retry_, &clearFilter_, &emptyAction_,
         &checkAll_, &sortName_, &sortType_, &sortTime_, &sortSize_,
         &viewDetails_, &viewList_, &viewMedium_, &viewLarge_};
@@ -893,6 +932,7 @@ void FileView::UpdateTooltip(Control* target) {
     else if (target == &forward_) text = actions_.Get("folder.forward").title;
     else if (target == &up_) text = actions_.Get("folder.up").title;
     else if (target == &refresh_) text = actions_.Get("folder.refresh").title;
+    else if (target == &crumbOverflow_) text = L"显示折叠的路径";
     else if (target == &retry_) text = actions_.Get("folder.retry").title;
     else if (target == &clearFilter_) text = actions_.Get("folder.clearFilter").title;
     else if (target == &emptyAction_) {
@@ -997,6 +1037,11 @@ void FileView::SubmitAddress() {
     }
     if (text == L"此电脑" || text == kComputerPath) {
         Navigate(kComputerPath);
+        return;
+    }
+    if (text == L"回收站" || CompareStringOrdinal(text.data(), static_cast<int>(text.size()),
+                                              L"shell:RecycleBinFolder", -1, TRUE) == CSTR_EQUAL) {
+        Invoke("recycle.open");
         return;
     }
     std::filesystem::path target(text);
@@ -1215,7 +1260,7 @@ void FileView::StartOperation(FileOperationRequest request, std::wstring status)
 }
 
 void FileView::OperationFinished(const FileOperationResult& result, bool allowDialog) {
-    if (Selecting() && result.request.kind != FileOperationKind::Open &&
+    if (Selecting() && result.request.kind != FileOperationKind::Open && result.request.kind != FileOperationKind::OpenRecycleBin &&
         result.request.kind != FileOperationKind::QueryUndo) CancelPointer();
     operationPending_ = false;
     layoutDirty_ = true;
@@ -1250,6 +1295,7 @@ void FileView::OperationFinished(const FileOperationResult& result, bool allowDi
         operationStatus_ = L"已请求系统撤销";
         refresh();
         return;
+    case FileOperationKind::OpenRecycleBin:
     case FileOperationKind::Open: operationStatus_.clear(); return;
     case FileOperationKind::Rename: operationStatus_ = L"已重命名"; break;
     case FileOperationKind::Recycle:
@@ -1653,17 +1699,14 @@ void FileView::SetWorkbenchActions(std::function<void(Menu&)> operations, std::f
     settingsOpen_ = std::move(openSettings);
 }
 
-void FileView::SetGitStatus(std::wstring root, GitStatusMap statuses) {
-    gitRoot_ = NormalizeGitPath(std::move(root));
+void FileView::SetGitStatus(std::shared_ptr<const GitStatusMap> statuses) {
     gitStatuses_ = std::move(statuses);
     layoutDirty_ = true;
 }
 
 GitStatus FileView::GitStatusForPath(const std::wstring& path) const {
-    if (!gitDecorations_ || gitRoot_.empty() || path.empty()) return GitStatus::None;
-    const auto key = NormalizeGitPath(path);
-    if (key != gitRoot_ && !key.starts_with(gitRoot_ + L"\\")) return GitStatus::None;
-    return GitStatusAt(gitStatuses_, path);
+    if (!gitDecorations_ || !gitStatuses_ || path.empty()) return GitStatus::None;
+    return GitStatusAt(*gitStatuses_, path);
 }
 
 void FileView::SetToolbarVisible(bool visible) {
@@ -1796,6 +1839,9 @@ void FileView::Layout(Renderer& renderer) {
         }
     }
     arrange(crumbs_, path);
+    // BreadcrumbBar 未公开省略号矩形：保留首项时跳过其后 16 DIP 的分隔符。
+    const float dotsX = crumbs_.VisibleIndexAt(0) == 0 ? crumbs_.VisibleRectAt(0).R() + 16 : path.x;
+    arrange(crumbOverflow_, crumbs_.Folded() ? Rect{dotsX, path.y + 2, 22, 28}.Intersect(path) : Rect{});
     arrange(address_, crumbs_.Bounds().Inflate(Insets(6, 0, 6, 0)));
     arrange(filter_, filterWidth ? Rect{client.x + filterX, navY + 6, filterWidth, 32} : address_.Bounds());
     constexpr float modeWidth = 32.f;
@@ -1884,6 +1930,7 @@ bool FileView::IsVisible(const Control* control) const {
         if (control == &filter_) return focused_ == &filter_;
         if (control == &crumbs_ && focused_ == &filter_) return false;
     }
+    if (control == &crumbOverflow_) return IsVisible(&crumbs_) && !crumbOverflow_.Bounds().Empty();
     if (control == &address_) return focused_ == &address_;
     if (control == &crumbs_) return focused_ != &address_;
     if (control == &retry_) return current_ && current_->complete && current_->error;
@@ -2062,7 +2109,7 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl, Rect dirty) {
         checkbox.Arrange(check);
         checkbox.Paint(renderer, dl, checkbox.Style());
         const auto& row = *Rows()[i];
-        const GitStatus git = current_ && !computer && !AtRemote()
+        const GitStatus git = gitDecorations_ && gitStatuses_ && !gitStatuses_->empty() && !computer && !AtRemote()
             ? GitStatusForPath((std::filesystem::path(current_->path) / row.name).wstring())
             : GitStatus::None;
         const Color nameColor = GitStatusColor(git, dark_, primary);
@@ -2457,6 +2504,7 @@ Control* FileView::Hit(Point p) {
     if (IsVisible(&checkAll_) && checkAll_.Bounds().Inflate(kCheckHitPad).Contains(p))
         return checkAll_.AcceptsPointer() ? &checkAll_ : nullptr;
     if (current_ && IsVisible(&crumbs_) && address_.Bounds().Contains(p)) {
+        if (crumbOverflow_.Bounds().Contains(p)) return &crumbOverflow_;
         for (size_t i = 0; i < crumbs_.VisibleCount(); ++i) {
             if (crumbs_.VisibleIndexAt(i) + 1 < static_cast<int>(paths_.size()) &&
                 crumbs_.VisibleRectAt(i).Contains(p)) return &crumbs_;
@@ -2589,6 +2637,7 @@ void FileView::CancelPointer() {
 }
 
 void FileView::Blur() {
+    if (crumbMenu_) crumbMenu_->Close();
     ClearTooltip();
     ClearKeyboardFocus();
     if (Selecting()) CancelPointer();

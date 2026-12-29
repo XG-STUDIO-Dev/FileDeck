@@ -23,5 +23,7 @@ std::wstring GitHubJoin(std::wstring_view base, std::wstring_view name);
 std::wstring GitHubLeaf(std::wstring_view value);
 std::vector<std::wstring> GitHubPathParts(std::wstring_view value);
 bool IsGitHubPath(std::wstring_view value);
+std::wstring DefaultCloneDirectory();
+std::wstring CloneRepositoryName(std::wstring_view input);
 
 } // namespace filedeck

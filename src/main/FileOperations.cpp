@@ -162,6 +162,20 @@ HRESULT ShellOperation(HWND owner, FileOperationResult& result) {
 
 HRESULT Execute(HWND owner, FileOperationResult& result) {
     auto& request = result.request;
+    if (request.kind == FileOperationKind::OpenRecycleBin) {
+        PIDLIST_ABSOLUTE bin = nullptr;
+        const auto hr = SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &bin);
+        if (FAILED(hr)) return hr;
+        SHELLEXECUTEINFOW info{};
+        info.cbSize = sizeof(info);
+        info.hwnd = owner;
+        info.fMask = SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+        info.lpIDList = bin;
+        info.nShow = SW_SHOWNORMAL;
+        const auto opened = ShellExecuteExW(&info) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+        CoTaskMemFree(bin);
+        return opened;
+    }
     if (request.directory.empty()) return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
     if (request.kind == FileOperationKind::QueryUndo || request.kind == FileOperationKind::Undo) {
         const bool invoke = request.kind == FileOperationKind::Undo;

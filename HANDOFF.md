@@ -7,12 +7,19 @@
 ## 从哪里继续
 
 1. 先看 `git status --short --branch`、`git diff --cached` 和 `git diff`。交接时有两处既存改动：`src/ui/TerminalPanel.cpp` **已暂存**，`SeedOffscreenTest` 停止 PowerShell 后清空残余输出；`tests/Integration.cpp` **未暂存**，包含 `SampleDrives`、`CheckDriveLines` 和驱动器离屏回归。两处均未纳入 GitHub 提交，后续提交请保留各自的暂存状态。
-2. 当前 Release x64 安装目录为 `.build/package`。主程序、sidecar 和 8 个 VC 运行库共 10 个文件的 SHA-256 均与 `.build/Release` 中对应文件一致。
+2. 当前 Release x64 安装目录为 `.build/package`。包含主程序、sidecar、8 个 VC 运行库和 `licenses/libgit2/COPYING`。首次配置需下载固定版本的 libgit2，离线构建方法见[一键克隆](PLAN.md#一键克隆)。
 3. [本地文件操作](PLAN.md#本地文件操作)已支持系统撤销确认和部分成功反馈。原生冲突对话框与实际撤销仍需专项验收，勿用自动化触发用户会话的真实撤销命令。
-4. 维护者已完成回归和压力测试，确认 DPI 显示正常。后续按[性能记录](PLAN.md#12-性能记录与优化)定位瓶颈、优化并复测。
+4. [性能记录](PLAN.md#12-性能记录与优化)包括 10 万文件目录的新旧版离屏对比。后续可继续测窗口启动和实际滚动帧率。
 5. [GitHub 公开仓库](PLAN.md#github-仓库浏览与下载)待做分支和 Tag 切换、仓库收藏、文件夹递归下载。私有仓库不在计划内。[SFTP](PLAN.md#sftp-远程文件) 待做上传下载与文件管理、SSH 主机指纹校验、传输进度与任务管理。
 
 ## 最近改动与代码入口
+
+### 设置、导航和 GitHub 克隆
+
+- `Workbench::LayoutSettings` 和 `PaintSettings` 共用各页的行边界。“常规”显示三种主题预览；“文件浏览”集中管理选择行为和文件显示；“GitHub”保存 `cloneDirectory` 与 `cloneMirrors`；`app.about` 直接进入关于页。
+- `recycle.open` 从文件菜单、右栏快速访问、命令面板和地址栏进入，交给 `FileOperationQueue` 的 STA 线程打开 Windows 回收站。`FileView::ShowHiddenCrumbs` 按 UI Pro 的实际可见项构造路径菜单，选择时使用原始路径。
+- `Main.cpp` 注入目录选择器和 `CloneTask`。`src/main/GitHubClone.cpp` 负责并行读取 Git 引用、排序回退、取消、临时目录清理和检出，UI 通过 `cloneReady` 取最新进度。关于第三方镜像、默认分支和离线构建见[一键克隆](PLAN.md#一键克隆)。关闭镜像后只请求 GitHub。SFTP 仍未校验主机指纹。
+- `LocalDirectory` 从第一个有效目录项开始计时。待取快照已有 64 项时，等 UI 取走再复制部分索引；完整列表移动发布，收到监听事件再复制更新。文件标签共享只读 Git 状态表。`Workbench::Layout` 复用尺寸和缩放不变的布局，局部重绘避开无关的终端区域。
 
 ### 本地传输与系统撤销
 
@@ -22,7 +29,7 @@
 
 ### GitHub 公开仓库
 
-- `github.open` 动作可从左栏 GitHub、文件菜单和命令面板调用。只有打开框将 `owner/repo` 识别为仓库简写，地址栏使用完整 GitHub 链接。`src/main/GitHubPath.cpp` 和 `src/sidecar/github.go` 对引用和文件名按路径段做 UTF-8 编解码。
+- `github.open` 和 `github.clone` 可从左栏 GitHub、文件菜单和命令面板调用。打开与克隆对话框接受 `owner/repo` 简写，地址栏使用完整 GitHub 链接。`src/main/GitHubPath.cpp` 和 `src/sidecar/github.go` 对引用和文件名按路径段做 UTF-8 编解码。
 - `RemoteClient` 在后台通过同一条管道发送 SFTP 与 GitHub 请求。每栏独立跟踪票据，导航会取消旧请求。`githubList` 解析引用后固定提交；Contents API 的目录按批回传，对文件则在 `Listing::preview` 中提供内容或说明。超过 1 MiB 的文件先取元数据，再从 raw 响应中读取预览所需的前缀。
 - `FileView::LayoutPreview` 按可用宽度计算折行位置，`DrawPreview` 只渲染可见文本行。双栏下载复用 `pane.copy`，`FinishGitHubDownload` 匹配请求票据，目标已存在时拒绝覆盖。
 - `ui.github` 和 `remote.sidecar` 使用离屏数据或模拟 HTTP。联网验收单独运行 `.build/Release/FileDeckTests.exe github-live`，读取 `octocat/Hello-World` 并比对 README 的预览和下载内容，不在常规 CTest 中消耗匿名配额。
@@ -139,6 +146,12 @@
 
 ## 验证记录
 
+2026-12-29，GitHub 克隆、设置、导航和性能：
+
+- Release x64 构建及安装通过，完整回归 32/32 通过。工作区包含既有的终端、驱动器及确认框测试改动。`ui.settings` 也覆盖 200% 缩放下从命令面板进入关于页和恢复默认克隆目录。系统回收站和文件夹选择器仅验证调用入口及回执，未弹出真实窗口。
+- `FileDeckCloneTests.exe live` 通过 `gh-proxy.org` 克隆 `octocat/Hello-World`、检查 README 并清理临时目录。GitHub 直连和 `ghfast.top` 本次不可用，未与官方核对 HEAD。`core.clone` 用本地仓库验证匹配、跳过不同提交和传输失败后回退。
+- `FileDeckBench` 新增 10 万文件筛选耗时。对比数据与计时范围见 [PLAN.md](PLAN.md#12-性能记录与优化)。
+
 2026-12-29，本地传输与系统撤销：
 
 - Release x64 构建成功，已安装到 `.build/package`，10 个文件均通过 SHA-256 对比。回归包含工作区既有的终端和驱动器测试改动。
@@ -175,8 +188,8 @@ cmake --install .build --config Release --prefix .build/package
 | `core.local` | 临时目录枚举与监听、本地快照排序标记、真实驱动器枚举、切回本地目录 |
 | `ui.filedrag` | Windows Shell 文件数据和文件夹拖放目标、隐藏窗口注册、临时文件多选复制与移动、拒绝递归与只读目标 |
 | `ui.panes` | 同路径双栏、独立导航、分隔条、跨栏操作、重排后回执、关闭和布局恢复 |
-| `ui.settings`、`ui.animations` | 最小窗口设置布局、显示选项持久化、真实文件名保留、动画开关与键盘操作 |
-| `ui.navigation` | 模拟卷信息、面包屑点击、前进后退、根目录返回、按卷标筛选、操作禁用、宽度 252 和 420 下的首项点击 |
+| `ui.settings`、`ui.animations` | 最小窗口设置布局、关于页、克隆目录与镜像偏好持久化、真实文件名保留、动画开关与键盘操作 |
+| `ui.navigation` | 模拟卷信息、面包屑点击、前进后退、根目录返回、按卷标筛选、操作禁用、折叠菜单的鼠标和键盘操作以及 UNC、SFTP、GitHub 跳转 |
 | `ui.locations` | 100%、125%、150%、200% 下模拟未就绪设备、移除后刷新、错误重试、SFTP 根导航、只读徽章和操作限制 |
 | `ui.icons` | 同后缀复用、按路径取图、失败缓存、四种视图的 Shell 位图及远程条目 |
 | `ui.checkboxes` | 四种视图在 100%、125%、150%、200% 下逐项勾选、批量复制目标、表头三态、筛选和排序、取消点击与目录变更 |
@@ -191,13 +204,15 @@ cmake --install .build --config Release --prefix .build/package
 | `core.transfers`、`core.fileclipboard` | 临时目录同名复制与移动、混合成功和失败、拒绝递归、查询系统撤销和拒绝不匹配的确认；隔离窗口站验证剪贴板的复制、剪切标记 |
 | `ui.transfers` | 离屏检查部分完成、取消、选区恢复、`Ctrl+Z` 确认和取消、失焦后的迟到响应，生成 `undo-confirm.png` |
 | `core.remote` | sidecar 握手、连接失败事件，以及远程面板重新连接入口 |
-| `ui.github` | 打开仓库、文件链接、路径编码、只读文本预览、超长单行、空文件、二进制提示、历史、窄栏与双栏下载回执 |
+| `core.clone` | 仓库名与链接解析、直连、镜像回退、提交不一致、取消清理、恢复 origin、拒绝覆盖同名目标 |
+| `ui.github` | 打开仓库、临时克隆目录、进度、取消与后台结果、文件链接、路径编码、只读文本预览、超长单行、空文件、二进制提示、历史、窄栏与双栏下载回执 |
 
 **字体复核**：构建后运行 `ctest --test-dir .build -C Release -R '^ui\.' --output-on-failure`。修改前先另存要比较的截图，重跑会覆盖同名文件。本机 `.build/weight-review.png` 和 `.build/tab-font-review.png` 分别是两轮手工拼接的对比图（左旧右新），未纳入版本控制。
 
 以下离屏预览位于 `.build/`，由相应测试生成：
 
-- GitHub：`github-dialog.png`、`github-preview.png`、`github-preview-split.png`、`github-preview-binary.png`。
+- GitHub：`github-dialog.png`、`github-cloning.png`、`github-clone-result.png`、`github-preview.png`、`github-preview-split.png`、`github-preview-binary.png`。
+- 设置与导航：`settings-github.png`、`about.png`、`breadcrumb-overflow.png`。
 - 空文件夹：`empty-folder.png`、`empty-folder-dark-125.png`、`empty-folder-narrow-150.png`、`split-empty.png`。
 - 逐项勾选：`checkboxes.png`（同时勾选文件夹和文件，表头半选）、`view-medium.png`（深色图标视图）。
 - 表头与文件行：`details-scrolled.png`（首行滚出一半）、`details-wide.png`（100%）、`details-compact-125.png`（125%）、`details-dark-150.png`（150%）。窄栏截图中可对比同名 `.pdf` 和 `.json` 的扩展名。
@@ -216,7 +231,7 @@ cmake --build .build --config Release --target FileDeckBench --parallel 2
 ## 未验证项与已知限制
 
 - **安装包**：含主程序、`filedeck-sidecar.exe` 和 app-local VC 运行库；全新环境启动和完整手动流程仍未验证。
-- **兼容性与性能**：Windows Server 2025 上的 Mica、DirectComposition 和字体回落仍待专项验证。维护者反馈的性能数据未独立复测。内存数据仅覆盖空载状态，10 万文件目录下的内存占用未验证。
+- **兼容性与性能**：Windows Server 2025 上的 Mica、DirectComposition 和字体回落仍待专项验证。已测 10 万文件目录的离屏工作集，实际窗口启动和空载内存仍需独立验证。
 - **磁盘与文件操作**：空读卡器、无介质光驱和断开的映射盘已用模拟数据覆盖，真实设备仍待验证。尚未验证与可见资源管理器窗口互拖、Windows 原生冲突对话框的替换和跳过，以及执行真实系统撤销后的文件变化。
 - **SFTP**：首版只读。`src/sidecar/server.go` 使用 `ssh.InsecureIgnoreHostKey()`，尚未校验服务器主机指纹，存在连接到冒充服务器的风险。
 - **间歇性测试失败**：`core.shellmenu` 的 `dynamic shell submenu` 曾多次在首次展开时返回空列表，改为同步填充后仍需关注冷启动表现。历史日志保留在 `.build/regression-shellmenu.log` 和 `.build/regression-random.log`。早前 `core.remote` 的 `remote sidecar ready` 也曾偶发失败。

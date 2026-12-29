@@ -18,7 +18,8 @@ using Clock = std::chrono::steady_clock;
 
 bool Before(const Row& a, const Row& b) {
     if (a->directory != b->directory) return a->directory;
-    const int order = CompareStringOrdinal(a->name.c_str(), -1, b->name.c_str(), -1, TRUE);
+    const int order = CompareStringOrdinal(a->name.data(), static_cast<int>(a->name.size()),
+                                           b->name.data(), static_cast<int>(b->name.size()), TRUE);
     return order == CSTR_EQUAL ? a->name < b->name : order == CSTR_LESS_THAN;
 }
 
@@ -89,9 +90,7 @@ Snapshot LocalDirectory::Take() {
     return std::exchange(pending_, nullptr);
 }
 
-void LocalDirectory::Publish(const Listing& list, uint64_t generation) {
-    if (generation != generation_) return;
-    auto snapshot = std::make_shared<const Listing>(list);
+void LocalDirectory::Publish(Snapshot snapshot, uint64_t generation) {
     bool notify;
     {
         std::lock_guard lock(mutex_);
@@ -160,7 +159,7 @@ void LocalDirectory::BrowseComputer(uint64_t generation) {
         list.rows.push_back(std::make_shared<Entry>(root, total, true, 0, FILE_ATTRIBUTE_DIRECTORY));
     }
     list.complete = true;
-    Publish(list, generation);
+    Publish(std::make_shared<Listing>(std::move(list)), generation);
 }
 
 void LocalDirectory::Browse(const std::wstring& path, uint64_t generation) {
@@ -184,18 +183,27 @@ void LocalDirectory::Browse(const std::wstring& path, uint64_t generation) {
             if (error != ERROR_FILE_NOT_FOUND || !xgfs::IsDir(path)) list.error = error;
         } else {
             // Core 的 ListDir 只支持整批返回；这里需要逐项取消和分批展示。
-            auto next = Clock::now() + 16ms;
+            Clock::time_point next;
             do {
                 if (generation != generation_) break;
                 const std::wstring_view name = data.cFileName;
                 if (name == L"." || name == L"..") continue;
                 list.rows.push_back(MakeRow(data));
-                if (Clock::now() >= next) {
-                    SortBatch(list, sorted);
-                    sorted = list.rows.size();
-                    Publish(list, generation);
-                    next = Clock::now() + 16ms;
+                // 系统读取前两个特殊目录项的时间不计入首批，避免只提交一个文件。
+                if (list.rows.size() == 1) next = Clock::now() + 16ms;
+                if (Clock::now() < next) continue;
+                {
+                    // 首批可能仅有一项，允许补足一屏；其后等 UI 取走再复制索引。
+                    std::lock_guard lock(mutex_);
+                    if (pending_ && pending_->rows.size() >= 64) {
+                        next = Clock::now() + 16ms;
+                        continue;
+                    }
                 }
+                SortBatch(list, sorted);
+                sorted = list.rows.size();
+                Publish(std::make_shared<const Listing>(list), generation);
+                next = Clock::now() + 16ms;
             } while (FindNextFileW(find, &data));
             const DWORD error = GetLastError();
             FindClose(find);
@@ -205,15 +213,18 @@ void LocalDirectory::Browse(const std::wstring& path, uint64_t generation) {
         SortBatch(list, sorted);
         list.complete = true;
         if (list.error) list.watching = false;
-        Publish(list, generation);
-        if (!list.watching) return;
+        // 完整快照直接交给 UI，监听线程只在下次有变化时复制索引。
+        Snapshot latest = std::make_shared<Listing>(std::move(list));
+        Publish(latest, generation);
+        if (!latest->watching) return;
 
         while (generation == generation_) {
             // 仅在队列或系统缓冲溢出时重新建立目录快照。
             if (watcher.Dropped() || watcher.Overflows()) break;
             if (!watcher.Running()) {
-                list.watching = false;
-                Publish(list, generation);
+                auto stopped = std::make_shared<Listing>(*latest);
+                stopped->watching = false;
+                Publish(std::move(stopped), generation);
                 return;
             }
             xgwatch::Event event;
@@ -225,8 +236,10 @@ void LocalDirectory::Browse(const std::wstring& path, uint64_t generation) {
                 if (!event.oldPath.empty()) changed.insert(xgfs::FileName(event.oldPath));
             } while (generation == generation_ && Clock::now() < deadline && watcher.Poll(event, 12));
             if (generation != generation_) return;
-            ApplyChanges(list, changed);
-            Publish(list, generation);
+            auto updated = std::make_shared<Listing>(*latest);
+            ApplyChanges(*updated, changed);
+            latest = std::move(updated);
+            Publish(latest, generation);
         }
     }
 }

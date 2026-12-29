@@ -6,6 +6,7 @@
 #include <xgui/packs/Fluent2.h>
 #include <xgui/Popup.h>
 #include <xgfs/xgfs.h>
+#include <git2/version.h>
 
 #include <windows.h>
 #include <knownfolders.h>
@@ -55,6 +56,7 @@ constexpr int kPaletteRows = 7;
 constexpr size_t kMaxFavorites = 12;
 constexpr int kFontSizes[]{12, 14, 16, 18};
 constexpr const char* kViewCommands[]{"view.details", "view.list", "view.medium", "view.large"};
+constexpr const wchar_t* kSettingsPages[]{L"常规", L"文件浏览", L"GitHub", L"关于"};
 
 std::wstring LeafName(const std::wstring& path) {
     const std::filesystem::path p(path);
@@ -348,6 +350,7 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
     controls_ = {&paletteButton_, &moreButton_, &restorePanelsButton_, &btnNew_, &btnRefresh_, &btnRename_,
                  &btnDelete_, &btnSplit_, &paletteInput_, &remoteTarget_, &remotePassword_};
     controls_.insert(controls_.end(), settingsControls_.begin(), settingsControls_.end());
+    controls_.insert(controls_.end(), githubButtons_.begin(), githubButtons_.end());
     topButtons_ = {&paletteButton_, &moreButton_, &btnNew_, &btnRefresh_, &btnRename_, &btnDelete_, &btnSplit_};
     for (auto* control : controls_) control->AttachTheme(&theme_);
     for (auto* scroll : {&leftScroll_, &rightScroll_}) {
@@ -401,16 +404,34 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
     remotePassword_.SetPlaceholder(L"密码");
     remotePassword_.SetPassword(true);
     remoteTarget_.SetOnChange([this](const std::wstring&) { remoteError_.clear(); });
+    githubBrowse_.SetText(L"浏览仓库");
+    githubBrowse_.SetOnPress([this] { SubmitRemoteDialog(); });
+    githubPick_.SetText(L"选择目录…");
+    githubPick_.SetOnPress([this] { PickCloneFolder(false); });
+    githubClone_.SetOnPress([this] { StartClone(); });
+    githubClose_.SetVariant("subtle");
+    githubClose_.SetOnPress([this] { CloseRemoteDialog(); });
     remotePassword_.SetOnChange([this](const std::wstring&) { remoteError_.clear(); });
-    settingsSystem_.SetText(L"跟随系统");
-    settingsLight_.SetText(L"浅色");
-    settingsDark_.SetText(L"深色");
     settingsClose_.SetText(L"←  返回工作台");
-    settingsAnimations_.SetLabel(L"启用界面动画");
-    settingsGit_.SetLabel(L"在文件列表和导航中显示 Git 状态颜色");
-    settingsMarquee_.SetLabel(L"拖动时优先框选");
-    settingsHidden_.SetLabel(L"显示隐藏文件");
-    settingsExtensions_.SetLabel(L"显示文件扩展名");
+    for (size_t i = 0; i < settingsNav_.size(); ++i) {
+        auto& button = settingsNav_[i];
+        button.SetVariant("transparent");
+        button.SetOnPress([this, i] { SelectSettingsPage(static_cast<SettingsPage>(i)); });
+    }
+    settingsPick_.SetText(L"更改目录…");
+    settingsPick_.SetOnPress([this] { PickCloneFolder(true); });
+    settingsReset_.SetText(L"恢复默认");
+    settingsReset_.SetOnPress([this] {
+        settings_.cloneDirectory.clear();
+        SaveSettings();
+        layoutDirty_ = true;
+    });
+    settingsMirrors_.SetOnChange([this](bool on) {
+        settings_.mirrors = on;
+        if (!settings_.animations) settingsMirrors_.Tick(kFinishMotionSeconds);
+        SaveSettings();
+        layoutDirty_ = true;
+    });
     settingsHidden_.SetOnChange([this](bool enabled) {
         settings_.display.showHidden = enabled;
         ApplyDisplaySettings();
@@ -499,7 +520,7 @@ void Workbench::SetThemePreference(ThemePreference preference) {
 void Workbench::SetGitDecorations(bool enabled) {
     if (settings_.gitDecorations == enabled) return;
     settings_.gitDecorations = enabled;
-    settingsGit_.SetChecked(enabled);
+    settingsGit_.SetOn(enabled);
     if (!settings_.animations) settingsGit_.Tick(kFinishMotionSeconds);
     SaveSettings();
     for (auto& tab : fileTabs_) tab->view->SetGitDecorations(enabled);
@@ -509,7 +530,8 @@ void Workbench::SetGitDecorations(bool enabled) {
 void Workbench::SetMarqueeSelection(bool enabled) {
     if (settings_.marqueeSelection == enabled) return;
     settings_.marqueeSelection = enabled;
-    settingsMarquee_.SetChecked(enabled);
+    settingsMarquee_.SetOn(enabled);
+    if (!settings_.animations) settingsMarquee_.Tick(kFinishMotionSeconds);
     for (auto& tab : fileTabs_) tab->view->SetMarqueeSelection(enabled);
     SaveSettings();
     layoutDirty_ = true;
@@ -534,20 +556,19 @@ void Workbench::ApplyAnimations() {
         panelHover_.Finish();
         for (auto* indicator : {&fileIndicator_, &termIndicator_})
             indicator->center.Jump(indicator->center.Target());
-        for (auto* box : {&settingsAnimations_, &settingsGit_, &settingsMarquee_, &settingsHidden_, &settingsExtensions_})
+        for (auto* box : {&settingsAnimations_, &settingsGit_, &settingsMarquee_, &settingsHidden_, &settingsExtensions_, &settingsMirrors_})
             box->Tick(kFinishMotionSeconds);
     }
 }
 
 void Workbench::UpdateSettingsControls() {
-    settingsSystem_.SetVariant(settings_.theme == ThemePreference::System ? "primary" : "secondary");
-    settingsLight_.SetVariant(settings_.theme == ThemePreference::Light ? "primary" : "secondary");
-    settingsDark_.SetVariant(settings_.theme == ThemePreference::Dark ? "primary" : "secondary");
-    settingsAnimations_.SetChecked(settings_.animations);
-    settingsGit_.SetChecked(settings_.gitDecorations);
-    settingsMarquee_.SetChecked(settings_.marqueeSelection);
-    settingsHidden_.SetChecked(settings_.display.showHidden);
-    settingsExtensions_.SetChecked(settings_.display.showExtensions);
+    for (auto* button : {&settingsSystem_, &settingsLight_, &settingsDark_}) button->SetVariant("transparent");
+    settingsAnimations_.SetOn(settings_.animations);
+    settingsGit_.SetOn(settings_.gitDecorations);
+    settingsMarquee_.SetOn(settings_.marqueeSelection);
+    settingsHidden_.SetOn(settings_.display.showHidden);
+    settingsExtensions_.SetOn(settings_.display.showExtensions);
+    settingsMirrors_.SetOn(settings_.mirrors);
     for (int i = 0; i < 4; ++i) {
         settingsSizes_[i].SetVariant(settings_.display.fontSize == kFontSizes[i] ? "primary" : "secondary");
         settingsViews_[i].SetVariant(static_cast<int>(settings_.defaultView) == i ? "primary" : "secondary");
@@ -581,6 +602,7 @@ std::unique_ptr<Workbench::FileTab> Workbench::MakeFileTab(const std::wstring& p
                                    [this](bool dark) { SetThemePreference(dark ? ThemePreference::Dark : ThemePreference::Light); },
                                    [this] { OpenSettings(); });
     tab->view->SetGitDecorations(settings_.gitDecorations);
+    tab->view->SetGitStatus(git_.statuses);
     tab->view->SetAnimations(settings_.animations);
     tab->view->SetMarqueeSelection(settings_.marqueeSelection);
     tab->view->SetDisplaySettings(settings_.display);
@@ -592,6 +614,11 @@ std::unique_ptr<Workbench::FileTab> Workbench::MakeFileTab(const std::wstring& p
     tab->view->SetPanelRestoreHook([this] { RestorePanels(); });
     tab->view->SetFavoriteHook([this] { return AddFavoriteCurrent(); });
     tab->view->SetTagHook([this](std::wstring path) { EditTags(std::move(path)); });
+    tab->view->SetAboutHook([this] { OpenSettings(SettingsPage::About); });
+    tab->view->SetCloneHook([this] {
+        if (cloning_) ShowCloneStatus();
+        else OpenRemoteDialog(IsGitHubPath(lastPath_) ? CloneRepositoryName(lastPath_) : L"", RemoteProvider::Clone);
+    });
     tab->view->SetGitHubHooks([this] { OpenRemoteDialog({}, RemoteProvider::GitHub); }, githubDownload_);
     if (shellMenuSend_) tab->view->SetShellMenu(shellMenuSend_);
     if (!viewFrame_.Empty()) tab->view->SetFrame(viewFrame_, topRect_);
@@ -941,6 +968,7 @@ void Workbench::QueryGit(const std::wstring& path, uint64_t generation) {
         const auto revLines = SplitLines(rev.text);
         if (rev.code == 0 && revLines.size() >= 2 && Trim(revLines[1]) == L"true") {
             info.root = Trim(revLines[0]);
+            auto statuses = std::make_shared<GitStatusMap>();
             const auto rootKey = NormalizeGitPath(info.root);
             // 默认 status 会创建 .git/index.lock，根目录监听可能因此反复触发下一轮查询。
             const auto status = RunGit(path, L"--no-optional-locks -c core.quotepath=false status --porcelain=v1 -b --untracked-files=all");
@@ -966,7 +994,7 @@ void Workbench::QueryGit(const std::wstring& path, uint64_t generation) {
                 for (;;) {
                     const auto key = NormalizeGitPath(parent.wstring());
                     if (key.empty()) break;
-                    auto& value = info.statuses[key];
+                    auto& value = (*statuses)[key];
                     value = MergeGitStatus(value, statusKind);
                     if (key == rootKey) break;
                     const auto next = parent.parent_path();
@@ -977,6 +1005,7 @@ void Workbench::QueryGit(const std::wstring& path, uint64_t generation) {
                 if (info.changes.size() < 8)
                     info.changes.emplace_back(std::move(code), std::move(displayPath));
             }
+            info.statuses = std::move(statuses);
             const auto log = RunGit(path, L"log -5 --pretty=format:\"%h %s\"");
             info.commits = SplitLines(log.text);
         }
@@ -1002,15 +1031,12 @@ void Workbench::SyncGit() {
 
 void Workbench::ApplyGitToViews() {
     for (auto& tab : fileTabs_)
-        tab->view->SetGitStatus(git_.root, git_.statuses);
+        tab->view->SetGitStatus(git_.statuses);
 }
 
 GitStatus Workbench::GitStatusForPath(const std::wstring& path) const {
-    if (!settings_.gitDecorations || git_.root.empty()) return GitStatus::None;
-    const auto key = NormalizeGitPath(path);
-    const auto root = NormalizeGitPath(git_.root);
-    if (key != root && !key.starts_with(root + L"\\")) return GitStatus::None;
-    return GitStatusAt(git_.statuses, path);
+    if (!settings_.gitDecorations || !git_.statuses || git_.statuses->empty()) return GitStatus::None;
+    return GitStatusAt(*git_.statuses, path);
 }
 
 void Workbench::LoadSettings() {
@@ -1038,6 +1064,15 @@ void Workbench::LoadSettings() {
     };
     settings_.gitDecorations = readBool(L"\"gitDecorations\"", settings_.gitDecorations);
     settings_.animations = readBool(L"\"animations\"", settings_.animations);
+    settings_.mirrors = readBool(L"\"cloneMirrors\"", true);
+    if (const auto pos = text.find(L"\"cloneDirectory\""); pos != text.npos) {
+        const auto first = text.find(L'"', text.find(L':', pos));
+        const auto last = text.find(L'"', first == text.npos ? first : first + 1);
+        if (last != text.npos) {
+            auto path = std::filesystem::path(text.substr(first + 1, last - first - 1));
+            if (path.is_absolute()) settings_.cloneDirectory = path.make_preferred().wstring();
+        }
+    }
     settings_.marqueeSelection = readBool(L"\"marqueeSelection\"", settings_.marqueeSelection);
     settings_.display.showHidden = readBool(L"\"showHidden\"", settings_.display.showHidden);
     settings_.display.showExtensions = readBool(L"\"showExtensions\"", settings_.display.showExtensions);
@@ -1060,12 +1095,16 @@ void Workbench::SaveSettings() const {
     std::filesystem::create_directories(std::filesystem::path(settingsPath_).parent_path(), error);
     const wchar_t* theme = settings_.theme == ThemePreference::Light ? L"light" :
                            settings_.theme == ThemePreference::Dark ? L"dark" : L"system";
+    auto directory = settings_.cloneDirectory;
+    std::replace(directory.begin(), directory.end(), L'\\', L'/');
     const std::wstring text = L"{\n  \"theme\": \"" + std::wstring(theme) +
                               L"\",\n  \"animations\": " + (settings_.animations ? L"true" : L"false") +
                               L",\n  \"marqueeSelection\": " + (settings_.marqueeSelection ? L"true" : L"false") +
                               L",\n  \"showHidden\": " + (settings_.display.showHidden ? L"true" : L"false") +
                               L",\n  \"showExtensions\": " + (settings_.display.showExtensions ? L"true" : L"false") +
                               L",\n  \"fontSize\": " + std::to_wstring(settings_.display.fontSize) +
+                              L",\n  \"cloneDirectory\": \"" + directory + L"\"" +
+                              L",\n  \"cloneMirrors\": " + (settings_.mirrors ? L"true" : L"false") +
                               L",\n  \"defaultView\": " + std::to_wstring(static_cast<int>(settings_.defaultView)) +
                               L",\n  \"gitDecorations\": " +
                               (settings_.gitDecorations ? L"true" : L"false") + L"\n}\n";
@@ -1268,7 +1307,7 @@ void Workbench::FillOpMenu(Menu& menu) {
     if (!settings_.animations) menu.SetTiming(0, 0);
     static const char* const ids[] = {"file.open", "file.copy", "file.cut", "file.paste", "file.undo", "", "file.rename",
                                       "file.delete", "", "folder.new", "folder.refresh", "folder.up", "folder.address",
-                                      "folder.filter", "favorite.add", "", "app.settings", "file.selectAll",
+                                      "folder.filter", "favorite.add", "recycle.open", "", "app.settings", "app.about", "file.selectAll",
                                       "", "view.split", "pane.focus", "pane.copy", "pane.move"};
     menu.SetCheckGlyph(iconFamily_.empty() ? 0 : 0xE73E);
     std::vector<std::string> picks;
@@ -1343,6 +1382,8 @@ void Workbench::FillMoreMenu(Menu& menu) {
     menu.AddSeparator();
     picks.emplace_back();
     addAction("favorite.add");
+    addAction("recycle.open");
+    addAction("github.clone");
     menu.AddItem(L"恢复所有面板");
     picks.push_back([this] { RestorePanels(); });
     menu.AddSeparator();
@@ -1366,8 +1407,8 @@ void Workbench::FillMoreMenu(Menu& menu) {
     picks.push_back([this] { NewFileTab(); });
     const size_t newTerm = menu.AddItem(L"新建终端标签页", ShortcutLabel(shortcut::Ctrl | shortcut::Shift | 'T'));
     picks.push_back([this] { NewTerminalTab(); });
-    menu.AddItem(L"设置", ShortcutLabel(shortcut::Ctrl | VK_OEM_COMMA));
-    picks.push_back([this] { OpenSettings(); });
+    addAction("app.settings");
+    addAction("app.about");
     (void)palette;
     (void)newFile;
     (void)newTerm;
@@ -1445,8 +1486,11 @@ void Workbench::FocusNextTopControl(bool reverse) {
 }
 
 void Workbench::Layout(Renderer& renderer) {
-    SyncButtonWeight(theme_, renderer);
     const Rect client = renderer.ClientRect();
+    if (!NeedsLayout() && !settingsOpen_ && !remoteOpen_ && !paletteOpen_ &&
+        client.w == bounds_.w && client.h == bounds_.h && layoutScale_ == renderer.Scale()) return;
+    layoutScale_ = renderer.Scale();
+    SyncButtonWeight(theme_, renderer);
     bounds_ = client;
     layoutDirty_ = true;
     const float w = client.w, h = client.h;
@@ -1459,28 +1503,7 @@ void Workbench::Layout(Renderer& renderer) {
     // 位移参与布局，让动画中的绘制、命中和输入法光标使用相同坐标。
     const float offset = std::round((1.f - enter_.Value()) * 10.f * renderer.Scale()) / renderer.Scale();
     if (settingsOpen_) {
-        const float width = std::min(880.f, w - 64.f);
-        compactSettings_ = h < 600;
-        const float y = client.y + (compactSettings_ ? 88.f : std::clamp(h * .16f, 88.f, 128.f)) + offset;
-        settingsRect_ = {client.x + (w - width) * .5f, y, width, compactSettings_ ? 350.f : 462.f};
-        const float sx = settingsRect_.x + 20.f, right = settingsRect_.R() - 20.f;
-        const float themeY = y + (compactSettings_ ? 48 : 98);
-        const float togglesY = y + (compactSettings_ ? 99 : 157);
-        const float filesY = y + (compactSettings_ ? 198 : 267);
-        const float half = width * .5f - 20;
-        arrange(settingsClose_, {client.x + 16, captionRect_.B() + 8, 128, 32});
-        arrange(settingsSystem_, {right - 288, themeY, 112, 34});
-        arrange(settingsLight_, {right - 168, themeY, 80, 34});
-        arrange(settingsDark_, {right - 80, themeY, 80, 34});
-        arrange(settingsAnimations_, {sx, togglesY, half, 28});
-        arrange(settingsGit_, {sx + half, togglesY, half, 28});
-        arrange(settingsMarquee_, {sx, filesY + 40, half, 28});
-        arrange(settingsHidden_, {sx, filesY + 12, half, 28});
-        arrange(settingsExtensions_, {sx + half, filesY + 12, half, 28});
-        for (int i = 0; i < 4; ++i) {
-            arrange(settingsSizes_[i], {right - 288 + i * 74, filesY + 70, 66, 32});
-            arrange(settingsViews_[i], {right - 360 + i * 92, filesY + 120, 84, 32});
-        }
+        LayoutSettings(renderer, offset);
         layoutDirty_ = false;
         return;
     }
@@ -1600,11 +1623,28 @@ void Workbench::Layout(Renderer& renderer) {
         arrange(paletteInput_, paletteInputRect_);
     }
     if (remoteOpen_) {
-        const float pw = std::min(420.f, std::max(240.f, w - 80.f));
-        const float height = githubDialog_ ? 132.f : 178.f;
-        remoteDialogRect_ = {client.x + (w - pw) * .5f, client.y + 110.f + offset, pw, height};
+        const float pw = std::min(githubDialog_ ? 536.f : 420.f, std::max(240.f, w - 80.f));
+        const float height = githubDialog_ ? 274.f : 178.f;
+        remoteDialogRect_ = {client.x + (w - pw) * .5f, client.y +
+            (githubDialog_ ? (h - height) * .42f : 110.f) + offset, pw, height};
         remoteTargetRect_ = {remoteDialogRect_.x + 16, remoteDialogRect_.y + 46, pw - 32, 34};
         remotePasswordRect_ = {remoteDialogRect_.x + 16, remoteDialogRect_.y + 92, pw - 32, 34};
+        if (githubDialog_) {
+            const auto r = remoteDialogRect_;
+            remoteTargetRect_ = showingClone_ ? Rect{} : Rect{r.x + 22, r.y + 56, pw - 44, 36};
+            githubPick_.SetStateBit(ControlState::Disabled, !pickDirectory_);
+            githubBrowse_.SetVariant(cloneDialog_ ? "secondary" : "primary");
+            githubClone_.SetVariant(cloneDialog_ || showingClone_ ? "primary" : "secondary");
+            githubClone_.SetText(!showingClone_ ? L"一键克隆" : cloning_ ? L"取消克隆" :
+                                 cloneUpdate_.path.empty() ? L"重试" : L"打开文件夹");
+            githubClone_.SetStateBit(ControlState::Disabled, !startClone_ || (cloning_ && !showingClone_));
+            githubClose_.SetText(showingClone_ && cloning_ ? L"后台运行" : L"关闭");
+            const float by = r.B() - 54;
+            arrange(githubPick_, showingClone_ ? Rect{} : Rect{r.R() - 122, r.y + 110, 100, 32});
+            arrange(githubBrowse_, showingClone_ ? Rect{} : Rect{r.R() - (cloneDialog_ ? 238 : 124), by, 102, 34});
+            arrange(githubClone_, {r.R() - (cloneDialog_ || showingClone_ ? 124 : 238), by, 102, 34});
+            arrange(githubClose_, {r.x + 22, by, 88, 34});
+        }
         arrange(remoteTarget_, remoteTargetRect_);
         arrange(remotePassword_, githubDialog_ ? Rect{} : remotePasswordRect_);
     }
@@ -1716,6 +1756,15 @@ void Workbench::BuildPanels() {
         }
         if (displayedPage_ == "panel.github") {
             command("github.open");
+            command("github.clone");
+            if (!cloneUpdate_.message.empty()) {
+                auto& row = add(PanelRow::CloneStatus, cloning_ ? L"查看克隆进度" :
+                    cloneUpdate_.path.empty() || cloneUpdate_.unverified ? L"查看克隆结果" : L"打开本地仓库", 0xE896, 44.f);
+                row.trailing = cloneUpdate_.unverified && !cloning_ ? L"未与 GitHub 核对提交" : cloneUpdate_.message;
+                row.detail = cloneTarget_ + L"\n" + cloneUpdate_.message;
+                if (!cloneUpdate_.measurements.empty()) row.detail += L"\n" + cloneUpdate_.measurements;
+                if (!cloneUpdate_.path.empty()) row.detail += L"\n" + cloneUpdate_.path;
+            }
             if (Split() && ActiveView().ActionEnabled("pane.copy") && IsGitHubPath(lastPath_)) command("pane.copy");
             if (githubRecent_.empty()) {
                 add(PanelRow::Info, L"输入 owner/repo 或粘贴 GitHub 链接", 0xE946);
@@ -1787,6 +1836,7 @@ void Workbench::BuildPanels() {
         }
         if (PanelVisible("panel.quick") && section("panel.quick", L"快速访问")) {
             for (const auto& folder : quick_) place(folder.path, folder.name, folder.glyph);
+            command("recycle.open");
         }
         if (PanelVisible("panel.favorites") && section("panel.favorites", L"收藏夹", favorites_.size())) {
             const auto key = PathCompareKey(lastPath_);
@@ -1832,6 +1882,11 @@ xgui::Control* Workbench::HitControl(xgui::Point point) {
         return nullptr;
     }
     if (remoteOpen_) {
+        if (githubDialog_) {
+            for (auto* button : githubButtons_)
+                if (!button->Bounds().Empty() && button->Bounds().Contains(point) && button->AcceptsPointer())
+                    return button;
+        }
         if (remoteTargetRect_.Contains(point)) return &remoteTarget_;
         if (!githubDialog_ && remotePasswordRect_.Contains(point)) return &remotePassword_;
         return nullptr;
@@ -1853,6 +1908,14 @@ std::wstring Workbench::PanelRow::Key() const {
     return std::to_wstring(type) + L"|" + Wide(id) + L"|" + path + L"|" +
            std::to_wstring(index) + L"|" + std::to_wstring(static_cast<int>(rect.x)) + L"|" +
            std::to_wstring(static_cast<int>(rect.y));
+}
+
+void Workbench::ClearControlHover() {
+    if (!hoverCtl_) return;
+    hoverCtl_->SetStateBit(ControlState::Hovered, false);
+    hoverCtl_->OnPointerLeave();
+    hoverCtl_ = nullptr;
+    layoutDirty_ = true;
 }
 
 Rect Workbench::PanelRow::Bounds() const {
@@ -1953,6 +2016,10 @@ void Workbench::ActivateRow(const PanelRow& row, bool close) {
     case PanelRow::GitHubRepo:
         ActiveView().OpenFolder(row.path);
         break;
+    case PanelRow::CloneStatus:
+        if (cloneUpdate_.path.empty() || cloneUpdate_.unverified) ShowCloneStatus();
+        else NewFileTab(cloneUpdate_.path);
+        break;
     case PanelRow::Close:
         TogglePanel(row.id);
         break;
@@ -2037,12 +2104,95 @@ void Workbench::BeginTransition() {
     layoutDirty_ = true;
 }
 
+void Workbench::SetCloneHooks(std::function<std::wstring()> pick, std::function<void(CloneRequest)> start,
+                              std::function<void()> cancel) {
+    pickDirectory_ = std::move(pick);
+    startClone_ = std::move(start);
+    cancelClone_ = std::move(cancel);
+}
+
+std::wstring Workbench::CloneDirectory() const {
+    return settings_.cloneDirectory.empty() ? DefaultCloneDirectory() : settings_.cloneDirectory;
+}
+
+void Workbench::PickCloneFolder(bool save) {
+    if (!pickDirectory_ || pickingFolder_) return;
+    pickingFolder_ = true;
+    auto path = pickDirectory_();
+    pickingFolder_ = false;
+    if (!path.empty()) {
+        if (save) {
+            settings_.cloneDirectory = std::move(path);
+            SaveSettings();
+        } else {
+            cloneDirectory_ = std::move(path);
+            remoteError_.clear();
+        }
+    }
+    layoutDirty_ = true;
+}
+
+void Workbench::ShowCloneStatus() {
+    OpenRemoteDialog(cloneTarget_, RemoteProvider::Clone);
+    cloneDirectory_ = cloneParent_;
+    showingClone_ = cloning_ || !cloneUpdate_.path.empty();
+    if (showingClone_) remoteTarget_.SetStateBit(ControlState::Focused, false);
+    else remoteError_ = cloneUpdate_.message;
+}
+
+void Workbench::StartClone() {
+    if (!startClone_) return;
+    if (cloning_) {
+        if (showingClone_ && cancelClone_) {
+            cancelClone_();
+            cloneUpdate_.message = L"正在取消克隆…";
+        }
+    } else if (showingClone_ && !cloneUpdate_.path.empty()) {
+        CloseRemoteDialog();
+        NewFileTab(cloneUpdate_.path);
+    } else {
+        const auto repo = CloneRepositoryName(remoteTarget_.Text());
+        if (repo.empty()) remoteError_ = L"请输入 owner/repo 或有效的 GitHub 公开仓库链接";
+        else if (cloneDirectory_.empty()) remoteError_ = L"请选择克隆目录";
+        else {
+            cloneTarget_ = repo;
+            cloneParent_ = cloneDirectory_;
+            cloneUpdate_ = {L"正在准备克隆…"};
+            cloning_ = showingClone_ = cloneDialog_ = true;
+            ClearKeyboardFocus();
+            remoteTarget_.SetStateBit(ControlState::Focused, false);
+            if (PanelVisible("panel.github")) leftPage_ = "panel.github";
+            startClone_({repo, cloneDirectory_, settings_.mirrors});
+        }
+    }
+    layoutDirty_ = true;
+}
+
+void Workbench::SetCloneUpdate(CloneUpdate update) {
+    if (!cloning_) return;
+    cloneUpdate_ = std::move(update);
+    cloning_ = !cloneUpdate_.finished;
+    if (!cloning_ && showingClone_) {
+        ClearKeyboardFocus();
+        if (cloneUpdate_.path.empty()) {
+            showingClone_ = false;
+            remoteError_ = cloneUpdate_.message;
+            FocusRemoteInput(0);
+        }
+    }
+    layoutDirty_ = true;
+}
+
 void Workbench::OpenRemoteDialog(std::wstring target, RemoteProvider provider) {
     if (remoteOpen_) return;
     if (paletteOpen_) ClosePalette();
     if (settingsOpen_) CloseSettings();
     remoteOpen_ = true;
-    githubDialog_ = provider == RemoteProvider::GitHub;
+    ClearKeyboardFocus();
+    ClearControlHover();
+    githubDialog_ = provider != RemoteProvider::Sftp;
+    cloneDialog_ = provider == RemoteProvider::Clone;
+    if (githubDialog_) cloneDirectory_ = CloneDirectory();
     BeginTransition();
     remoteError_.clear();
     remoteTarget_.SetPlaceholder(githubDialog_ ? L"owner/repo 或 GitHub 链接" : L"user@host[:port]");
@@ -2053,18 +2203,22 @@ void Workbench::OpenRemoteDialog(std::wstring target, RemoteProvider provider) {
 
 void Workbench::CloseRemoteDialog() {
     if (!remoteOpen_) return;
+    ClearKeyboardFocus();
+    ClearControlHover();
     remoteOpen_ = false;
     remoteTarget_.SetStateBit(ControlState::Focused, false);
     remotePassword_.SetStateBit(ControlState::Focused, false);
     remoteTarget_.SetText(L"");
     remotePassword_.SetText(L"");
-    githubDialog_ = false;
+    githubDialog_ = cloneDialog_ = showingClone_ = false;
+    for (auto* button : githubButtons_) button->Arrange({});
     remoteTarget_.SetPlaceholder(L"user@host[:port]");
     remoteError_.clear();
     layoutDirty_ = true;
 }
 
 void Workbench::FocusRemoteInput(int index) {
+    ClearKeyboardFocus();
     remoteFocus_ = index ? 1 : 0;
     remoteTarget_.SetStateBit(ControlState::Focused, remoteFocus_ == 0);
     remotePassword_.SetStateBit(ControlState::Focused, remoteFocus_ == 1);
@@ -2147,6 +2301,26 @@ void Workbench::EditTags(std::wstring path) {
     }
 }
 
+void Workbench::FocusGitHubControl(bool reverse) {
+    std::vector<Control*> controls;
+    if (!showingClone_) controls.push_back(&remoteTarget_);
+    for (auto* button : githubButtons_)
+        if (!button->Bounds().Empty() && button->AcceptsPointer()) controls.push_back(button);
+    if (controls.empty()) return;
+    auto it = std::find(controls.begin(), controls.end(), keyboardFocus_ ? keyboardFocus_ : &remoteTarget_);
+    if (it == controls.end()) it = reverse ? controls.begin() : controls.end() - 1;
+    const auto next = (it - controls.begin() + (reverse ? controls.size() - 1 : 1)) % controls.size();
+    ClearKeyboardFocus();
+    if (controls[next] == &remoteTarget_) FocusRemoteInput(0);
+    else {
+        remoteTarget_.SetStateBit(ControlState::Focused, false);
+        keyboardFocus_ = controls[next];
+        keyboardFocus_->SetFocusVisible(true);
+        keyboardFocus_->SetStateBit(ControlState::Focused, true);
+    }
+    layoutDirty_ = true;
+}
+
 void Workbench::SaveTags() {
     if (tagSave_.valid()) return;
     const auto& input = paletteInput_.Text();
@@ -2205,15 +2379,25 @@ void Workbench::ClosePalette() {
     layoutDirty_ = true;
 }
 
-void Workbench::OpenSettings() {
-    if (settingsOpen_) return;
+void Workbench::OpenSettings(SettingsPage page) {
+    if (settingsOpen_) {
+        SelectSettingsPage(page);
+        return;
+    }
     CancelPointer();
     Blur();
     Move({-1, -1});
     xgui::PopupHost::Instance().CloseAllAnimated();
     settingsOpen_ = true;
-    BeginTransition();
+    SelectSettingsPage(page);
     UpdateSettingsControls();
+}
+
+void Workbench::SelectSettingsPage(SettingsPage page) {
+    ClearKeyboardFocus();
+    ClearControlHover();
+    settingsPage_ = page;
+    BeginTransition();
 }
 
 void Workbench::CloseSettings() {
@@ -2233,7 +2417,15 @@ void Workbench::FocusNextSettingsControl(bool reverse) {
     for (size_t i = 0; i < count; ++i)
         if (settingsControls_[i] == keyboardFocus_) { current = i; break; }
     ClearKeyboardFocus();
-    keyboardFocus_ = settingsControls_[(current + (reverse ? count - 1 : 1)) % count];
+    for (size_t i = 0; i < count; ++i) {
+        current = (current + (reverse ? count - 1 : 1)) % count;
+        auto* candidate = settingsControls_[current];
+        if (!candidate->Bounds().Empty() && candidate->AcceptsPointer()) {
+            keyboardFocus_ = candidate;
+            break;
+        }
+    }
+    if (!keyboardFocus_) return;
     keyboardFocus_->SetFocusVisible(true);
     keyboardFocus_->SetStateBit(ControlState::Focused, true);
     layoutDirty_ = true;
@@ -2418,8 +2610,9 @@ void Workbench::Move(xgui::Point point) {
         ActiveView().Move(point);
         return;
     }
-    if (settingsOpen_) {
+    if (settingsOpen_ || (remoteOpen_ && githubDialog_)) {
         ClearTooltip();
+        if (pressedCtl_ == &remoteTarget_) { pressedCtl_->OnPointerMove(point); return; }
         Control* target = HitControl(point);
         if (hoverCtl_ != target) {
             if (hoverCtl_) {
@@ -2453,12 +2646,7 @@ void Workbench::Move(xgui::Point point) {
     if (fileTabBarRect_.Contains(point) || termTabBarRect_.Contains(point)) {
         ActiveView().Move({-1, -1});
         HoverTabs(ComputeTabs(termTabBarRect_.Contains(point)), point);
-        if (hoverCtl_) {
-            hoverCtl_->SetStateBit(ControlState::Hovered, false);
-            hoverCtl_->OnPointerLeave();
-            hoverCtl_ = nullptr;
-            layoutDirty_ = true;
-        }
+        ClearControlHover();
         SetPanelHover(nullptr);
         return;
     } else if (hotTab_.part != TabHit::None) {
@@ -2554,7 +2742,13 @@ void Workbench::Press(xgui::Point point, bool doubleClick, int modifiers) {
             CloseRemoteDialog();
             return;
         }
-        if (remoteTargetRect_.Contains(point)) {
+        if (githubDialog_ && !remoteTargetRect_.Contains(point)) {
+            if (auto* control = HitControl(point)) {
+                pressedCtl_ = control;
+                control->SetStateBit(ControlState::Pressed, true);
+                control->OnPointerDown(point);
+            }
+        } else if (remoteTargetRect_.Contains(point)) {
             FocusRemoteInput(0);
             pressedCtl_ = &remoteTarget_;
             remoteTarget_.SetStateBit(ControlState::Pressed, true);
@@ -2811,7 +3005,7 @@ void Workbench::Blur() {
         ActiveTerm().CancelPointer();
     }
     if (paletteOpen_) ClosePalette();
-    if (remoteOpen_) CloseRemoteDialog();
+    if (remoteOpen_ && !pickingFolder_) CloseRemoteDialog();
     termFocused_ = false;
     ActiveTerm().SetFocused(false);
     ActiveView().Blur();
@@ -2837,6 +3031,7 @@ bool Workbench::Wheel(xgui::Point point, float steps) {
 int Workbench::Cursor() const {
     if (dragKind_ || hotSplit_) return (dragKind_ ? dragKind_ : hotSplit_) == 3 ? 4 : 3;
     if (tabDrag_) return 1;
+    if (remoteOpen_ && githubDialog_ && hoverCtl_) return hoverCtl_->CursorKind();
     if (remoteOpen_) return (remoteTargetRect_.Contains(mouse_) ||
                              (!githubDialog_ && remotePasswordRect_.Contains(mouse_))) ? 2 : 0;
     if (paletteOpen_) return paletteInputRect_.Contains(mouse_) ? 2 : 0;
@@ -2880,12 +3075,24 @@ bool Workbench::KeyDown(int key, int modifiers) {
             CloseRemoteDialog();
             return true;
         }
+        if (githubDialog_) {
+            if (key == VK_TAB) FocusGitHubControl((modifiers & shortcut::Shift) != 0);
+            else if (keyboardFocus_) {
+                if (key == VK_SPACE || key == VK_RETURN) keyboardFocus_->OnActivate();
+            } else if (key == VK_RETURN) {
+                if (showingClone_ && cloning_) return true;
+                if (cloneDialog_) StartClone();
+                else SubmitRemoteDialog();
+            } else if (!showingClone_) remoteTarget_.OnKeyDown(key);
+            layoutDirty_ = true;
+            return true;
+        }
         if (key == VK_RETURN) {
             SubmitRemoteDialog();
             return true;
         }
         if (key == VK_TAB) {
-            if (!githubDialog_) FocusRemoteInput(remoteFocus_ == 0 ? 1 : 0);
+            FocusRemoteInput(remoteFocus_ == 0 ? 1 : 0);
             return true;
         }
         (remoteFocus_ == 0 ? remoteTarget_ : remotePassword_).OnKeyDown(key);
@@ -2973,6 +3180,7 @@ bool Workbench::KeyDown(int key, int modifiers) {
 void Workbench::Char(wchar_t ch) {
     if (settingsOpen_) return;
     if (remoteOpen_) {
+        if (githubDialog_ && (showingClone_ || keyboardFocus_)) return;
         (remoteFocus_ == 0 ? remoteTarget_ : remotePassword_).OnChar(ch);
         layoutDirty_ = true;
         return;
@@ -3005,6 +3213,7 @@ void Workbench::PasteClipboardToTerminal() {
 
 xgui::Input* Workbench::FocusedInput() {
     if (settingsOpen_) return nullptr;
+    if (remoteOpen_ && githubDialog_ && (showingClone_ || keyboardFocus_)) return nullptr;
     if (remoteOpen_) return githubDialog_ || remoteFocus_ == 0 ? &remoteTarget_ : &remotePassword_;
     if (paletteOpen_) return &paletteInput_;
     return ActiveView().FocusedInput();
@@ -3093,7 +3302,7 @@ void Workbench::Paint(Renderer& renderer, Rect dirty) {
     }
     if (allPanelsClosed_) restorePanelsButton_.Paint(renderer, draw_, restorePanelsButton_.Style());
     if (!fileTabBarRect_.Empty()) PaintTabs(renderer, ComputeTabs(false));
-    if (bottomShown_) PaintTerminal(renderer);
+    if (bottomShown_ && bottomRect_.Inflate(2).Intersects(dirty)) PaintTerminal(renderer);
     if (leftShown_) {
         draw_.FillRect(leftSplit_, base);
         for (const auto& row : rows_)
@@ -3587,7 +3796,8 @@ void Workbench::PaintRow(Renderer& renderer, const PanelRow& row) {
         return;
     }
     const float primaryY = tall ? r.y + 7 : cy - renderer.TextBounds(renderer.AddText(row.text, spec)).h * .5f;
-    if (tall && (row.type == PanelRow::RemoteConn || row.type == PanelRow::GitHubRepo || retry)) {
+    if (tall && (row.type == PanelRow::RemoteConn || row.type == PanelRow::GitHubRepo ||
+                 row.type == PanelRow::CloneStatus || retry)) {
         label(FitTitle(renderer, row.text, spec, textWidth), textX, fg, primaryY);
         TextSpec detailSpec = spec;
         SetUiFont(detailSpec, 11, renderer);
@@ -3620,24 +3830,60 @@ void Workbench::PaintRemoteDialog(Renderer& renderer) {
     draw_.FillRound({remoteDialogRect_.x, remoteDialogRect_.y + 2, remoteDialogRect_.w, remoteDialogRect_.h}, 8, Color::Black(.14f));
     draw_.FillRound(remoteDialogRect_, 8, overlay);
     draw_.StrokeRound(remoteDialogRect_, 8, 1, line);
+    if (githubDialog_) {
+        const auto r = remoteDialogRect_;
+        const auto label = [&](const std::wstring& text, float dy, float size, Color ink, float reserve = 0) {
+            const float width = r.w - 44 - reserve;
+            const auto id = FitTitle(renderer, text, UiText(theme_, renderer, size), width);
+            draw_.Text(id, {r.x + 22, r.y + dy, width, renderer.TextBounds(id).h}, ink);
+        };
+        label(cloneDialog_ ? L"克隆 GitHub 仓库" : L"打开 GitHub 仓库", 18, 18, primary);
+        if (showingClone_) {
+            label(cloneTarget_, 53, 16, primary);
+            label(cloneUpdate_.message, 84, 13, primary);
+            if (cloneUpdate_.percent >= 0) {
+                const Rect track{r.x + 22, r.y + 111, r.w - 44, 4};
+                draw_.FillRound(track, 2, tertiary.WithAlpha(.18f));
+                if (cloneUpdate_.percent > 0)
+                    draw_.FillRound(track.WithWidth(track.w * cloneUpdate_.percent / 100.f), 2,
+                                    theme_.ColorOf("surface.accent", primary));
+            }
+            label(cloneUpdate_.path.empty() ? cloneDirectory_ : cloneUpdate_.path, 124, 12, primary);
+            if (!cloneUpdate_.measurements.empty()) label(cloneUpdate_.measurements, 149, 12, tertiary);
+            if (cloneUpdate_.unverified)
+                label(L"GitHub 直连不可用，无法核对镜像的提交。运行仓库内的程序前请检查来源。",
+                      178, 12, Color::Hex(dark_ ? 0xFFFFCE85 : 0xFF8A4B00));
+            else label(cloning_ ? L"可在 GitHub 面板查看进度，关闭工作台会取消克隆。" :
+                                  L"远程 origin 已设置为 GitHub 官方地址。", 178, 12, tertiary);
+        } else {
+            remoteTarget_.Paint(renderer, draw_, remoteTarget_.Style());
+            label(L"克隆到", 102, 12, tertiary);
+            label(cloneDirectory_, 123, 13, primary, 112);
+            label(settings_.mirrors ? L"自动测速：github.com、gh-proxy.org、ghfast.top" : L"仅直连 github.com",
+                  155, 12, tertiary);
+            if (!remoteError_.empty()) label(remoteError_, 180, 12, Color::Hex(dark_ ? 0xFFFF9B94 : 0xFFC42B1C));
+            else label(L"克隆整个公开仓库，在所选目录下新建同名文件夹并检出默认分支。", 180, 12, tertiary);
+        }
+        for (auto* button : githubButtons_)
+            if (!button->Bounds().Empty()) button->Paint(renderer, draw_, button->Style());
+        return;
+    }
     const auto title = UiText(theme_, renderer, 14);
-    const auto tid = renderer.AddText(githubDialog_ ? L"打开 GitHub 仓库" : L"新建 SFTP 连接",
-                                      title, remoteDialogRect_.w - 32);
+    const auto tid = renderer.AddText(L"新建 SFTP 连接", title, remoteDialogRect_.w - 32);
     draw_.Text(tid, {remoteDialogRect_.x + 16, remoteDialogRect_.y + 14, remoteDialogRect_.w - 32, 22}, primary);
     draw_.FillRect({remoteDialogRect_.x + 16, remoteDialogRect_.y + 40, remoteDialogRect_.w - 32, 1}, line);
     const auto label = UiText(theme_, renderer, 11);
-    if (!githubDialog_) {
+    {
         const auto serverId = renderer.AddText(L"服务器", label, 80);
         draw_.Text(serverId, {remoteDialogRect_.x + 16, remoteDialogRect_.y + 32, 80, 14}, tertiary);
         const auto passId = renderer.AddText(L"密码", label, 80);
         draw_.Text(passId, {remoteDialogRect_.x + 16, remoteDialogRect_.y + 78, 80, 14}, tertiary);
     }
     remoteTarget_.Paint(renderer, draw_, remoteTarget_.Style());
-    if (!githubDialog_) remotePassword_.Paint(renderer, draw_, remotePassword_.Style());
+    remotePassword_.Paint(renderer, draw_, remotePassword_.Style());
     auto foot = label;
     foot.ellipsis = true;
-    const std::wstring tip = remoteError_.empty() ?
-        (githubDialog_ ? L"公开仓库、目录或文件链接    Enter 打开   Esc 取消" : L"Tab 切换字段   Enter 连接   Esc 取消") : remoteError_;
+    const std::wstring tip = remoteError_.empty() ? L"Tab 切换字段   Enter 连接   Esc 取消" : remoteError_;
     const auto fid = renderer.AddText(tip, foot, remoteDialogRect_.w - 32);
     draw_.Text(fid, {remoteDialogRect_.x + 16, remoteDialogRect_.B() - 28, remoteDialogRect_.w - 32, 18},
                remoteError_.empty() ? tertiary : Color::Hex(dark_ ? 0xFFFF9B94 : 0xFFC42B1C));
@@ -3718,44 +3964,188 @@ void Workbench::PaintPalette(Renderer& renderer) {
     draw_.Text(hint, {paletteRect_.x + 12, paletteRect_.B() - 22, paletteRect_.w - 24, 16}, tertiary);
 }
 
+void Workbench::LayoutSettings(Renderer& renderer, float offset) {
+    const auto arrange = [&](Control& control, Rect box) {
+        control.Style();
+        control.Measure({box.w, box.h}, &renderer);
+        control.Arrange(box);
+    };
+    compactSettings_ = bounds_.h < 600 || bounds_.w < 900;
+    const bool compact = compactSettings_;
+    const float rail = compact ? 160.f : std::clamp(std::round(bounds_.w * .19f), 192.f, 248.f);
+    const float gap = compact ? 20.f : 44.f;
+    const float width = std::min(808.f, bounds_.w - rail - gap * 2);
+    const float x = std::round(rail + (bounds_.w - rail - width) * .5f);
+    const float y = captionRect_.B() + (compact ? 18 : 46) + offset;
+    settingsRect_ = {x, y, width, bounds_.B() - y};
+    for (auto* control : settingsControls_) control->Arrange({});
+    arrange(settingsClose_, {16, captionRect_.B() + 8, 128, 32});
+    for (int i = 0; i < 4; ++i)
+        arrange(settingsNav_[i], {14, captionRect_.B() + (compact ? 102 : 124) + 44.f * i, rail - 28, 38});
+    const float top = y + (compact ? 58 : 88);
+    const float right = x + width - 20;
+    settingRows_ = {};
+    const auto row = [&](int i, float height) {
+        const float ry = i == 0 ? top : settingRows_[i - 1].B() + (compact ? 6 : 10);
+        return settingRows_[i] = {x, ry, width, height};
+    };
+    const auto toggle = [&](int i, Switch& control) {
+        const auto r = row(i, compact ? 58.f : 78.f);
+        arrange(control, {right - 40, r.CY() - 14, 40, 28});
+    };
+    if (settingsPage_ == SettingsPage::General) {
+        const auto themes = row(0, compact ? 136.f : 188.f);
+        const float tw = (width - 24) / 3;
+        int i = 0;
+        for (auto* button : {&settingsSystem_, &settingsLight_, &settingsDark_})
+            arrange(*button, {x + (tw + 12) * i++, themes.y, tw, themes.h});
+        toggle(1, settingsAnimations_);
+        toggle(2, settingsGit_);
+    } else if (settingsPage_ == SettingsPage::Files) {
+        toggle(0, settingsMarquee_);
+        toggle(1, settingsHidden_);
+        toggle(2, settingsExtensions_);
+        const auto sizes = row(3, compact ? 58.f : 78.f);
+        const auto views = row(4, compact ? 58.f : 78.f);
+        const float step = compact ? 78.f : 90.f;
+        for (int i = 0; i < 4; ++i) {
+            arrange(settingsSizes_[i], {right + 6 - (4 - i) * step, sizes.CY() - 16, step - 6, 32});
+            arrange(settingsViews_[i], {right + 6 - (4 - i) * step, views.CY() - 16, step - 6, 32});
+        }
+    } else if (settingsPage_ == SettingsPage::GitHub) {
+        const auto directory = row(0, compact ? 126.f : 148.f);
+        arrange(settingsPick_, {x + 20, directory.B() - 50, 106, 32});
+        arrange(settingsReset_, {x + 134, directory.B() - 50, 94, 32});
+        toggle(1, settingsMirrors_);
+        row(2, compact ? 78.f : 94.f);
+    } else {
+        row(0, compact ? 102.f : 138.f);
+        for (int i = 1; i <= 3; ++i) row(i, compact ? 54.f : 68.f);
+    }
+}
+
 void Workbench::PaintSettings(Renderer& renderer) {
     const auto card = theme_.ColorOf("surface.card", Color{});
     const auto line = theme_.ColorOf("stroke.subtle", Color{});
     const auto primary = theme_.ColorOf("text.primary", Color{});
     const auto secondary = theme_.ColorOf("text.secondary", Color{});
-    auto spec = UiText(theme_, renderer);
-    const auto text = [&](const wchar_t* value, Rect rect, float size, bool primaryText = false) {
-        SetUiFont(spec, size, renderer);
-        draw_.Text(renderer.AddText(value, spec, rect.w), rect, primaryText ? primary : secondary);
+    const auto accent = theme_.ColorOf("surface.accent", Color{});
+    const bool compact = compactSettings_;
+    const auto text = [&](const std::wstring& value, float x, float cy, float width, float size, Color ink,
+                          bool strong = false) {
+        auto spec = UiText(theme_, renderer, size);
+        if (strong) spec.weight = 600;
+        const auto id = FitTitle(renderer, value, spec, width);
+        const float height = renderer.TextBounds(id).h;
+        draw_.Text(id, {x, std::round(cy - height / 2), width, height}, ink);
     };
-    const Rect bar{bounds_.x, captionRect_.B(), bounds_.w, 48};
-    draw_.FillRect(bar, card);
-    draw_.FillRect({bar.x, bar.B() - 1, bar.w, 1}, line);
-    text(L"更改立即生效并自动保存", {bar.R() - 166, bar.y + 15, 154, 20}, 12);
-    const auto [x, y, w, h] = settingsRect_;
-    const auto section = [&](float top, float height) {
-        const Rect box{x, y + top, w, height};
-        draw_.FillRound(box, 7, card);
-        draw_.StrokeRound(box, 7, 1, line);
-    };
-    text(L"设置", {x, y, w, 36}, 26, true);
-    if (!compactSettings_) text(L"外观", {x, y + 54, w, 22}, 15, true);
-    section(compactSettings_ ? 40.f : 84.f, compactSettings_ ? 98.f : 134.f);
-    text(L"应用主题", {x + 20, settingsSystem_.Bounds().y + 7, w - 350, 22}, kUiFontSize, true);
-    draw_.FillRect({x + 20, settingsAnimations_.Bounds().y - 10, w - 40, 1}, line);
-    if (!compactSettings_) {
-        text(L"平滑切换标签和视图，启用滚动过渡。", {x + 48, y + 186, w / 2 - 56, 22}, 12);
-        text(L"用颜色区分新增、修改、删除和冲突等状态。", {x + w / 2 + 28, y + 186, w / 2 - 48, 22}, 12);
+    const float rail = settingsNav_[0].Bounds().R() + 14;
+    draw_.FillRect({0, captionRect_.B(), rail, bounds_.h - captionRect_.B()},
+                   Color::Hex(dark_ ? 0xFF202124 : 0xFFF1F4F9));
+    draw_.FillRect({rail, captionRect_.B(), 1, bounds_.h - captionRect_.B()}, line);
+    text(L"设置", 26, settingsNav_[0].Bounds().y - 32, rail - 48, 22, primary, true);
+    constexpr unsigned glyphs[]{0xE713, 0xE8B7, 0xE8B5, 0xE946};
+    const auto page = static_cast<size_t>(settingsPage_);
+    for (size_t i = 0; i < settingsNav_.size(); ++i) {
+        const auto r = settingsNav_[i].Bounds();
+        if (page == i) {
+            draw_.FillRound(r, 6, accent.WithAlpha(dark_ ? .18f : .1f));
+            draw_.FillRound({r.x, r.CY() - 9, 3, 18}, 1.5f, accent);
+        }
+        if (!iconFamily_.empty()) {
+            TextSpec glyph{.family = iconFamily_, .size = 16};
+            const auto id = renderer.AddText(std::wstring(1, wchar_t(glyphs[i])), glyph);
+            draw_.Text(id, {r.x + 14, r.CY() - renderer.TextBounds(id).h / 2, 20, 20}, page == i ? accent : secondary);
+        }
+        text(kSettingsPages[i], r.x + (iconFamily_.empty() ? 16 : 44), r.CY(), r.w - 48, 13, primary, page == i);
     }
-    const float files = compactSettings_ ? 198.f : 267.f;
-    text(L"文件浏览", {x, y + files - 28, w, 22}, 15, true);
-    section(files, h - files);
-    for (float dy : {68.f, 112.f}) draw_.FillRect({x + 20, y + files + dy, w - 40, 1}, line);
-    text(L"文件列表字体大小", {x + 20, y + files + 76, w - 350, 22}, kUiFontSize, true);
-    text(L"新建和恢复标签的默认视图", {x + 20, y + files + 126, w - 410, 22}, kUiFontSize, true);
-    if (!compactSettings_)
-        text(L"当前已打开的标签保留各自的视图。", {x + 20, y + files + 154, w - 40, 22}, 12);
-    for (auto* control : settingsControls_) control->Paint(renderer, draw_, control->Style());
+    const auto [x, y, w, h] = settingsRect_;
+    constexpr const wchar_t* hints[]{L"选择工作台的外观和交互方式", L"设置文件列表的显示方式和选择行为",
+                                     L"管理公开仓库的克隆位置和连接方式", L"应用信息与组件"};
+    text(kSettingsPages[page], x, y + 15, w, compact ? 22.f : 26.f, primary, true);
+    text(hints[page], x, y + (compact ? 40 : 52), w - 150, 12, secondary);
+    if (settingsPage_ != SettingsPage::About)
+        text(L"更改将自动保存", x + w - 92, y + (compact ? 40 : 52), 92, 12, secondary);
+    const auto box = [&](Rect r) {
+        draw_.FillRound(r, 8, card);
+        draw_.StrokeRound(r, 8, 1, line);
+    };
+    for (size_t i = 0; i < settingRows_.size(); ++i)
+        if (!settingRows_[i].Empty() && (i || settingsPage_ != SettingsPage::General)) box(settingRows_[i]);
+    const auto label = [&](int i, const wchar_t* title, const wchar_t* hint, bool choices = false) {
+        const auto r = settingRows_[i];
+        const float width = (choices ? settingsSizes_[0].Bounds().x - r.x - 28 : w - 100);
+        const bool detail = width > 240;
+        text(title, x + 20, r.CY() - (detail ? 10 : 0), width, 13, primary);
+        if (detail) text(hint, x + 20, r.CY() + 11, width, 12, secondary);
+    };
+    if (settingsPage_ == SettingsPage::General) {
+        constexpr const wchar_t* names[]{L"跟随系统", L"浅色", L"深色"};
+        int i = 0;
+        for (const auto* button : {&settingsSystem_, &settingsLight_, &settingsDark_}) {
+            const auto r = button->Bounds();
+            const bool selected = static_cast<int>(settings_.theme) == i;
+            box(r);
+            if (selected) draw_.StrokeRound(r, 8, 2, accent);
+            const Rect preview = r.Deflate({14, 14, 14, 44});
+            const auto sample = [&](bool dark) {
+                const auto bg = Color::Hex(dark ? 0xFF222733 : 0xFFF9FBFF);
+                const auto ink = Color::Hex(dark ? 0xFFA7B6CF : 0xFF7385A0);
+                draw_.FillRound(preview, 5, bg);
+                draw_.FillRect({preview.x, preview.y + 14, preview.w * .27f, preview.h - 14}, ink.WithAlpha(.16f));
+                draw_.FillRound({preview.x + 7, preview.y + 6, preview.w * .24f, 4}, 2, ink.WithAlpha(.7f));
+                for (int n = 0; n < 4; ++n) {
+                    const float cy = preview.y + 14 + (preview.h - 14) * (.125f + .25f * n);
+                    const float left = preview.x + preview.w * .32f;
+                    if (n == 1) draw_.FillRound({left - 3, cy - 6, preview.w * .64f, 12}, 3, accent.WithAlpha(.24f));
+                    draw_.FillRound({left, cy - 3, 7, 6}, 1, n < 2 ? Color::Hex(0xFFEDB540) : ink);
+                    draw_.FillRound({left + 12, cy - 2, preview.w * (n % 2 ? .28f : .42f), 4}, 2, ink.WithAlpha(.6f));
+                }
+                draw_.StrokeRound(preview, 5, 1, ink.WithAlpha(.3f));
+            };
+            sample(i == 2);
+            if (i == 0) {
+                draw_.PushClip({preview.CX(), preview.y - 1, preview.w / 2 + 1, preview.h + 2});
+                sample(true);
+                draw_.PopClip();
+            }
+            text(names[i], r.x + 16, r.B() - 22, r.w - 54, 13, primary);
+            draw_.Circle({r.R() - 24, r.B() - 22}, 8, selected ? accent : secondary.WithAlpha(.45f));
+            draw_.Circle({r.R() - 24, r.B() - 22}, selected ? 3.f : 7.f, selected ? Color::White() : card);
+            ++i;
+        }
+        label(1, L"界面动画", L"平滑滚动列表，并在切换标签和打开菜单时显示过渡动画");
+        label(2, L"Git 状态颜色", L"用颜色区分新增、修改、删除和冲突的文件与文件夹");
+    } else if (settingsPage_ == SettingsPage::Files) {
+        label(0, L"拖动时优先框选", L"从未选中的文件开始拖动时，用矩形选择多个项目");
+        label(1, L"显示隐藏文件", L"包含 Windows 隐藏项和远程目录中以点开头的文件");
+        label(2, L"显示文件扩展名", L"隐藏后仍可按完整文件名筛选和重命名");
+        label(3, L"文件列表字号", L"同时应用到已打开的文件夹标签", true);
+        label(4, L"默认视图", L"用于新建和恢复的文件夹标签", true);
+    } else if (settingsPage_ == SettingsPage::GitHub) {
+        const auto r = settingRows_[0];
+        text(L"默认克隆目录", x + 20, r.y + 24, w - 40, 14, primary);
+        text(CloneDirectory(), x + 20, r.y + 50, w - 40, 13, secondary);
+        label(1, L"自动选择镜像", L"关闭后只连接 github.com");
+        const auto note = settingRows_[2];
+        text(L"测速会将公开仓库名发送至 gh-proxy.org 和 ghfast.top。", x + 20, note.CY() - 12, w - 40, 12, primary);
+        text(L"优先使用响应最快的来源。GitHub 直连不可用时，无法核对镜像的提交。", x + 20, note.CY() + 12, w - 40, 12, secondary);
+    } else {
+        const auto hero = settingRows_[0];
+        if (logoBmp_ != 0xFFFFFFFFu) draw_.Bitmap(logoBmp_, {x + 22, hero.CY() - 32, 64, 64});
+        text(L"Anvil FileDeck", x + 106, hero.CY() - 14, w - 130, 22, primary, true);
+        text(L"XG STUDIO   /   Anvil 系列   ·   Windows 文件工作台", x + 106, hero.CY() + 17, w - 130, 12, secondary);
+        const auto info = [&](int i, const wchar_t* title, const std::wstring& value) {
+            const auto r = settingRows_[i];
+            text(title, x + 20, r.CY(), 108, 13, primary);
+            text(value, x + 132, r.CY(), w - 152, 12, secondary);
+        };
+        info(1, L"版本", L"V1   ·   Windows x64");
+        info(2, L"界面与终端", L"XG STUDIO C++ UI Pro   ·   ConPTY / libvterm");
+        info(3, L"远程文件", L"Go sidecar   ·   libgit2 " + Wide(LIBGIT2_VERSION));
+    }
+    for (auto* control : settingsControls_)
+        if (!control->Bounds().Empty()) control->Paint(renderer, draw_, control->Style());
 }
 
 }

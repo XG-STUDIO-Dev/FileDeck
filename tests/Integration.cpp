@@ -454,9 +454,57 @@ void TestNavigation() {
         view.SetFrame({0, 0, width, 520});
         show(L"D:\\dev\\projects\\work\\filedeck\\src");
         Check(crumbs->Folded() && crumbs->VisibleIndexAt(0) == 0, "narrow address keeps computer crumb");
+        auto& popups = xgui::PopupHost::Instance();
+        const float dots = crumbs->VisibleRectAt(0).R() + 27;
+        click(dots);
+        popups.Tick(.3f);
+        auto* menu = dynamic_cast<xgui::Menu*>(popups.Top());
+        Check(menu && !view.FocusedInput() && menu->Count() == crumbs->Items().size() - crumbs->VisibleCount(),
+              "folded menu contains exactly the hidden segments");
+        view.Draw(renderer, renderer.ClientRect());
+        if (width == 420) Check(renderer.SavePng(L"breadcrumb-overflow.png"), "save folded path menu");
+        Check(popups.Key(VK_ESCAPE) && opened.empty(), "dismiss without navigating");
+        popups.Tick(.3f);
+        click(dots);
+        Check(popups.Key(VK_DOWN) && popups.Key(VK_DOWN) && popups.Key(VK_RETURN) && opened == L"D:\\dev",
+              "folded ancestor uses the original absolute path");
+        popups.Tick(.3f);
+        show(opened);
+        show(L"D:\\dev\\projects\\work\\filedeck\\src");
         click(crumbs->VisibleRectAt(0).CX());
         Check(opened == kComputerPath, "folded computer crumb opens drive list");
     }
+    view.SetFrame({0, 0, 420, 520});
+    for (const auto* root : {L"sftp://12/", L"github://org/repo@abc", L"\\\\host\\share\\"}) {
+        const bool unc = std::wstring_view(root).starts_with(L"\\\\");
+        show(root + std::wstring(unc ? L"long-directory\\nested\\another\\folder" :
+            IsGitHubPath(root) ? L"/long-directory/nested/another/folder" : L"long-directory/nested/another/folder"));
+        Check(crumbs->Folded(), "remote path folds");
+        const bool head = crumbs->VisibleIndexAt(0) == 0;
+        click(head ? crumbs->VisibleRectAt(0).R() + 27 : crumbs->Bounds().x + 11);
+        auto& popups = xgui::PopupHost::Instance();
+        Check(popups.Top() && popups.Key(VK_DOWN) && popups.Key(VK_RETURN), "choose remote ancestor");
+        auto expected = std::wstring(root);
+        if (head && !IsGitHubPath(root)) expected += L"long-directory";
+        if (!head && unc) expected.pop_back();
+        if (opened != expected)
+            std::fprintf(stderr, "expected ancestor %ls, got %ls\n", expected.c_str(), opened.c_str());
+        Check(opened == expected, "folded remote ancestor preserves provider and reference");
+        popups.Tick(.3f);
+    }
+    std::wstring deep = L"C:\\project";
+    for (int i = 0; i < 50; ++i) deep += L"\\layer-" + std::to_wstring(i);
+    show(deep);
+    click(crumbs->VisibleRectAt(0).R() + 27);
+    auto& host = xgui::PopupHost::Instance();
+    host.Tick(.3f);
+    auto* menu = dynamic_cast<xgui::Menu*>(host.Top());
+    Check(menu && menu->Count() > 45 && menu->Bounds().h <= renderer.ClientRect().h, "deep menu fits window");
+    const auto point = xgui::Point{menu->Bounds().CX(), menu->Bounds().CY()};
+    Check(menu->OnWheel(point, -3.f) && host.PointerDown(point, nullptr) && host.PointerUp(point) &&
+          opened.starts_with(L"C:\\project\\layer-") && deep.starts_with(opened) && opened != deep,
+          "wheel and pointer pick a hidden ancestor");
+    host.Tick(.3f);
 }
 
 void TestLocations() {
@@ -632,6 +680,20 @@ void TestEditing() {
     constexpr int newFolderKeys = shortcut::Ctrl | shortcut::Shift;
     Check(!view.KeyDown('N', newFolderKeys), "no creation before listing");
     show(L"notes.txt");
+    Check(view.KeyDown('L', shortcut::Ctrl) && view.FocusedInput(), "address for recycle bin");
+    view.FocusedInput()->SetText(L"回收站");
+    Check(view.KeyDown(VK_RETURN) && requests.size() == 1 && requests.front().kind == OpenRecycleBin &&
+          requests.front().directory.empty() && opened.empty() && !view.FocusedInput(), "recycle bin shell request");
+    finish();
+    Check(view.Invoke("recycle.open") && requests.size() == 1 && requests.front().kind == OpenRecycleBin,
+          "open recycle bin action");
+    finish({}, L"打开失败");
+    Check(view.OperationStatus() == L"打开失败" && view.Current()->path == path, "bin failure keeps current path");
+    view.KeyDown('L', shortcut::Ctrl);
+    view.FocusedInput()->SetText(L"shell:recyclebinfolder");
+    Check(view.KeyDown(VK_RETURN) && requests.size() == 1 && requests.front().kind == OpenRecycleBin,
+          "shell recycle bin alias is case insensitive");
+    finish();
     Check(!view.KeyDown(VK_F2) && !view.KeyDown(VK_DELETE), "no selection");
     view.Press({80, 125}, true);
     view.Release({80, 125});
@@ -2497,15 +2559,15 @@ void TestAnimations() {
 
     Check(bench.KeyDown(VK_OEM_COMMA, shortcut::Ctrl) && bench.SettingsOpen(), "settings shortcut");
     step(.06f);
-    const xgui::Point toggle{190, 286};
-    auto* box = dynamic_cast<xgui::Checkbox*>(bench.HitTest(toggle));
-    Check(box && box->Checked(), "animated settings checkbox hit");
+    const xgui::Point toggle{1078, 404};
+    auto* box = dynamic_cast<xgui::Switch*>(bench.HitTest(toggle));
+    Check(box && box->On(), "animated settings switch hit");
     const float midY = box->Bounds().y;
     bench.Move(toggle);
     bench.Press(toggle, false);
     bench.Release(toggle);
     draw();
-    Check(!bench.AnimationsEnabled() && !box->Checked() && box->Bounds().y < midY,
+    Check(!bench.AnimationsEnabled() && !box->On() && box->Bounds().y < midY,
           "disabling snaps the settings page to its final state");
     Check(bench.Tick(.016f).Empty(), "disabled settings page is idle");
     Check(renderer.SavePng(L"workbench-settings-off.png"), "save disabled settings");
@@ -2865,13 +2927,20 @@ void TestGitHub() {
     address(L"src/ui");
     Check(opened == local->path + L"\\src\\ui", "do not send relative local paths to GitHub");
     workbench.Show(local);
+    CloneRequest clone;
+    bool cancelled = false;
+    workbench.SetCloneHooks([&] {
+        workbench.Blur();
+        return L"D:\\临时目录";
+    }, [&](CloneRequest r) { clone = std::move(r); }, [&] { cancelled = true; });
     draw();
     click({75, 703});
     click({70, 125});
     workbench.Tick(.3f);
     draw();
     Check(workbench.FocusedInput(), "GitHub dialog focuses repository input");
-    Check(workbench.KeyDown(VK_TAB) && workbench.FocusedInput(), "GitHub dialog has no hidden password focus");
+    Check(workbench.KeyDown(VK_TAB) && !workbench.FocusedInput() && workbench.KeyDown(VK_TAB, shortcut::Shift) &&
+          workbench.FocusedInput(), "Tab visits directory picker and returns without password focus");
     Check(renderer.SavePng(L"github-dialog.png"), "GitHub dialog image");
     workbench.FocusedInput()->SetText(L"https://github.com/acme/demo/blob/main");
     workbench.KeyDown(VK_RETURN);
@@ -2892,6 +2961,35 @@ void TestGitHub() {
     workbench.ShowPane(github, false);
     draw();
     Check(workbench.CurrentPath() == root && workbench.OperationStatus().empty(), "GitHub listing enters file view");
+    click({65, 155});
+    workbench.Tick(.3f);
+    draw();
+    Check(workbench.FocusedInput() && workbench.FocusedInput()->Text() == L"xgstudio/filedeck", "prefill current repository");
+    click({750, 310});
+    Check(workbench.RemoteDialogOpen() && workbench.CloneDirectory() == DefaultCloneDirectory(),
+          "native picker focus loss keeps dialog and does not replace defaults");
+    Check(workbench.KeyDown(VK_RETURN) && clone.repository == L"xgstudio/filedeck" &&
+          clone.directory == L"D:\\临时目录" && clone.mirrors, "temporary target and automatic mirror selection");
+    const std::wstring timings = L"github.com 不可用    gh-proxy.org 360 ms    ghfast.top 123 ms";
+    workbench.SetCloneUpdate({L"ghfast.top  ·  接收对象 42%", {}, false, true, timings, 42});
+    draw();
+    Check(renderer.SavePng(L"github-cloning.png") && !workbench.FocusedInput(), "clone progress");
+    click({750, 428});
+    Check(cancelled, "cancel active clone");
+    workbench.SetCloneUpdate({L"已取消克隆", {}, true});
+    Check(workbench.FocusedInput() && workbench.CurrentPath() == root, "cancel returns to clone form");
+    workbench.KeyDown(VK_RETURN);
+    workbench.KeyDown(VK_ESCAPE);
+    workbench.SetCloneUpdate({L"ghfast.top  ·  克隆完成", L"D:\\临时目录\\filedeck", true, true, timings, 100});
+    draw();
+    Check(!workbench.RemoteDialogOpen() && workbench.CurrentPath() == root, "background completion keeps browser");
+    click({65, 193});
+    workbench.Tick(.3f);
+    draw();
+    Check(workbench.RemoteDialogOpen() && !workbench.FocusedInput() && workbench.CurrentPath() == root &&
+          renderer.SavePng(L"github-clone-result.png"), "unverified background result shows warning before opening");
+    workbench.KeyDown(VK_ESCAPE);
+    draw();
     const float firstY = workbench.FileTabBarRect().B() + 96;
     opened.clear();
     click({420, firstY}, true);
@@ -3407,15 +3505,35 @@ void TestSettings() {
         bench.Release(p);
         draw();
     };
-    click({64, 340});
+    click({72, 192});
+    bench.Tick(.25f);
+    draw();
+    click({660, 135});
     Check(!bench.MarqueeSelection(), "marquee selection setting toggles");
-    click({64, 310});
-    click({375, 310});
-    click({626, 360});
-    click({537, 420});
+    click({660, 199});
+    click({660, 263});
+    click({644, 327});
+    click({565, 391});
     Check(!bench.Display().showHidden && !bench.Display().showExtensions && bench.Display().fontSize == 18,
           "settings apply immediately");
+    bench.Tick(.25f);
+    draw();
     Check(renderer.SavePng(L"settings-compact.png"), "save compact settings");
+    bench.SetCloneHooks([] { return L"D:\\测试 [GitHub]\\仓库"; }, {}, {});
+    click({72, 237});
+    bench.Tick(.25f);
+    draw();
+    click({245, 198});
+    click({660, 267});
+    bench.Tick(.25f);
+    draw();
+    Check(bench.CloneDirectory() == L"D:\\测试 [GitHub]\\仓库" && renderer.SavePng(L"settings-github.png"),
+          "change default clone folder");
+    bench.SetDark(true);
+    click({72, 280});
+    bench.Tick(.25f);
+    draw();
+    Check(!bench.HitTest({660, 267}) && renderer.SavePng(L"about.png"), "about hides unrelated controls");
     bench.KeyDown(VK_LEFT, shortcut::Alt);
     draw();
     Check(bench.VisibleRows() == 1 && bench.SelectedCount() == 1 &&
@@ -3429,12 +3547,35 @@ void TestSettings() {
     Check(bench.VisibleRows() == 1, "settings reach inactive views");
     bench.NewFileTab();
     Check(bench.CurrentViewMode() == FileView::ViewMode::MediumIcons, "default view applies to new folders");
-    Workbench restored([](std::wstring) {}, {}, {}, config.Layout());
+    std::wstring opened;
+    Workbench restored([&](std::wstring path) { opened = std::move(path); }, {}, {}, config.Layout());
     restored.Show(listing);
+    CloneRequest request;
+    restored.SetCloneHooks({}, [&](CloneRequest r) { request = std::move(r); }, {});
+    restored.OpenRemoteDialog(L"owner/repo", Workbench::RemoteProvider::Clone);
+    restored.KeyDown(VK_RETURN);
+    Check(request.directory == L"D:\\测试 [GitHub]\\仓库" && !request.mirrors, "saved clone preferences");
+    restored.SetCloneUpdate({L"克隆完成", request.directory + L"\\repo", true});
     Check(!restored.Display().showHidden && !restored.Display().showExtensions && restored.Display().fontSize == 18 &&
           restored.CurrentViewMode() == FileView::ViewMode::MediumIcons && restored.VisibleRows() == 1 &&
           !restored.MarqueeSelection(),
           "display preferences restored");
+    const auto tabs = restored.FileTabCount();
+    Check(restored.KeyDown(VK_RETURN) && !restored.RemoteDialogOpen() && restored.FileTabCount() == tabs + 1 &&
+          opened == request.directory + L"\\repo", "open finished clone in a new folder tab");
+    bench.OpenPalette();
+    bench.FocusedInput()->SetText(L"关于 FileDeck");
+    Check(bench.KeyDown(VK_RETURN) && bench.SettingsOpen(), "about command opens settings");
+    renderer.Resize(1440, 920, 192);
+    bench.Tick(.25f);
+    draw();
+    Check(!bench.HitTest({660, 267}) && !bench.HitTest({660, 335}) &&
+          renderer.SavePng(L"about-200.png"), "about command skips general page");
+    click({72, 237});
+    bench.Tick(.25f);
+    draw();
+    click({360, 198});
+    Check(bench.CloneDirectory() == DefaultCloneDirectory(), "restore clone directory at 200% scale");
     FileView view([](std::wstring) {});
     view.SetDisplaySettings(restored.Display());
     view.Show(listing);

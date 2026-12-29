@@ -33,6 +33,31 @@ set(XGUI_BUILD_SHARED OFF)
 set(XGUI_STATIC_RUNTIME OFF)
 add_subdirectory("${XG_UI_PRO_DIR}" deps/ui-pro EXCLUDE_FROM_ALL)
 
+function(filedeck_git2)
+    include(FetchContent)
+    set(FILEDECK_LIBGIT2_URL "https://codeload.github.com/libgit2/libgit2/tar.gz/refs/tags/v1.9.7"
+        CACHE STRING "libgit2 1.9.7 archive URL or local file")
+    string(REPLACE "\\" "/" archive "${FILEDECK_LIBGIT2_URL}")
+    FetchContent_Declare(git2
+        URL "${archive}"
+        URL_HASH SHA512=96924a4fd87669ad91d40669946cd249b646f3ce85380fc12b553b6c20338ff3c1df5faa6f168b2ca12ed20c8309116a05021f9710ee7ff61e5b8a249172b0ba
+        SOURCE_SUBDIR filedeck-manual-add)
+    FetchContent_MakeAvailable(git2)
+    set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+    set(CMAKE_POLICY_DEFAULT_CMP0126 NEW)
+    set(BUILD_SHARED_LIBS OFF)
+    set(STATIC_CRT OFF)
+    set(BUILD_CLI OFF)
+    set(BUILD_TESTS OFF)
+    set(USE_SSH OFF)
+    set(USE_HTTPS Schannel)
+    set(USE_BUNDLED_ZLIB ON)
+    add_subdirectory("${git2_SOURCE_DIR}" "${git2_BINARY_DIR}" EXCLUDE_FROM_ALL)
+    target_include_directories(libgit2package SYSTEM INTERFACE "$<BUILD_INTERFACE:${git2_SOURCE_DIR}/include>")
+    install(FILES "${git2_SOURCE_DIR}/COPYING" DESTINATION licenses/libgit2)
+endfunction()
+filedeck_git2()
+
 set(FILEDECK_VTERM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/neovim/libvterm")
 add_library(filedeck_vterm STATIC
     "${FILEDECK_VTERM_DIR}/src/encoding.c"
@@ -55,6 +80,7 @@ add_library(filedeck_lib STATIC
     src/main/Diagnostics.cpp
     src/main/FileDrag.cpp
     src/main/FileOperations.cpp
+    src/main/GitHubClone.cpp
     src/main/GitHubPath.cpp
     src/main/LocalDirectory.cpp
     src/main/RemoteClient.cpp
@@ -69,7 +95,7 @@ target_include_directories(filedeck_lib PUBLIC src)
 target_compile_features(filedeck_lib PUBLIC cxx_std_20)
 target_compile_definitions(filedeck_lib PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(filedeck_lib PUBLIC /utf-8 /permissive- /W4)
-target_link_libraries(filedeck_lib PUBLIC XGCORE::xgcore XGUI::xgui XGUI::fluent2 shell32 ole32 PRIVATE filedeck_vterm)
+target_link_libraries(filedeck_lib PUBLIC XGCORE::xgcore XGUI::xgui XGUI::fluent2 shell32 ole32 PRIVATE filedeck_vterm libgit2package)
 
 add_executable(FileDeck WIN32 src/main/Main.cpp)
 target_link_libraries(FileDeck PRIVATE filedeck_lib imm32)
@@ -106,6 +132,10 @@ if(BUILD_TESTING)
     target_link_libraries(FileDeckBench PRIVATE filedeck_lib psapi)
     add_executable(FileDeckTests tests/Integration.cpp)
     target_link_libraries(FileDeckTests PRIVATE filedeck_lib)
+    add_executable(FileDeckCloneTests tests/Clone.cpp)
+    target_link_libraries(FileDeckCloneTests PRIVATE filedeck_lib libgit2package)
+    add_test(NAME core.clone COMMAND FileDeckCloneTests)
+    set_tests_properties(core.clone PROPERTIES TIMEOUT 60)
     add_executable(FileDeckTransferTests tests/Transfers.cpp)
     target_link_libraries(FileDeckTransferTests PRIVATE filedeck_lib)
     add_test(NAME core.transfers COMMAND FileDeckTransferTests shell)

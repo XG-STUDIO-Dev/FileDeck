@@ -1,6 +1,7 @@
 #include "main/Diagnostics.h"
 #include "main/FileDrag.h"
 #include "main/FileOperations.h"
+#include "main/GitHubClone.h"
 #include "main/GitHubPath.h"
 #include "main/LocalDirectory.h"
 #include "main/RemoteClient.h"
@@ -15,6 +16,7 @@
 #include <imm.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <wrl/client.h>
 #include <xgcrash/xgcrash.h>
 #include <xgsystem/xgsystem.h>
 #include <xgwindow/xgwindow.h>
@@ -34,6 +36,25 @@ constexpr UINT iconsReady = WM_APP + 4;
 constexpr UINT workbenchReady = WM_APP + 5;
 constexpr UINT remoteReady = WM_APP + 6;
 constexpr UINT drivesReady = WM_APP + 7;
+constexpr UINT cloneReady = WM_APP + 8;
+
+std::wstring PickCloneDirectory(HWND owner) {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IFileOpenDialog> dialog;
+    FILEOPENDIALOGOPTIONS flags{};
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))) ||
+        FAILED(dialog->GetOptions(&flags)) ||
+        FAILED(dialog->SetOptions(flags | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR)))
+        return {};
+    dialog->SetTitle(L"选择克隆目录");
+    ComPtr<IShellItem> item;
+    PWSTR path = nullptr;
+    if (FAILED(dialog->Show(owner)) || FAILED(dialog->GetResult(&item)) ||
+        FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) return {};
+    std::wstring result(path);
+    CoTaskMemFree(path);
+    return result;
+}
 
 struct RemoteTarget {
     uint32_t connId = 0;
@@ -96,6 +117,10 @@ public:
                           return remote_.GitHubDownload(source, directory);
                       }) {
         view_.SetThemeNotification([hwnd](bool dark) { xgwindow::SetDarkTitleBar(hwnd, dark); });
+        view_.SetCloneHooks([hwnd] { return PickCloneDirectory(hwnd); },
+            [this, hwnd](filedeck::CloneRequest request) {
+                clone_.Start(std::move(request), [hwnd] { PostMessageW(hwnd, cloneReady, 0, 0); });
+            }, [this] { clone_.Cancel(); });
         view_.SetShellMenu([this](filedeck::ShellRequest request) {
             request.shift = GetKeyState(VK_SHIFT) < 0;
             request.ctrl = GetKeyState(VK_CONTROL) < 0;
@@ -156,6 +181,10 @@ public:
         const float scale = renderer_->Scale();
         const xgui::Point p(GET_X_LPARAM(lp) / scale, GET_Y_LPARAM(lp) / scale);
         switch (msg) {
+        case cloneReady:
+            if (auto update = clone_.Take()) view_.SetCloneUpdate(std::move(*update));
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
         case menuReady:
             for (auto& update : shellMenu_.Take()) view_.UpdateMenu(std::move(update));
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -518,6 +547,7 @@ private:
     filedeck::ShellMenu shellMenu_;
     filedeck::ShellIcons icons_;
     filedeck::RemoteClient remote_;
+    filedeck::CloneTask clone_;
     filedeck::Workbench view_;
     std::unique_ptr<xgui::Renderer> renderer_ = std::make_unique<xgui::Renderer>();
     using Clock = std::chrono::steady_clock;

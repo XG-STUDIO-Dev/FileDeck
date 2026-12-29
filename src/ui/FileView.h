@@ -85,7 +85,7 @@ public:
     void SetFrame(xgui::Rect frame, xgui::Rect toolbar = {});
     void SetWorkbenchActions(std::function<void(xgui::Menu&)> operations, std::function<void(bool)> changeTheme,
                              std::function<void()> openSettings = {});
-    void SetGitStatus(std::wstring root, GitStatusMap statuses);
+    void SetGitStatus(std::shared_ptr<const GitStatusMap> statuses);
     void SetGitDecorations(bool enabled) { gitDecorations_ = enabled; layoutDirty_ = true; }
     GitStatus GitStatusForPath(const std::wstring& path) const;
     void Show(Snapshot snapshot);
@@ -113,6 +113,8 @@ public:
     void SetPanelRestoreHook(std::function<void()> restore) { panelRestore_ = std::move(restore); }
     void SetFavoriteHook(std::function<bool()> add) { favoriteAdd_ = std::move(add); }
     void SetTagHook(std::function<void(std::wstring)> edit) { editTags_ = std::move(edit); }
+    void SetAboutHook(std::function<void()> open) { aboutOpen_ = std::move(open); }
+    void SetCloneHook(std::function<void()> clone) { githubClone_ = std::move(clone); }
     using GitHubDownload = std::function<uint64_t(std::wstring, std::wstring)>;
     void SetGitHubHooks(std::function<void()> open, GitHubDownload download) {
         githubOpen_ = std::move(open);
@@ -209,6 +211,7 @@ private:
     xgui::Rect ItemBounds(int index) const;
     void UpdateGrid(float width);
     void AddMenu(std::string_view id, std::vector<std::string_view> commands);
+    void ShowHiddenCrumbs();
     void FillMenu(xgui::Menu& menu, const std::vector<std::string_view>& commands);
     void MenuCommand(ShellRequest::Kind kind, UINT id);
     void CancelShellMenu();
@@ -264,6 +267,7 @@ private:
     std::unordered_map<ShellIconKey, uint32_t, ShellIconKey::Hash> iconTextures_;
     std::function<void(bool)> changeTheme_;
     std::function<void()> settingsOpen_;
+    std::function<void()> aboutOpen_, githubClone_;
     PaneActions panes_;
     DisplaySettings display_;
     bool toolbarVisible_ = true;
@@ -309,6 +313,8 @@ private:
     std::function<void(ShellRequest)> sendMenu_;
     uint64_t nextMenu_ = 0, activeMenu_ = 0;
     xgui::BreadcrumbBar crumbs_;
+    xgui::Button crumbOverflow_;
+    std::unique_ptr<xgui::Menu> crumbMenu_;
     ToolbarInput address_, filter_, rename_;
     xgui::ScrollView scroll_;
     xgui::Dialog deleteDialog_, undoDialog_;
@@ -323,8 +329,8 @@ private:
     bool revealSelection_ = false;
     bool icons_ = false;
     xgui::VirtualList* list_;
-    std::array<xgui::Control*, 21> controls_{
-        &menuBar_, &back_, &forward_, &up_, &refresh_, &crumbs_, &address_, &filter_,
+    std::array<xgui::Control*, 22> controls_{
+        &menuBar_, &back_, &forward_, &up_, &refresh_, &crumbs_, &crumbOverflow_, &address_, &filter_,
         &retry_, &clearFilter_, &emptyAction_,
         &checkAll_, &sortName_, &sortType_, &sortTime_, &sortSize_,
         &viewDetails_, &viewList_, &viewMedium_, &viewLarge_, &scroll_};
@@ -354,8 +360,7 @@ private:
     xgui::Point pointer_{-1, -1};
     bool dark_ = false;
     bool gitDecorations_ = true;
-    std::wstring gitRoot_;
-    GitStatusMap gitStatuses_;
+    std::shared_ptr<const GitStatusMap> gitStatuses_;
     bool layoutDirty_ = true;
 };
 
