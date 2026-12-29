@@ -336,7 +336,7 @@ std::wstring RecyclePrompt(const std::vector<Row>& rows) {
         if (name.size() <= 22) {
             text += name;
         } else {
-            // Dialog 正文不自动换行。保留后缀，避免在 UTF-16 代理对中间截断。
+            // 多选预览限制篇幅，保留后缀，避免在 UTF-16 代理对中间截断。
             const size_t head = IS_HIGH_SURROGATE(name[11]) ? 11 : 12;
             const size_t tail = name.size() - 9;
             text += name.substr(0, head) + L"…" + name.substr(tail + IS_LOW_SURROGATE(name[tail]));

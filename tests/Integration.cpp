@@ -281,6 +281,40 @@ void CheckTheme(xgui::Renderer& renderer, bool dark) {
     Check(pixels[3] == 255 && (dark ? pixels[0] < 80 : pixels[0] > 200), "theme color");
 }
 
+Snapshot SampleDrives() {
+    auto computer = std::make_shared<Listing>();
+    computer->path = kComputerPath;
+    computer->complete = true;
+    constexpr uint64_t gb = 1ull << 30;
+    computer->rows.push_back(std::make_shared<Entry>(L"C:\\", 256 * gb, true));
+    computer->rows.push_back(std::make_shared<Entry>(L"D:\\", 1024 * gb, true));
+    computer->drives.emplace(L"C:\\", DriveInfo{L"系统 (C:)", L"本地磁盘 · NTFS", 12 * gb});
+    computer->drives.emplace(L"D:\\", DriveInfo{L"数据与项目长期备份 (D:)", L"本地磁盘 · NTFS", 420 * gb});
+    return computer;
+}
+
+void CheckDriveLines(xgui::Renderer& renderer, xgui::Rect area) {
+    std::vector<uint8_t> pixels;
+    int w = 0, h = 0;
+    Check(renderer.ReadPixels(&pixels, &w, &h), "read drive row");
+    const auto px = [&](float v) { return static_cast<int>(std::round(v * renderer.Scale())); };
+    const int left = px(area.x), right = px(area.R()), top = px(area.y), bottom = px(area.B());
+    Check(left >= 0 && right <= w && top >= 0 && bottom <= h && !area.Empty(), "drive row visible");
+    const auto* bg = &pixels[(top * w + left) * 4];
+    int bands = 0, gap = px(2);
+    for (int y = top; y < bottom; ++y) {
+        ++gap;
+        for (int x = left; x < right; ++x) {
+            const auto* p = &pixels[(y * w + x) * 4];
+            if (std::max({std::abs(p[0] - bg[0]), std::abs(p[1] - bg[1]), std::abs(p[2] - bg[2])}) < 32) continue;
+            if (gap > px(2)) ++bands;
+            gap = 0;
+            break;
+        }
+    }
+    Check(bands == 3, "drive name, free space and usage bar need separate lines");
+}
+
 void TestNavigation() {
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(840, 520), "navigation renderer");
@@ -404,14 +438,7 @@ void TestNavigation() {
     Check(renderer.SavePng(L"computer-breadcrumb.png"), "computer breadcrumb preview");
     click(crumbs->VisibleRectAt(0).CX());
     Check(opened == kComputerPath && !view.FocusedInput(), "computer breadcrumb opens drive list");
-    auto computer = std::make_shared<Listing>();
-    computer->path = kComputerPath;
-    computer->complete = true;
-    constexpr uint64_t gb = 1ull << 30;
-    computer->rows.push_back(std::make_shared<Entry>(L"C:\\", 256 * gb, true));
-    computer->rows.push_back(std::make_shared<Entry>(L"D:\\", 1024 * gb, true));
-    computer->drives.emplace(L"C:\\", DriveInfo{L"系统 (C:)", L"本地磁盘 · NTFS", 12 * gb});
-    computer->drives.emplace(L"D:\\", DriveInfo{L"数据 (D:)", L"本地磁盘 · NTFS", 420 * gb});
+    const auto computer = SampleDrives();
     auto showComputer = [&] {
         view.Show(computer);
         view.Draw(renderer, renderer.ClientRect());
@@ -555,6 +582,16 @@ void TestLocations() {
             view.Press(p, false);
             view.Release(p);
         };
+        if (width < 460) {
+            view.SetDisplaySettings({.fontSize = 18});
+            show(SampleDrives());
+            if (dpi == 144) Check(renderer.SavePng(L"computer-space-150.png"), "save narrow drive usage");
+            auto* scroll = dynamic_cast<xgui::ScrollView*>(view.HitTest({100, 128}));
+            auto* list = scroll ? dynamic_cast<xgui::VirtualList*>(scroll->Content()) : nullptr;
+            Check(list != nullptr, "drive list visible");
+            CheckDriveLines(renderer, {84, scroll->Bounds().y, client.w - 120, list->RowHeight() - 2});
+            view.SetDisplaySettings({});
+        }
         show(drives);
         if (dpi == 144) Check(renderer.SavePng(L"computer-devices-150.png"), "save narrow drive preview");
         Check(view.VisibleRows() == 3 && view.KeyDown(VK_DOWN) && view.KeyDown(VK_F5) &&
@@ -2076,7 +2113,7 @@ void TestGitPanels() {
 void TestSidebars() {
     TemporarySettings config;
     std::ofstream(std::filesystem::path(config.Layout()))
-        << R"({"left":150,"right":170,"panels":{"panel.terminal":false,"panel.quick":false,"panel.pc":false}})";
+        << R"({"left":150,"right":170,"panels":{"panel.terminal":false,"panel.quick":false}})";
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(820, 430), "sidebar renderer");
     std::wstring opened;
@@ -2087,6 +2124,7 @@ void TestSidebars() {
     listing->complete = true;
     listing->rows.push_back(std::make_shared<Entry>(L"main.cpp", 32, false));
     bench.Show(listing);
+    bench.SetDrives(SampleDrives());
     std::vector<RemoteConnection> connections;
     for (uint32_t id = 1; id <= 8; ++id) {
         RemoteConnection conn;
@@ -2182,6 +2220,9 @@ void TestSidebars() {
         draw();
         if (dpi == 96) Check(renderer.SavePng(L"sidebar-narrow.png"), "save narrow sidebars");
         if (dpi == 120) Check(renderer.SavePng(L"sidebar-dark-125.png"), "save scaled sidebars");
+        const auto drive = bench.DropAt({path.x, 280});
+        Check(drive.directory == L"C:\\", "first sidebar drive visible");
+        CheckDriveLines(renderer, drive.highlight.Deflate({36, 0, 8, 0}));
         Check(bench.Wheel(path, -20), "right sidebar wheel");
         bench.Tick(1.f);
         draw();

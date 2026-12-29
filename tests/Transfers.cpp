@@ -96,6 +96,32 @@ void TestShell() {
     Check(hr == S_FALSE || hr == HRESULT_FROM_WIN32(ERROR_RETRY), "reject stale undo confirmation");
 }
 
+float CheckConfirmation(xgui::Renderer& renderer) {
+    auto* dialog = xgui::PopupHost::Instance().Top();
+    Check(dialog && dialog->Modal(), "confirmation dialog visible");
+    const auto card = dialog->Bounds();
+    const auto& style = dialog->Style();
+    const float padding = style.Number("dialog.padding", 24);
+    const float buttonTop = card.B() - padding - style.Number("dialog.button.height", 32);
+    const auto client = renderer.ClientRect();
+    Check(card.x >= client.x && card.R() <= client.R() && card.y >= client.y && card.B() <= client.B(),
+          "dialog fits client");
+    xgui::DrawList draw;
+    dialog->Paint(renderer, draw, style);
+    float height = 0;
+    for (const auto& cmd : draw.cmds) {
+        if (cmd.op != xgui::Op::Text) continue;
+        const auto text = renderer.TextBounds(cmd.a);
+        Check(cmd.f[0] >= card.x + padding - 1 && cmd.f[0] + text.w <= card.R() - padding + 1,
+              "confirmation text crosses card padding");
+        if (text.h < 32) continue;
+        Check(cmd.f[1] + text.h <= buttonTop - 16, "wrapped text overlaps confirmation buttons");
+        height = text.h;
+    }
+    Check(height >= 60, "long confirmation needs at least three lines");
+    return height;
+}
+
 void TestView() {
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(840, 520), "offscreen renderer");
@@ -146,6 +172,18 @@ void TestView() {
     popups.Tick(.3f);
     view.Draw(renderer, renderer.ClientRect());
     Check(popups.ModalBlocking() && requests.empty() && renderer.SavePng(L"undo-confirm.png"), "confirm before undo");
+    const float normalHeight = CheckConfirmation(renderer);
+    for (int dpi : {96, 120, 144, 192}) {
+        renderer.Resize(MulDiv(320, dpi, 96), MulDiv(460, dpi, 96), static_cast<float>(dpi));
+        popups.Attach(&renderer, renderer.ClientRect());
+        view.Draw(renderer, renderer.ClientRect());
+        Check(CheckConfirmation(renderer) > normalHeight, "narrower dialog reflows its message");
+        if (dpi == 144) Check(renderer.SavePng(L"undo-narrow-150.png"), "narrow undo preview");
+    }
+    renderer.Resize(840, 520, 96);
+    popups.Attach(&renderer, renderer.ClientRect());
+    view.Draw(renderer, renderer.ClientRect());
+    Check(CheckConfirmation(renderer) == normalHeight, "wider dialog returns to original line count");
     Check(popups.Key(VK_ESCAPE) && requests.empty() && view.SelectedCount() == 2, "cancel keeps selection");
     popups.Tick(.3f);
     view.OperationFinished({query(), {}});
@@ -164,6 +202,15 @@ void TestView() {
     view.Blur();
     view.OperationFinished({late, {}});
     Check(popups.Empty() && requests.empty(), "late reply must not take focus");
+    const auto name = std::wstring(195, L'W') + L"文档.txt";
+    show(path, true, {name.c_str()});
+    Check(view.Invoke("file.selectAll") && view.Invoke("file.delete"), "confirm long filename");
+    popups.Tick(.3f);
+    view.Draw(renderer, renderer.ClientRect());
+    Check(renderer.SavePng(L"recycle-long-name.png"), "long filename preview");
+    CheckConfirmation(renderer);
+    Check(popups.Key(VK_ESCAPE) && requests.empty(), "cancel recycle after reflow");
+    popups.Tick(.3f);
     show(L"sftp://1/", true, {});
     Check(!view.ActionEnabled("file.undo"), "no Windows undo for remote folders");
     show(kComputerPath, true, {});
