@@ -2,17 +2,23 @@
 
 交接日期：2026-12-29 · 本地分支：`main`
 
-最近的界面改动是 GitHub 公开仓库浏览和文件预览。开发约束见 [AGENTS.md](AGENTS.md)，用户设置见 [PLAN.md](PLAN.md#字号与字重)。
+最近的改动是本地传输冲突处理和系统撤销确认。开发约束见 [AGENTS.md](AGENTS.md)，用户设置见 [PLAN.md](PLAN.md#字号与字重)。
 
 ## 从哪里继续
 
 1. 先看 `git status --short --branch`、`git diff --cached` 和 `git diff`。交接时有两处既存改动：`src/ui/TerminalPanel.cpp` **已暂存**，`SeedOffscreenTest` 停止 PowerShell 后清空残余输出；`tests/Integration.cpp` **未暂存**，包含 `SampleDrives`、`CheckDriveLines` 和驱动器离屏回归。两处均未纳入 GitHub 提交，后续提交请保留各自的暂存状态。
 2. 当前 Release x64 安装目录为 `.build/package`。主程序、sidecar 和 8 个 VC 运行库共 10 个文件的 SHA-256 均与 `.build/Release` 中对应文件一致。
-3. **下一项：本地复制、移动的同名冲突处理与系统撤销。** 从 `src/main/FileOperations.cpp` 的 `IFileOperation` 调用入手，核对取消、部分失败时的操作回执、选区和提示。验收继续使用离屏渲染或隐藏窗口。
+3. [本地文件操作](PLAN.md#本地文件操作)已支持系统撤销确认和部分成功反馈。原生冲突对话框与实际撤销仍需专项验收，勿用自动化触发用户会话的真实撤销命令。
 4. 维护者已完成回归和压力测试，确认 DPI 显示正常。后续按[性能记录](PLAN.md#12-性能记录与优化)定位瓶颈、优化并复测。
 5. [GitHub 公开仓库](PLAN.md#github-仓库浏览与下载)待做分支和 Tag 切换、仓库收藏、文件夹递归下载。私有仓库不在计划内。[SFTP](PLAN.md#sftp-远程文件) 待做上传下载与文件管理、SSH 主机指纹校验、传输进度与任务管理。
 
 ## 最近改动与代码入口
+
+### 本地传输与系统撤销
+
+- `src/main/FileOperations.cpp` 在 `FileOperationQueue` 的 STA 线程调用 `IFileOperation`，为每个顶层项目保留独立的 `OperationSink`。有窗口所有者时请求 `FOFX_ADDUNDORECORD`，跨目录冲突由 Windows 处理。无窗口测试和同目录复制采用 `FOF_RENAMEONCOLLISION` 保留两份。
+- `file.undo` 先发 `QueryUndo`。`src/main/ShellMenu.cpp` 从 `IShellView` 的 `SVGIO_BACKGROUND` 获取系统 `undo` 命令。`FileView::ConfirmUndo` 显示系统命令标题，确认后才提交 `Undo`。后台重新检查命令是否可用、标题是否相同。Windows 撤销记录由整个会话共享，连续两次同类操作可能有相同的命令标题。
+- `FileView::OperationFinished` 显示完成、跳过和失败信息；同目录刷新时保留选区直到完整快照到达。`Workbench::OperationFinished` 根据发起标签 ID 分发回执，移动时一并检查来源和目标目录。Windows 不返回撤销涉及的目录，撤销请求成功后两栏的本地目录无监听时均需刷新。
 
 ### GitHub 公开仓库
 
@@ -133,6 +139,12 @@
 
 ## 验证记录
 
+2026-12-29，本地传输与系统撤销：
+
+- Release x64 构建成功，已安装到 `.build/package`，10 个文件均通过 SHA-256 对比。回归包含工作区既有的终端和驱动器测试改动。
+- 首次完整回归 30/31，`core.shellmenu` 再次出现动态子菜单为空。后台 STA 在读取菜单前增加 `CMF_SYNCCASCADEMENU`，请求 Windows 同步填充子菜单。随后完整回归 31/31 通过，`core.shellmenu` 另连续通过 3 次。
+- `tests/Transfers.cpp` 覆盖同名文件保留、部分失败、选区恢复和剪贴板标记。撤销验证读取真实系统菜单，使用不匹配的标题测试拒绝执行，离屏模拟确认和取消。未触发真实系统撤销或原生冲突对话框。
+
 2026-12-29，GitHub 公开仓库：
 
 - Release 构建、`go vet ./...`、模拟 HTTP、命名管道测试和 `github-live` 通过。联网验证了 `octocat/Hello-World` 根目录、固定提交的 README 预览和下载，第二次下载拒绝覆盖。另用 `.build/package-github` 中的 sidecar 读取 `unicode-org/icu` 的 `UnicodeData.txt`（2,243,593 字节），预览返回 131,072 字节并标记截断。断流、取消和限流使用模拟服务验证。
@@ -176,6 +188,8 @@ cmake --install .build --config Release --prefix .build/package
 | `ui.git` | 依赖 `git.exe`，以含提交和 `src` 的仓库根目录为工作目录。覆盖两个 Git 页签的非仓库提示、直接进入根目录、子目录往返、无提交仓库、切换到“此电脑”时丢弃未消费的结果 |
 | `ui.sidebars` | 左栏切页、滚动位置和选中页恢复，右栏分组折叠、目录标签、驱动器行间距、关闭命中、远程连接行、拖放高亮裁剪和 100%、125%、150%、200% 离屏状态 |
 | `core.operations`、`ui.operations` | 多源文件和嵌套目录复制、单文件移动、剪贴板替身及输入框焦点；空目录、筛选无结果和读取失败恢复入口 |
+| `core.transfers`、`core.fileclipboard` | 临时目录同名复制与移动、混合成功和失败、拒绝递归、查询系统撤销和拒绝不匹配的确认；隔离窗口站验证剪贴板的复制、剪切标记 |
+| `ui.transfers` | 离屏检查部分完成、取消、选区恢复、`Ctrl+Z` 确认和取消、失焦后的迟到响应，生成 `undo-confirm.png` |
 | `core.remote` | sidecar 握手、连接失败事件，以及远程面板重新连接入口 |
 | `ui.github` | 打开仓库、文件链接、路径编码、只读文本预览、超长单行、空文件、二进制提示、历史、窄栏与双栏下载回执 |
 
@@ -203,9 +217,9 @@ cmake --build .build --config Release --target FileDeckBench --parallel 2
 
 - **安装包**：含主程序、`filedeck-sidecar.exe` 和 app-local VC 运行库；全新环境启动和完整手动流程仍未验证。
 - **兼容性与性能**：Windows Server 2025 上的 Mica、DirectComposition 和字体回落仍待专项验证。维护者反馈的性能数据未独立复测。内存数据仅覆盖空载状态，10 万文件目录下的内存占用未验证。
-- **磁盘与文件操作**：空读卡器、无介质光驱和断开的映射盘已用模拟数据覆盖，真实设备仍待验证。尚未在可见资源管理器窗口中人工互拖，同名冲突和系统撤销仍需专项验收。
+- **磁盘与文件操作**：空读卡器、无介质光驱和断开的映射盘已用模拟数据覆盖，真实设备仍待验证。尚未验证与可见资源管理器窗口互拖、Windows 原生冲突对话框的替换和跳过，以及执行真实系统撤销后的文件变化。
 - **SFTP**：首版只读。`src/sidecar/server.go` 使用 `ssh.InsecureIgnoreHostKey()`，尚未校验服务器主机指纹，存在连接到冒充服务器的风险。
-- **间歇性测试失败**：`core.shellmenu` 的 `dynamic shell submenu` 曾多次在首次展开时返回空列表，单独重试通过，原因未确认。历史日志保留在 `.build/regression-shellmenu.log` 和 `.build/regression-random.log`。早前 `core.remote` 的 `remote sidecar ready` 也曾偶发失败。
+- **间歇性测试失败**：`core.shellmenu` 的 `dynamic shell submenu` 曾多次在首次展开时返回空列表，改为同步填充后仍需关注冷启动表现。历史日志保留在 `.build/regression-shellmenu.log` 和 `.build/regression-random.log`。早前 `core.remote` 的 `remote sidecar ready` 也曾偶发失败。
 
 ## 保留的开发约束
 

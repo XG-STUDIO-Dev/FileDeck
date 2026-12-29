@@ -44,6 +44,22 @@ std::wstring RemoteJoin(const std::wstring& base, std::wstring_view name) {
     return base + L"/" + std::wstring(name);
 }
 
+std::wstring TransferStatus(const FileOperationResult& result) {
+    const auto total = result.request.sources.size();
+    const std::wstring verb = result.request.kind == FileOperationKind::Move ? L"已移动" : L"已复制";
+    if (result.error.empty() && !result.skipped)
+        return total > 1 ? verb + L" " + std::to_wstring(total) + L" 个项目" : verb;
+
+    std::wstring status;
+    if (result.completed && result.completed < total)
+        status = verb + L" " + std::to_wstring(result.completed) + L"/" + std::to_wstring(total) + L" 项，";
+    if (result.skipped) {
+        status += L"已跳过 " + std::to_wstring(result.skipped) + L" 项";
+        if (!result.error.empty()) status += L"，";
+    }
+    return status + result.error;
+}
+
 std::wstring ReadFailure(const Listing& listing) {
     if (!listing.detail.empty()) return listing.detail;
     switch (listing.error) {
@@ -386,6 +402,9 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
         {"file.paste", L"粘贴", 0xE77F, shortcut::Ctrl | 'V',
             [this] { return CanOperate() && !focused_ && clipboardHooks_.has && clipboardHooks_.has(); },
             [this] { PasteClipboard(); }},
+        {"file.undo", L"撤销系统文件操作…", 0xE7A7, shortcut::Ctrl | 'Z',
+            [this] { return CanOperate() && !focused_ && !undoDialog_.IsOpen(); },
+            [this] { StartOperation({FileOperationKind::QueryUndo, current_->path}, L"正在查询系统撤销记录…"); }},
         {"file.rename", L"重命名", 0xE70F, VK_F2,
             [this] { return selection_.size() == 1 && CanOperate(); }, [this] { BeginRename(); }},
         {"folder.tags", L"编辑标签…", 0xE8EC, -1,
@@ -501,7 +520,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
     clearFilter_.SetText(L"清除筛选");
     for (auto* button : {&retry_, &clearFilter_}) button->SetVariant("secondary");
     AddMenu("menu.file", {"folder.address", "github.open", "folder.refresh", "folder.up", "", "file.open",
-                          "file.copy", "file.cut", "file.paste", "", "folder.new", "file.rename", "file.delete",
+                          "file.copy", "file.cut", "file.paste", "file.undo", "", "folder.new", "file.rename", "file.delete",
                           "", "pane.copy", "pane.move", "", "favorite.add", "app.close"});
     AddMenu("menu.view", {"view.details", "view.list", "view.medium", "view.large", "",
                           "view.split", "pane.focus", "", "folder.filter", "sort.name", "sort.type", "sort.time", "sort.size", "", "view.dark",
@@ -521,6 +540,14 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
     deleteDialog_.SetPrimaryText(L"移到回收站");
     deleteDialog_.SetCloseText(L"取消");
     deleteDialog_.SetOnClosed([this] { deleteDialog_.SetOnPrimary({}); });
+    undoDialog_.AttachTheme(&theme_);
+    undoDialog_.SetTitle(L"撤销系统文件操作？");
+    undoDialog_.SetPrimaryText(L"撤销");
+    undoDialog_.SetOnClose([this] {
+        operationStatus_ = L"已取消撤销";
+        layoutDirty_ = true;
+    });
+    undoDialog_.SetOnClosed([this] { undoDialog_.SetOnPrimary({}); });
     filter_.SetOnChange([this](const std::wstring&) {
         scroll_.ScrollTo(0);
         RebuildRows();
@@ -615,6 +642,10 @@ bool FileView::ContextMenu(std::optional<Point> point) {
         commands.push_back(&actions_.Get("folder.refresh"));
     } else if (selection_.empty()) {
         commands = {&actions_.Get("folder.new"), &actions_.Get("folder.refresh"), &actions_.Get("favorite.add")};
+        if (!AtRemote()) {
+            commands.push_back(&actions_.Get("file.paste"));
+            commands.push_back(&actions_.Get("file.undo"));
+        }
     } else {
         if (selection_.size() == 1) commands = {&actions_.Get("file.open"), &actions_.Get("file.rename")};
         if (ActionEnabled("folder.tags")) commands.push_back(&actions_.Get("folder.tags"));
@@ -744,6 +775,7 @@ void FileView::Visit(const std::wstring& path) {
     scroll_.ScrollTo(0);
     if (focused_ != &filter_) Blur();
     deleteDialog_.Close();
+    undoDialog_.Close();
     CancelShellMenu();
     followUp_ = FollowUp::None;
     githubTicket_ = 0;
@@ -1066,6 +1098,26 @@ void FileView::ConfirmDelete() {
     deleteDialog_.Open();
 }
 
+void FileView::ConfirmUndo(const FileOperationRequest& request) {
+    if (followUp_ != FollowUp::ConfirmUndo || !CanOperate() || focused_ || !PopupHost::Instance().Empty() ||
+        request.undoLabel.empty()) {
+        operationStatus_.clear();
+        followUp_ = FollowUp::None;
+        return;
+    }
+    Blur();
+    operationStatus_.clear();
+    undoDialog_.SetText(L"Windows 当前命令：“" + request.undoLabel +
+                        L"”。\n撤销记录与资源管理器共享，可能影响其他目录或程序的文件。撤销复制会移除副本。");
+    undoDialog_.SetOnPrimary([this, path = request.directory, label = request.undoLabel] {
+        if (!CanOperate() || current_->path != path || focused_) return;
+        FileOperationRequest undo{FileOperationKind::Undo, path};
+        undo.undoLabel = label;
+        StartOperation(std::move(undo), L"正在请求系统撤销…");
+    });
+    undoDialog_.Open();
+}
+
 std::vector<std::wstring> FileView::SelectedPaths() const {
     std::vector<std::wstring> paths;
     paths.reserve(selection_.size());
@@ -1156,29 +1208,48 @@ void FileView::StartOperation(FileOperationRequest request, std::wstring status)
     followUp_ = FollowUp::None;
     if (request.kind == FileOperationKind::NewFolder) followUp_ = FollowUp::Edit;
     if (request.kind == FileOperationKind::Rename) followUp_ = FollowUp::Select;
+    if (request.kind == FileOperationKind::QueryUndo) followUp_ = FollowUp::ConfirmUndo;
     layoutDirty_ = true;
     scroll_.Invalidate();
     operation_(std::move(request));
 }
 
-void FileView::OperationFinished(const FileOperationResult& result) {
-    if (Selecting() && result.request.kind != FileOperationKind::Open) CancelPointer();
+void FileView::OperationFinished(const FileOperationResult& result, bool allowDialog) {
+    if (Selecting() && result.request.kind != FileOperationKind::Open &&
+        result.request.kind != FileOperationKind::QueryUndo) CancelPointer();
     operationPending_ = false;
     layoutDirty_ = true;
     const auto& request = result.request;
     // 拖到子目录或其他标签时，目标目录与显示操作结果的发起目录不同。
     if (!current_ || current_->path != operationDirectory_) return;
-    if (!result.error.empty()) {
-        operationStatus_ = result.error;
-        followUp_ = FollowUp::None;
-        // Shell 批量操作可能在部分成功后中断；没有监听时需要重新核对目录。
-        if ((request.names.size() > 1 || request.sources.size() > 1) && !navigating_ && !current_->watching) {
+    const auto refresh = [this] {
+        if (!current_->watching && !navigating_) {
             navigating_ = true;
             open_(current_->path);
         }
+    };
+    const bool transfer = request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move;
+    if (!result.error.empty() && !transfer) {
+        operationStatus_ = result.error;
+        followUp_ = FollowUp::None;
+        // Shell 批量操作可能在部分成功后中断；没有监听时需要重新核对目录。
+        if (request.names.size() > 1) refresh();
         return;
     }
     switch (request.kind) {
+    case FileOperationKind::Copy:
+    case FileOperationKind::Move:
+        operationStatus_ = TransferStatus(result);
+        refresh();
+        return;
+    case FileOperationKind::QueryUndo:
+        if (!allowDialog) followUp_ = FollowUp::None;
+        ConfirmUndo(request);
+        return;
+    case FileOperationKind::Undo:
+        operationStatus_ = L"已请求系统撤销";
+        refresh();
+        return;
     case FileOperationKind::Open: operationStatus_.clear(); return;
     case FileOperationKind::Rename: operationStatus_ = L"已重命名"; break;
     case FileOperationKind::Recycle:
@@ -1186,21 +1257,6 @@ void FileView::OperationFinished(const FileOperationResult& result) {
             L"已将 " + std::to_wstring(request.names.size()) + L" 个项目移到回收站" : L"已移到回收站";
         break;
     case FileOperationKind::NewFolder: operationStatus_ = L"已创建文件夹"; break;
-    case FileOperationKind::Copy:
-        operationStatus_ = request.sources.size() > 1 ?
-            L"已复制 " + std::to_wstring(request.sources.size()) + L" 个项目" : L"已复制";
-        break;
-    case FileOperationKind::Move:
-        operationStatus_ = request.sources.size() > 1 ?
-            L"已移动 " + std::to_wstring(request.sources.size()) + L" 个项目" : L"已移动";
-        break;
-    }
-    if (request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move) {
-        if (!current_->watching && !navigating_) {
-            navigating_ = true;
-            open_(current_->path);
-        }
-        return;
     }
     if (navigating_) return;
     if (!request.names.empty() && !selection_.empty()) {
@@ -1213,10 +1269,7 @@ void FileView::OperationFinished(const FileOperationResult& result) {
     }
     selectName_ = request.newName;
     SelectResult();
-    if (!current_->watching) {
-        navigating_ = true;
-        open_(current_->path);
-    }
+    refresh();
 }
 
 void FileView::SelectResult() {
@@ -1391,6 +1444,7 @@ void FileView::SetAnimations(bool enabled) {
     for (auto* input : {&address_, &filter_, &rename_}) input->SetAnimations(enabled);
     contextMenu_.SetTiming(enabled ? .12f : 0.f, enabled ? .08f : 0.f);
     deleteDialog_.SetTiming(enabled ? .18f : 0.f, enabled ? .10f : 0.f);
+    undoDialog_.SetTiming(enabled ? .18f : 0.f, enabled ? .10f : 0.f);
     if (!enabled) {
         viewPosition_.Jump(static_cast<float>(viewMode_));
         rowHover_.Finish();
@@ -1563,6 +1617,8 @@ void FileView::RebuildRows() {
 void FileView::Show(Snapshot snapshot) {
     if (!snapshot) return;
     const bool pathChanged = !current_ || current_->path != snapshot->path;
+    // 同目录刷新时，尚未枚举到的项目可能仍在磁盘上。等完整快照再按名称和类型恢复选区。
+    if (!pathChanged && !AtRemote() && current_->complete && !snapshot->complete && !selection_.empty()) return;
     if (marquee_) {
         // 拖动期间保持行号稳定，松手后按名称将选区映射到最新目录快照。
         if (!pathChanged) {
@@ -2537,6 +2593,7 @@ void FileView::Blur() {
     ClearKeyboardFocus();
     if (Selecting()) CancelPointer();
     CancelShellMenu();
+    undoDialog_.Close();
     followUp_ = FollowUp::None;
     if (!focused_) return;
     layoutDirty_ = true;

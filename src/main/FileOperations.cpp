@@ -1,5 +1,6 @@
 #include "main/FileOperations.h"
 #include "main/FileDrag.h"
+#include "main/ShellMenu.h"
 
 #include <shellapi.h>
 #include <shlobj.h>
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 
 namespace filedeck {
@@ -24,21 +26,35 @@ bool EqualInsensitive(std::wstring_view a, std::wstring_view b) {
                                 b.data(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
 }
 
-// Shell 可能因卷类型、大小或回收站策略改用永久删除。只接受可回收的操作。
+bool Completed(HRESULT hr) {
+    return hr == S_OK || hr == COPYENGINE_S_DONT_PROCESS_CHILDREN || hr == COPYENGINE_S_MERGE ||
+           hr == COPYENGINE_S_KEEP_BOTH || hr == COPYENGINE_S_ALREADY_DONE;
+}
+
 class OperationSink final : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IFileOperationProgressSink> {
 public:
+    explicit OperationSink(bool recycle) : recycleOnly(recycle) {}
+
+    const bool recycleOnly;
     HRESULT result = E_PENDING;
 
+    void Record(HRESULT hr) {
+        if (hr == COPYENGINE_S_PENDING || hr == COPYENGINE_S_PENDING_BATCH_COPY || hr == COPYENGINE_S_PENDING_DELETE)
+            return;
+        if (result == E_PENDING || Completed(result) || (SUCCEEDED(result) && FAILED(hr))) result = hr;
+    }
+
     IFACEMETHODIMP PreDeleteItem(DWORD flags, IShellItem*) override {
-        if (flags & TSF_DELETE_RECYCLE_IF_POSSIBLE) return S_OK;
+        // Shell 可能因卷类型、大小或回收站策略改用永久删除。只接受可回收的操作。
+        if (!recycleOnly || (flags & TSF_DELETE_RECYCLE_IF_POSSIBLE)) return S_OK;
         return result = COPYENGINE_E_RECYCLE_FORCE_NUKE;
     }
     IFACEMETHODIMP PostDeleteItem(DWORD, IShellItem*, HRESULT hr, IShellItem*) override {
-        if (result == E_PENDING || result == S_OK || result == COPYENGINE_S_DONT_PROCESS_CHILDREN) result = hr;
+        Record(hr);
         return S_OK;
     }
     IFACEMETHODIMP PostRenameItem(DWORD, IShellItem*, LPCWSTR, HRESULT hr, IShellItem*) override {
-        result = hr;
+        Record(hr);
         return S_OK;
     }
     IFACEMETHODIMP StartOperations() override { return S_OK; }
@@ -46,12 +62,12 @@ public:
     IFACEMETHODIMP PreRenameItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
     IFACEMETHODIMP PreMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return S_OK; }
     IFACEMETHODIMP PostMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT hr, IShellItem*) override {
-        result = hr;
+        Record(hr);
         return S_OK;
     }
     IFACEMETHODIMP PreCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return S_OK; }
     IFACEMETHODIMP PostCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT hr, IShellItem*) override {
-        result = hr;
+        Record(hr);
         return S_OK;
     }
     IFACEMETHODIMP PreNewItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
@@ -62,32 +78,60 @@ public:
     IFACEMETHODIMP ResumeTimer() override { return S_OK; }
 };
 
-HRESULT ShellOperation(HWND owner, const FileOperationRequest& request) {
+HRESULT ShellOperation(HWND owner, FileOperationResult& result) {
+    const auto& request = result.request;
     ComPtr<IFileOperation> op;
     HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&op));
     if (FAILED(hr)) return hr;
     if (owner && FAILED(hr = op->SetOwnerWindow(owner))) return hr;
 
     const bool recycle = request.kind == FileOperationKind::Recycle;
-    DWORD flags = FOF_NO_CONNECTED_ELEMENTS | FOF_NOERRORUI | FOFX_EARLYFAILURE;
-    flags |= owner ? (FOFX_ADDUNDORECORD | FOFX_SHOWELEVATIONPROMPT) : FOF_SILENT;
+    const bool move = request.kind == FileOperationKind::Move;
+    const bool transfer = move || request.kind == FileOperationKind::Copy;
+    DWORD flags = FOF_NO_CONNECTED_ELEMENTS;
+    if (owner) flags |= FOFX_ADDUNDORECORD | FOFX_SHOWELEVATIONPROMPT;
+    else flags |= FOF_SILENT;
+    if (!transfer || !owner) flags |= FOF_NOERRORUI | FOFX_EARLYFAILURE;
     if (recycle) flags |= FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING | FOF_NOCONFIRMATION;
+    if (transfer) {
+        // 正常跨目录传输由 Shell 询问冲突；同目录复制和无窗口操作始终保留两份。
+        if (!owner || (!move && std::ranges::all_of(request.sources, [&](const auto& path) {
+                return EqualInsensitive(xgfs::Parent(path), request.directory);
+            }))) flags |= FOF_RENAMEONCOLLISION | FOFX_PRESERVEFILEEXTENSIONS;
+    }
     hr = op->SetOperationFlags(flags);
     if (FAILED(hr)) return hr;
-    auto sink = Make<OperationSink>();
-    if (!sink) return E_OUTOFMEMORY;
     ComPtr<IShellItem> destination;
-    const bool transfer = request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move;
     if (transfer) {
         hr = SHCreateItemFromParsingName(request.directory.c_str(), nullptr, IID_PPV_ARGS(&destination));
         if (FAILED(hr)) return hr;
     }
     const auto& items = transfer ? request.sources : request.names;
+    // 每个顶层项目独立记账，但整批只执行一次，保留 Shell 的批量冲突选择和撤销记录。
+    std::vector<ComPtr<OperationSink>> sinks;
+    sinks.reserve(items.size());
+    std::unordered_set<std::wstring> parents;
+    HRESULT failure = S_OK;
     for (const auto& source : items) {
+        if (move) {
+            const auto parent = xgfs::Parent(source);
+            if (EqualInsensitive(parent, request.directory)) {
+                ++result.skipped;
+                continue;
+            }
+            if (parents.insert(parent).second) result.moveSourceDirectories.push_back(parent);
+        }
         ComPtr<IShellItem> item;
         const auto path = transfer ? source : xgfs::Join(request.directory, source);
         hr = SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item));
+        if (transfer && (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
+                         hr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND))) {
+            failure = hr;
+            continue;
+        }
         if (FAILED(hr)) return hr;
+        auto& sink = sinks.emplace_back(Make<OperationSink>(recycle));
+        if (!sink) return E_OUTOFMEMORY;
         if (transfer) {
             hr = request.kind == FileOperationKind::Copy ?
                 op->CopyItem(item.Get(), destination.Get(), nullptr, sink.Get()) :
@@ -98,20 +142,34 @@ HRESULT ShellOperation(HWND owner, const FileOperationRequest& request) {
         }
         if (FAILED(hr)) return hr;
     }
+    if (sinks.empty()) return failure;
     hr = op->PerformOperations();
-    if (sink->result != E_PENDING && FAILED(sink->result)) return sink->result;
-    if (FAILED(hr)) return hr;
     BOOL aborted = FALSE;
-    hr = op->GetAnyOperationsAborted(&aborted);
+    const HRESULT checked = op->GetAnyOperationsAborted(&aborted);
+    for (const auto& sink : sinks) {
+        const HRESULT item = sink->result;
+        if (Completed(item)) ++result.completed;
+        else if (transfer && item == COPYENGINE_S_USER_IGNORED) ++result.skipped;
+        else if (item != E_PENDING && FAILED(item) && SUCCEEDED(failure)) failure = item;
+    }
+    if (FAILED(failure)) return failure;
     if (FAILED(hr)) return hr;
-    // 整个目录改名成功时 Shell 返回 DONT_PROCESS_CHILDREN。
-    if (aborted || (sink->result != S_OK && sink->result != COPYENGINE_S_DONT_PROCESS_CHILDREN))
+    if (FAILED(checked)) return checked;
+    if (result.completed + result.skipped != items.size() || (aborted && result.completed == sinks.size()))
         return HRESULT_FROM_WIN32(ERROR_CANCELLED);
     return S_OK;
 }
 
-HRESULT Execute(HWND owner, FileOperationRequest& request) {
+HRESULT Execute(HWND owner, FileOperationResult& result) {
+    auto& request = result.request;
     if (request.directory.empty()) return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
+    if (request.kind == FileOperationKind::QueryUndo || request.kind == FileOperationKind::Undo) {
+        const bool invoke = request.kind == FileOperationKind::Undo;
+        const auto hr = ShellUndo(owner, request.directory, invoke, request.undoLabel);
+        if (hr == S_FALSE) result.error = invoke ? L"系统未执行撤销" : L"没有可撤销的系统文件操作";
+        if (hr == HRESULT_FROM_WIN32(ERROR_RETRY)) result.error = L"系统撤销记录已改变，请重新确认";
+        return hr;
+    }
     if (request.kind == FileOperationKind::NewFolder) {
         // 在磁盘上独占创建，连续新建时无需等待上一条监听通知。
         for (int i = 1; i <= 10000; ++i) {
@@ -125,11 +183,16 @@ HRESULT Execute(HWND owner, FileOperationRequest& request) {
         return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
     }
     if (request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move) {
-        if (request.directory.empty() || request.sources.empty()) return HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);
-        if (std::any_of(request.sources.begin(), request.sources.end(),
-                        [](const auto& path) { return path.empty(); }))
-            return HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);
-        return ShellOperation(owner, request);
+        if (request.sources.empty()) return E_INVALIDARG;
+        request.directory = xgfs::Normalize(request.directory);
+        for (auto& path : request.sources) {
+            if (path.empty()) return E_INVALIDARG;
+            path = xgfs::Normalize(path);
+            const std::wstring_view target = request.directory;
+            if (EqualInsensitive(target.substr(0, path.size()), path) &&
+                (target.size() == path.size() || target[path.size()] == L'\\')) return COPYENGINE_E_DEST_SUBTREE;
+        }
+        return ShellOperation(owner, result);
     }
     if (request.names.empty() || (request.kind != FileOperationKind::Recycle && request.names.size() != 1) ||
         !std::all_of(request.names.begin(), request.names.end(), IsValidFileName))
@@ -144,19 +207,38 @@ HRESULT Execute(HWND owner, FileOperationRequest& request) {
             xgfs::Exists(xgfs::Join(request.directory, request.newName)))
             return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
     }
-    return ShellOperation(owner, request);
+    return ShellOperation(owner, result);
 }
 
 std::wstring ErrorText(HRESULT hr) {
     switch (hr) {
     case S_OK: return {};
     case HRESULT_FROM_WIN32(ERROR_INVALID_NAME): return L"名称无效";
+    case COPYENGINE_E_SAME_FILE:
+    case COPYENGINE_E_DEST_SAME_TREE: return L"源和目标相同";
+    case COPYENGINE_E_DEST_SUBTREE: return L"不能传送到项目本身或其子目录";
+    case COPYENGINE_E_FLD_IS_FILE_DEST:
+    case COPYENGINE_E_FILE_IS_FLD_DEST: return L"目标中有同名项目，文件和文件夹无法互相替换";
+    case COPYENGINE_E_ALREADY_EXISTS_NORMAL:
+    case COPYENGINE_E_ALREADY_EXISTS_FOLDER:
+    case COPYENGINE_E_ALREADY_EXISTS_READONLY:
+    case COPYENGINE_E_ALREADY_EXISTS_SYSTEM:
+    case HRESULT_FROM_WIN32(ERROR_FILE_EXISTS):
     case HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS): return L"已存在同名项目";
+    case COPYENGINE_E_PATH_NOT_FOUND_SRC:
+    case COPYENGINE_E_PATH_NOT_FOUND_DEST:
     case HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND):
     case HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND): return L"项目已不存在";
+    case COPYENGINE_E_DISK_FULL:
+    case HRESULT_FROM_WIN32(ERROR_DISK_FULL): return L"目标磁盘空间不足";
+    case COPYENGINE_E_ACCESS_DENIED_SRC:
+    case COPYENGINE_E_ACCESS_DENIED_DEST:
     case E_ACCESSDENIED: return L"没有操作权限";
+    case COPYENGINE_E_SHARING_VIOLATION_SRC:
+    case COPYENGINE_E_SHARING_VIOLATION_DEST:
     case HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION): return L"项目正被其他程序使用";
     case E_ABORT:
+    case COPYENGINE_E_CANCELLED:
     case HRESULT_FROM_WIN32(ERROR_CANCELLED):
     case COPYENGINE_E_USER_CANCELLED: return L"操作已取消";
     case COPYENGINE_E_RECYCLE_FORCE_NUKE:
@@ -214,7 +296,7 @@ std::deque<FileOperationResult> FileOperationQueue::Take() {
 }
 
 void FileOperationQueue::Run() {
-    const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const auto com = OleInitialize(nullptr);
     for (;;) {
         FileOperationResult result;
         {
@@ -224,8 +306,8 @@ void FileOperationQueue::Run() {
             result.request = std::move(queue_.front());
             queue_.pop_front();
         }
-        const auto hr = FAILED(com) ? com : Execute(owner_, result.request);
-        result.error = ErrorText(hr);
+        const auto hr = FAILED(com) ? com : Execute(owner_, result);
+        if (result.error.empty()) result.error = ErrorText(hr);
         bool notify;
         {
             std::lock_guard lock(mutex_);
@@ -235,7 +317,7 @@ void FileOperationQueue::Run() {
         }
         if (notify) notify_();
     }
-    if (SUCCEEDED(com)) CoUninitialize();
+    if (SUCCEEDED(com)) OleUninitialize();
 }
 
 namespace {
@@ -290,8 +372,13 @@ bool ReadClipboardData(ClipboardFiles& files) {
     }
     const UINT effectFormat = RegisterClipboardFormatW(kPreferredDropEffect);
     if (effectFormat) {
-        if (const auto effect = static_cast<const DWORD*>(GetClipboardData(effectFormat)))
-            files.move = (*effect & DROPEFFECT_MOVE) != 0;
+        const auto memory = GetClipboardData(effectFormat);
+        if (memory && GlobalSize(memory) >= sizeof(DWORD)) {
+            if (const auto effect = static_cast<const DWORD*>(GlobalLock(memory))) {
+                files.move = (*effect & DROPEFFECT_MOVE) != 0;
+                GlobalUnlock(memory);
+            }
+        }
     }
     CloseClipboard();
     return !files.paths.empty();
@@ -314,7 +401,7 @@ Microsoft::WRL::ComPtr<IDataObject> CreateFileDragData(const std::vector<std::ws
 }
 
 bool SetClipboardFiles(const std::vector<std::wstring>& paths, bool move) {
-    if (paths.empty() || !OpenClipboard(nullptr)) return false;
+    if (paths.empty() || !OpenClipboard(GetActiveWindow())) return false;
     if (!EmptyClipboard()) {
         CloseClipboard();
         return false;

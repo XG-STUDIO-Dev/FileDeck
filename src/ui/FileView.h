@@ -148,7 +148,7 @@ public:
     xgui::Rect MenuAnchor() const { return contextMenu_.Anchor(); }
     void UpdateMenu(ShellUpdate update);
     void Blur();
-    void OperationFinished(const FileOperationResult& result);
+    void OperationFinished(const FileOperationResult& result, bool allowDialog = true);
     bool Wheel(xgui::Point point, float steps);
     int Cursor() const;
     int OpenMenuIndex() const { return menuBar_.OpenIndex(); }
@@ -219,6 +219,7 @@ private:
     void BeginRename();
     void SubmitRename();
     void ConfirmDelete();
+    void ConfirmUndo(const FileOperationRequest& request);
     std::vector<std::wstring> SelectedPaths() const;
     bool CanTransferToOther() const;
     void TransferToOther(bool move);
@@ -310,11 +311,11 @@ private:
     xgui::BreadcrumbBar crumbs_;
     ToolbarInput address_, filter_, rename_;
     xgui::ScrollView scroll_;
-    xgui::Dialog deleteDialog_;
+    xgui::Dialog deleteDialog_, undoDialog_;
     std::wstring operationStatus_;
     std::wstring operationDirectory_;
     std::wstring selectName_;
-    enum class FollowUp { None, Select, Edit };
+    enum class FollowUp { None, Select, Edit, ConfirmUndo };
     FollowUp followUp_ = FollowUp::None;
     bool navigating_ = false;
     bool openingGitHub_ = false;

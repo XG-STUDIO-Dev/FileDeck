@@ -157,11 +157,15 @@ struct Context {
         return {};
     }
 
-    bool Build(HWND owner, bool extended, const std::atomic<uint64_t>& loading, uint64_t session) {
+    bool BindFolder(ComPtr<IShellFolder>& folder) {
         ComPtr<IShellItem> item;
+        return menu && SUCCEEDED(SHCreateItemFromParsingName(target.directory.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
+               SUCCEEDED(item->BindToHandler(nullptr, BHID_SFObject, IID_PPV_ARGS(&folder)));
+    }
+
+    bool Build(HWND owner, bool extended, const std::atomic<uint64_t>& loading, uint64_t session) {
         ComPtr<IShellFolder> folder;
-        if (!menu || FAILED(SHCreateItemFromParsingName(target.directory.c_str(), nullptr, IID_PPV_ARGS(&item))) ||
-            FAILED(item->BindToHandler(nullptr, BHID_SFObject, IID_PPV_ARGS(&folder)))) return false;
+        if (!BindFolder(folder)) return false;
         if (target.rows.empty()) {
             if (FAILED(folder->CreateViewObject(owner, IID_PPV_ARGS(&shell)))) return false;
         } else {
@@ -183,7 +187,9 @@ struct Context {
                 return false;
         }
         if (FAILED(shell.As(&menu3))) shell.As(&menu2);
-        UINT flags = target.rows.size() == 1 ? CMF_CANRENAME : CMF_NORMAL;
+        // 后台 STA 在 WM_INITMENUPOPUP 返回后立即读取菜单，不能等原生菜单后续异步填充。
+        UINT flags = CMF_SYNCCASCADEMENU;
+        if (target.rows.size() == 1) flags |= CMF_CANRENAME;
         if (extended) flags |= CMF_EXTENDEDVERBS;
         return SUCCEEDED(shell->QueryContextMenu(menu, 0, first, last, flags));
     }
@@ -269,7 +275,7 @@ struct Context {
                     if (target.rows.empty()) {
                         if (is(CMDSTR_NEWFOLDERW) ||
                             is(L"{0001DEAD-9BF7-4CFA-8A5C-DE8679340002}")) newFolder = entry.title;
-                        if (is(L"refresh")) continue;
+                        if (is(L"refresh") || is(L"undo") || is(L"paste")) continue;
                     } else if (is(L"delete") || is(L"rename") || (is(L"open") && target.rows.size() == 1)) {
                         continue;
                     }
@@ -315,6 +321,42 @@ struct Context {
     }
 };
 
+}
+
+HRESULT ShellUndo(HWND owner, const std::wstring& directory, bool invoke, std::wstring& label) {
+    if (invoke && (!IsWindow(owner) || label.empty())) return E_INVALIDARG;
+    ComPtr<IShellFolder> folder;
+    ComPtr<IShellView> view;
+    Context context;
+    context.target.directory = directory;
+    // 撤销由系统文件夹视图提供，直接取文件夹的 IContextMenu 会缺少该命令。
+    if (!context.BindFolder(folder) || FAILED(folder->CreateViewObject(owner, IID_PPV_ARGS(&view))) ||
+        FAILED(view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&context.shell))) ||
+        FAILED(context.shell->QueryContextMenu(context.menu, 0, first, last, CMF_NORMAL))) return E_FAIL;
+    if (FAILED(context.shell.As(&context.menu3))) context.shell.As(&context.menu2);
+    context.Message(WM_INITMENUPOPUP, context.menu, 0);
+    context.initialized.push_back(context.menu);
+    const int count = GetMenuItemCount(context.menu);
+    for (int i = 0; i < count; ++i) {
+        wchar_t text[512]{};
+        MENUITEMINFOW mi{sizeof(mi)};
+        mi.fMask = MIIM_ID | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU;
+        mi.dwTypeData = text;
+        mi.cch = 511;
+        if (!GetMenuItemInfoW(context.menu, i, TRUE, &mi) || mi.hSubMenu || (mi.fState & MFS_DISABLED) ||
+            _wcsicmp(context.Verb(mi.wID).c_str(), L"undo")) continue;
+        const std::wstring_view raw(text);
+        const auto caption = Caption(raw.substr(0, raw.find(L'\t')));
+        if (caption.empty()) continue;
+        if (!invoke) {
+            label = caption;
+            return S_OK;
+        }
+        // Windows 的撤销栈由整个会话共享，确认期间其他程序也可能改变栈顶。
+        if (caption != label) return HRESULT_FROM_WIN32(ERROR_RETRY);
+        return context.Invoke(owner, {ShellRequest::Choose, 0, mi.wID});
+    }
+    return S_FALSE;
 }
 
 ShellMenu::ShellMenu(HWND owner, UINT notify)

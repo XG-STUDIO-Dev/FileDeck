@@ -794,16 +794,25 @@ void Workbench::UpdateMenu(ShellUpdate update) {
 void Workbench::OperationFinished(const FileOperationResult& result) {
     for (auto& tab : fileTabs_) {
         if (tab->id != result.request.origin) continue;
-        tab->view->OperationFinished(result);
-        if (tab != fileTabs_[activeFile_] && tab.get() != otherFile_ && result.request.kind != FileOperationKind::Open &&
-            (tab->requested == result.request.directory || result.request.kind == FileOperationKind::Move))
+        const auto kind = result.request.kind;
+        const bool foreground = tab == fileTabs_[activeFile_] && !settingsOpen_ && !remoteOpen_ &&
+                                !paletteOpen_ && !termFocused_;
+        tab->view->OperationFinished(result, foreground);
+        if (tab != fileTabs_[activeFile_] && tab.get() != otherFile_ && kind != FileOperationKind::Open &&
+            kind != FileOperationKind::QueryUndo && (tab->requested == result.request.directory || kind == FileOperationKind::Move))
             tab->refreshOnActivate = true;
-        if (result.request.kind == FileOperationKind::Copy || result.request.kind == FileOperationKind::Move) {
+        const bool undo = kind == FileOperationKind::Undo && result.error.empty();
+        if (kind == FileOperationKind::Copy || kind == FileOperationKind::Move || undo) {
             const auto target = PathCompareKey(result.request.directory);
             for (const auto& dest : fileTabs_) {
-                if (dest == tab || PathCompareKey(dest->requested) != target) continue;
+                if (dest == tab || dest->requested == kComputerPath || dest->requested.starts_with(L"sftp://") ||
+                    IsGitHubPath(dest->requested)) continue;
+                const auto path = PathCompareKey(dest->requested);
+                if (!undo && path != target && !std::ranges::any_of(result.moveSourceDirectories,
+                    [&](const auto& source) { return PathCompareKey(source) == path; })) continue;
                 if (dest != fileTabs_[activeFile_] && dest.get() != otherFile_) dest->refreshOnActivate = true;
-                else if (dest->view->AcceptsFiles() && !dest->view->Current()->watching)
+                else if (dest->view->AcceptsFiles() && !dest->view->Current()->watching &&
+                         dest->view->Current()->path == dest->requested)
                     dest->view->Invoke("folder.refresh");
             }
         }
@@ -1257,7 +1266,7 @@ void Workbench::SaveLayout() const {
 
 void Workbench::FillOpMenu(Menu& menu) {
     if (!settings_.animations) menu.SetTiming(0, 0);
-    static const char* const ids[] = {"file.open", "file.copy", "file.cut", "file.paste", "", "file.rename",
+    static const char* const ids[] = {"file.open", "file.copy", "file.cut", "file.paste", "file.undo", "", "file.rename",
                                       "file.delete", "", "folder.new", "folder.refresh", "folder.up", "folder.address",
                                       "folder.filter", "favorite.add", "", "app.settings", "file.selectAll",
                                       "", "view.split", "pane.focus", "pane.copy", "pane.move"};

@@ -23,6 +23,8 @@ enum class FileOperationKind {
     NewFolder,
     Copy,
     Move,
+    QueryUndo,
+    Undo,
 };
 
 struct FileOperationRequest {
@@ -32,11 +34,15 @@ struct FileOperationRequest {
     std::wstring newName;
     std::vector<std::wstring> sources;
     uint64_t origin = 0;  // 由请求方标识，队列随回执原样返回。
+    std::wstring undoLabel;
 };
 
 struct FileOperationResult {
     FileOperationRequest request;
     std::wstring error;
+    size_t completed = 0;
+    size_t skipped = 0;
+    std::vector<std::wstring> moveSourceDirectories;
 };
 
 class FileOperationQueue {

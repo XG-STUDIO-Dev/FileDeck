@@ -11,6 +11,8 @@
 
 namespace filedeck {
 
+HRESULT ShellUndo(HWND owner, const std::wstring& directory, bool invoke, std::wstring& label);
+
 struct ShellTarget {
     std::wstring directory;
     std::vector<Row> rows; // 空集合表示当前目录的背景菜单。
