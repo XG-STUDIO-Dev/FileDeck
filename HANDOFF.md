@@ -240,4 +240,4 @@ cmake --build .build --config Release --target FileDeckBench --parallel 2
 
 - 所有界面验收使用离屏渲染；必须提供 HWND 时只创建隐藏窗口。不要在用户桌面直接启动可见的 `FileDeck.exe`。
 - 目录枚举、Shell 查询、文件操作和网络请求留在后台。复制和移动沿用 `FileOperationQueue`、`IFileOperation`、`CF_HDROP` 与 `Preferred DropEffect`。相关提交：`0d89b9c`、`10e07b8`、`7751fb3`。
-- 每轮按改动范围验证，只暂存本轮文件并本地提交。排除 `.build/`、日志和临时截图，不添加远端、不推送。
+- 每轮按改动范围验证，只暂存本轮文件并本地提交。排除 `.build/`、日志和临时截图。远端为 `origin`（`XG-STUDIO-Dev/FileDeck`），仓库以 Apache-2.0 开源。
