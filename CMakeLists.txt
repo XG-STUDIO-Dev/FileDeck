@@ -155,6 +155,8 @@ if(BUILD_TESTING)
     # 手动性能测量会创建 10 万个临时文件，不随常规回归运行。
     add_executable(FileDeckBench EXCLUDE_FROM_ALL tests/LocalBenchmark.cpp)
     target_link_libraries(FileDeckBench PRIVATE filedeck_lib psapi)
+    add_executable(FileDeckWindowBaseline EXCLUDE_FROM_ALL tests/WindowBaseline.cpp)
+    target_link_libraries(FileDeckWindowBaseline PRIVATE filedeck_lib psapi)
     add_executable(FileDeckTests tests/Integration.cpp)
     target_link_libraries(FileDeckTests PRIVATE filedeck_lib)
     add_executable(FileDeckCloneTests tests/Clone.cpp)
