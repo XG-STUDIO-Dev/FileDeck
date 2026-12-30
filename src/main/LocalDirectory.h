@@ -56,9 +56,10 @@ struct Entry {
 using Row = std::shared_ptr<const Entry>;
 
 struct RecycleInfo {
-    std::string id;   // Shell 子项标识，仅在内存中传递，不当成文件路径解析。
+    std::string id;   // Shell 子项标识或物理回收站路径，仅在内存中传递。
     std::wstring folder;
     std::wstring parsingName;
+    bool shellIdentity = true;
 };
 
 struct FilePreview {

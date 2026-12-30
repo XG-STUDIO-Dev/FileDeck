@@ -119,8 +119,8 @@ target_include_directories(filedeck_lib PUBLIC src)
 target_compile_features(filedeck_lib PUBLIC cxx_std_20)
 target_compile_definitions(filedeck_lib PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(filedeck_lib PUBLIC /utf-8 /permissive- /W4)
-target_link_libraries(filedeck_lib PUBLIC XGCORE::xgcore XGUI::xgui XGUI::fluent2 shell32 ole32
-                      PRIVATE filedeck_vterm libgit2package propsys oleaut32)
+target_link_libraries(filedeck_lib PUBLIC XGCORE::xgcore XGUI::xgui XGUI::fluent2 shell32 ole32 advapi32
+                       PRIVATE filedeck_vterm libgit2package propsys oleaut32)
 
 add_executable(FileDeck WIN32 src/main/Main.cpp)
 target_link_libraries(FileDeck PRIVATE filedeck_lib imm32)
