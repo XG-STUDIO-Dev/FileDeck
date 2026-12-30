@@ -40,6 +40,23 @@ TerminalProcess::~TerminalProcess() {
 }
 
 bool TerminalProcess::Start(const std::wstring& cwd, int cols, int rows, std::wstring shell) {
+    if (started_ || starting_.load()) return false;
+    return StartCore(cwd, cols, rows, std::move(shell));
+}
+
+bool TerminalProcess::StartAsync(const std::wstring& cwd, int cols, int rows, std::wstring shell) {
+    if (started_ || starting_.exchange(true)) return false;
+    cancelStart_.store(false);
+    if (starter_.joinable()) starter_.join();
+    starter_ = std::thread([this, cwd, cols, rows, shell = std::move(shell)]() mutable {
+        StartCore(cwd, cols, rows, std::move(shell));
+        starting_.store(false);
+        if (notify_) notify_();
+    });
+    return true;
+}
+
+bool TerminalProcess::StartCore(const std::wstring& cwd, int cols, int rows, std::wstring shell) {
     if (started_) return false;
     cols = std::max(1, cols);
     rows = std::max(1, rows);
@@ -59,6 +76,9 @@ bool TerminalProcess::Start(const std::wstring& cwd, int cols, int rows, std::ws
     if (FAILED(hr) || !hpc) {
         CloseHandle(inWrite);
         CloseHandle(outRead);
+        std::lock_guard lock(inMutex_);
+        inQueue_.clear();
+        inBytes_ = 0;
         return false;
     }
 
@@ -85,44 +105,59 @@ bool TerminalProcess::Start(const std::wstring& cwd, int cols, int rows, std::ws
         const DWORD attr = GetFileAttributesW(cwd.c_str());
         if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) workDir = cwd.c_str();
     }
-    if (ok) {
+    if (ok && !cancelStart_.load()) {
         ok = CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, FALSE,
                             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT, nullptr, workDir,
                             &si.StartupInfo, &pi) != FALSE;
+    } else {
+        ok = false;
     }
     DeleteProcThreadAttributeList(attrs);
-    if (!ok) {
+    if (!ok || cancelStart_.load()) {
+        if (pi.hProcess) {
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hProcess);
+        }
+        if (pi.hThread) CloseHandle(pi.hThread);
         ClosePseudoConsole(hpc);
         CloseHandle(inWrite);
         CloseHandle(outRead);
+        std::lock_guard lock(inMutex_);
+        inQueue_.clear();
+        inBytes_ = 0;
         return false;
     }
     CloseHandle(pi.hThread);
 
     {
+        // 保留启动期间已排队的输入，避免用户在 PowerShell 尚未就绪时敲的键被丢掉。
         std::lock_guard lock(inMutex_);
-        inQueue_.clear();
-        inBytes_ = 0;
         stopping_ = false;
     }
     {
         std::lock_guard lock(outMutex_);
         out_.clear();
     }
-    hpc_ = hpc;
-    inWrite_ = inWrite;
-    outRead_ = outRead;
-    process_ = pi.hProcess;
+    {
+        std::lock_guard lock(stateMutex_);
+        hpc_ = hpc;
+        inWrite_ = inWrite;
+        outRead_ = outRead;
+        process_ = pi.hProcess;
+    }
     exitCode_ = -1;
     running_ = true;
-    started_ = true;
     reader_ = std::thread([this] { ReadLoop(); });
     writer_ = std::thread([this] { WriteLoop(); });
     waiter_ = std::thread([this] { WaitLoop(); });
+    started_ = true;
     return true;
 }
 
 void TerminalProcess::Stop() {
+    cancelStart_.store(true);
+    if (starter_.joinable()) starter_.join();
+    cancelStart_.store(false);
     if (!started_.exchange(false)) return;
     {
         std::lock_guard lock(inMutex_);
@@ -149,13 +184,14 @@ void TerminalProcess::Stop() {
 }
 
 bool TerminalProcess::Resize(int cols, int rows) {
+    std::lock_guard lock(stateMutex_);
     if (!hpc_) return false;
     return SUCCEEDED(ResizePseudoConsole(static_cast<HPCON>(hpc_),
                                          COORD{static_cast<SHORT>(std::max(1, cols)), static_cast<SHORT>(std::max(1, rows))}));
 }
 
 void TerminalProcess::Write(std::string_view bytes) {
-    if (bytes.empty() || !running_) return;
+    if (bytes.empty() || (!running_ && !starting_)) return;
     std::lock_guard lock(inMutex_);
     if (stopping_ || inBytes_ + bytes.size() > kMaxInput) return;
     inQueue_.emplace_back(bytes);

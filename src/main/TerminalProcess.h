@@ -38,8 +38,12 @@ public:
 
     // shell 为完整命令行，默认 PowerShell。-NoLogo 不悄悄换成 cmd。
     bool Start(const std::wstring& cwd, int cols, int rows, std::wstring shell = {});
+    // 管道与 ConPTY 启动放到后台线程，避免 PowerShell 首次启动阻塞 UI 线程。
+    bool StartAsync(const std::wstring& cwd, int cols, int rows, std::wstring shell = {});
     void Stop();
-    bool Running() const { return running_; }
+    bool Running() const { return running_.load(); }
+    bool Starting() const { return starting_.load(); }
+    bool Started() const { return started_.load(); }
     int ExitCode() const { return exitCode_.load(); }
     bool Resize(int cols, int rows);
     // 非阻塞；输入队列超过上限时丢弃新输入。
@@ -48,6 +52,7 @@ public:
     size_t PendingOutput() const;
 
 private:
+    bool StartCore(const std::wstring& cwd, int cols, int rows, std::wstring shell);
     void ReadLoop();
     void WriteLoop();
     void WaitLoop();
@@ -58,7 +63,8 @@ private:
     void* outRead_ = nullptr;
     void* process_ = nullptr;
 
-    std::thread reader_, writer_, waiter_;
+    std::thread starter_, reader_, writer_, waiter_;
+    std::mutex stateMutex_;
     mutable std::mutex outMutex_;
     std::string out_;
     std::mutex inMutex_;
@@ -67,6 +73,8 @@ private:
     size_t inBytes_ = 0;
     bool stopping_ = false;
     std::atomic<bool> started_{false};
+    std::atomic<bool> starting_{false};
+    std::atomic<bool> cancelStart_{false};
     std::atomic<bool> running_{false};
     std::atomic<int> exitCode_{-1};
 };

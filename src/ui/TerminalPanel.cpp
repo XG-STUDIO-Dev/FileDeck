@@ -132,6 +132,7 @@ struct TerminalPanel::Impl {
     bool animations = true;
     bool focused = false;
     bool started = false;
+    bool pendingStart = false;
     std::wstring cwd;
     bool running = false;
     bool cursorVisible = true;
@@ -284,11 +285,12 @@ struct TerminalPanel::Impl {
         auto [gc, gr] = GridFor(rect);
         if (gc <= 0 || gr <= 0) return false;
         CreateVTerm(gc, gr);
-        if (!vt || !process.Start(directory, gc, gr)) {
+        if (!vt || !process.StartAsync(directory, gc, gr)) {
             DestroyVTerm();
             return false;
         }
         started = true;
+        pendingStart = true;
         running = true;
         pixelCols = gc;
         pixelRows = gr;
@@ -433,9 +435,18 @@ struct TerminalPanel::Impl {
             }
             changed = true;
         }
-        const bool nowRunning = process.Running();
+        const bool nowRunning = process.Running() || (pendingStart && process.Starting());
         if (nowRunning != running) {
             running = nowRunning;
+            changed = true;
+        }
+        if (pendingStart && process.Started()) pendingStart = false;
+        if (pendingStart && !process.Starting() && !process.Started()) {
+            // 后台启动失败：回到未启动状态，由下一帧按重试间隔重新拉起。
+            pendingStart = false;
+            started = false;
+            running = false;
+            nextAutoStartTick = GetTickCount64() + 2000;
             changed = true;
         }
         if (changed) dirty = true;
@@ -836,6 +847,7 @@ void TerminalPanel::Restart() {
     impl_->process.Stop();
     impl_->DestroyVTerm();
     impl_->started = false;
+    impl_->pendingStart = false;
     impl_->running = false;
     impl_->history.clear();
     impl_->textCache.clear();
@@ -931,6 +943,7 @@ void TerminalPanel::SeedOffscreenTest(xgui::Renderer& renderer, const xgui::Rect
     impl_->process.Stop();
     // 首帧启动的 PowerShell 可能已写入清屏序列，避免下一次 Poll 冲掉测试内容。
     impl_->process.TakeOutput();
+    impl_->pendingStart = false;
     impl_->rect = r;
     impl_->ComputeMetrics(renderer);
     const auto [gc, gr] = impl_->GridFor(r);

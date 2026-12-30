@@ -195,10 +195,16 @@ int wmain(int argc, wchar_t** argv) {
             workbench.Draw(renderer, renderer.ClientRect());
             renderer.Present();
         };
-        frame();
+        const auto firstDrawStart = Clock::now();
+        workbench.Draw(renderer, renderer.ClientRect());
+        const auto firstDrawEnd = Clock::now();
+        renderer.Present();
         const double firstFrame = Elapsed(entry);
-        std::printf("workbench ready at %.2f ms, first frame at %.2f ms from entry (%.2f ms since creation)\n",
-                    workbenchReady, firstFrame, SinceProcessCreation());
+        std::printf("workbench ready at %.2f ms, first frame at %.2f ms from entry (%.2f ms since creation), "
+                    "first draw %.2f ms, first present %.2f ms\n",
+                    workbenchReady, firstFrame, SinceProcessCreation(),
+                    std::chrono::duration<double, std::milli>(firstDrawEnd - firstDrawStart).count(),
+                    std::chrono::duration<double, std::milli>(Clock::now() - firstDrawEnd).count());
         Memory("idle: first frame, no folder");
 
         auto load = [&](const std::wstring& dir, const char* label, bool report) {
