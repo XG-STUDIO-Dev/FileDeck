@@ -32,10 +32,23 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <filesystem>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace filedeck {
+
+struct TerminalTestAccess {
+    static void Seed(TerminalPanel& panel, xgui::Renderer& renderer, const xgui::Rect& r, int lineCount,
+                     const std::string& tag = "line") {
+        panel.SeedOffscreenTest(renderer, r, lineCount, tag);
+    }
+    static size_t HistorySize(TerminalPanel& p) { return p.TestHistorySize(); }
+};
+
+}
 
 namespace {
 
@@ -43,7 +56,7 @@ using namespace filedeck;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 constexpr int kBigCount = 100000;
-constexpr int kFrames = 120;
+constexpr int kDefaultFrames = 900;
 const auto kEntry = Clock::now();
 
 void Check(bool ok, const char* reason) {
@@ -126,9 +139,23 @@ int wmain(int argc, wchar_t** argv) {
     int result = 0;
     try {
         bool idleOnly = false;
-        if (argc == 2 && std::wstring_view(argv[1]) == L"--idle") idleOnly = true;
-        else if (argc == 3 && std::wstring_view(argv[1]) == L"--dir") bigDir = argv[2];
-        else Check(argc == 1, "usage: FileDeckWindowBaseline.exe [--idle] [--dir <100k directory>]");
+        bool terminalsOnly = false;
+        int frames = kDefaultFrames;
+        std::wstring fixtureDir;
+        for (int i = 1; i < argc; ++i) {
+            const std::wstring_view arg = argv[i];
+            if (arg == L"--idle" && argc == 2) idleOnly = true;
+            else if (arg == L"--terminals" && argc == 2) terminalsOnly = true;
+            else if (arg == L"--dir" && i + 1 < argc) bigDir = argv[++i];
+            else if (arg == L"--fixture" && i + 1 < argc) fixtureDir = argv[++i];
+            else if (arg == L"--frames" && i + 1 < argc) frames = _wtoi(argv[++i]);
+            else Check(false, "usage: FileDeckWindowBaseline.exe [--idle] [--terminals] [--fixture <dir>] "
+                              "[--dir <100k directory>] [--frames N]");
+        }
+        Check(frames > 0 && frames <= 10000, "frame count out of range");
+        Check(!idleOnly || (fixtureDir.empty() && bigDir.empty()), "idle takes no directory");
+        if (!fixtureDir.empty()) fixtureDir = std::filesystem::absolute(fixtureDir).wstring();
+        if (!bigDir.empty()) bigDir = std::filesystem::absolute(bigDir).wstring();
 
         EnableRealtimePriority();
         Check(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != FALSE ||
@@ -221,8 +248,57 @@ int wmain(int argc, wchar_t** argv) {
             OleUninitialize();
             return 0;
         }
+        if (terminalsOnly) {
+            if (!workbench.PanelVisible("panel.terminal")) workbench.TogglePanel("panel.terminal");
+            auto settle = [&] {
+                frame();
+                const auto deadline = Clock::now() + 20s;
+                while (workbench.Terminal().ScreenText().find(L"PS") == std::wstring::npos) {
+                    Check(Clock::now() < deadline, "PowerShell prompt timeout");
+                    workbench.Tick(.016f);
+                    Sleep(16);
+                }
+                workbench.Tick(.016f);
+                frame();
+            };
+            settle();
+            Check(workbench.TerminalTabCount() == 1, "expected one default terminal");
+            std::printf("terminal: started %d, running %d, %d x %d\n", int(workbench.Terminal().Started()),
+                        int(workbench.Terminal().Running()), workbench.Terminal().Cols(),
+                        workbench.Terminal().Rows());
+            Memory("one terminal (prompt)");
+            TerminalTestAccess::Seed(workbench.Terminal(), renderer, workbench.TerminalRect(), 2000, "seed");
+            frame();
+            std::printf("terminal history lines: %zu\n", TerminalTestAccess::HistorySize(workbench.Terminal()));
+            Memory("one terminal (2000 history lines)");
+            for (int i = 1; i < 3; ++i) {
+                workbench.NewTerminalTab();
+                frame();
+                TerminalTestAccess::Seed(workbench.Terminal(), renderer, workbench.TerminalRect(), 2000, "tab");
+                frame();
+            }
+            Check(workbench.TerminalTabCount() == 3, "expected three terminals");
+            std::printf("terminal history lines: %zu\n", TerminalTestAccess::HistorySize(workbench.Terminal()));
+            Memory("three terminals (2000 history lines each)");
+            DestroyWindow(hwnd);
+            xgui::PopupHost::Instance().Attach(nullptr, {});
+            xgfs::Remove(scratch, true);
+            OleUninitialize();
+            return 0;
+        }
 
-        if (bigDir.empty()) {
+        if (!fixtureDir.empty()) {
+            bigDir = fixtureDir;
+            std::error_code ec;
+            if (!std::filesystem::exists(bigDir, ec)) Check(xgfs::EnsureDir(bigDir), "create fixture directory");
+            if (std::filesystem::is_empty(bigDir, ec)) {
+                const auto fixture = Clock::now();
+                CreateBigFixture(bigDir);
+                std::printf("fixture: %d files created in %.2f s\n", kBigCount,
+                            std::chrono::duration<double>(Clock::now() - fixture).count());
+                std::fflush(stdout);
+            }
+        } else if (bigDir.empty()) {
             Check(xgfs::CreateTempDir({}, bigDir), "create 100k fixture directory");
             ownBigDir = true;
             const auto fixture = Clock::now();
@@ -236,9 +312,9 @@ int wmain(int argc, wchar_t** argv) {
         Memory("100k loaded");
 
         std::vector<double> drawTimes, presentTimes;
-        drawTimes.reserve(kFrames);
-        presentTimes.reserve(kFrames);
-        for (int i = 0; i < kFrames; ++i) {
+        drawTimes.reserve(frames);
+        presentTimes.reserve(frames);
+        for (int i = 0; i < frames; ++i) {
             const auto before = Clock::now();
             Check(workbench.Wheel({550, 300}, -3.f), "scroll rejected");
             workbench.Tick(1.f / 60.f);
@@ -246,10 +322,14 @@ int wmain(int argc, wchar_t** argv) {
             const auto drawn = Clock::now();
             renderer.Present();
             const auto presented = Clock::now();
-            drawTimes.push_back(std::chrono::duration<double, std::milli>(drawn - before).count());
-            presentTimes.push_back(std::chrono::duration<double, std::milli>(presented - before).count());
+            const double drawMs = std::chrono::duration<double, std::milli>(drawn - before).count();
+            const double presentMs = std::chrono::duration<double, std::milli>(presented - before).count();
+            drawTimes.push_back(drawMs);
+            presentTimes.push_back(presentMs);
+            if (drawMs > 6.0 || presentMs > 25.0)
+                std::printf("  spike frame %d: draw %.2f ms, present %.2f ms\n", i, drawMs, presentMs);
         }
-        auto report = [](const char* stage, std::vector<double>& samples) {
+        auto report = [frames](const char* stage, std::vector<double>& samples) {
             std::sort(samples.begin(), samples.end());
             const auto over60 = std::count_if(samples.begin(), samples.end(), [](double ms) { return ms > 1000. / 60; });
             const auto over50 = std::count_if(samples.begin(), samples.end(), [](double ms) { return ms > 1000. / 50; });
@@ -258,7 +338,7 @@ int wmain(int argc, wchar_t** argv) {
             const double p99 = samples[samples.size() * 99 / 100 - 1];
             std::printf("%s: p50 %.2f ms, p95 %.2f ms, p99 %.2f ms, max %.2f ms; >16.67ms %d/%d, >20ms %d/%d; "
                         "p95 fps %.1f\n",
-                        stage, p50, p95, p99, samples.back(), int(over60), kFrames, int(over50), kFrames, 1000. / p95);
+                        stage, p50, p95, p99, samples.back(), int(over60), frames, int(over50), frames, 1000. / p95);
         };
         report("scroll Draw only (hidden window)", drawTimes);
         report("scroll Draw + Present (hidden window)", presentTimes);
