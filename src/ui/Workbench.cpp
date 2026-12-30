@@ -1332,7 +1332,7 @@ void Workbench::SaveLayout() const {
 void Workbench::FillOpMenu(Menu& menu) {
     if (!settings_.animations) menu.SetTiming(0, 0);
     static const char* const ids[] = {"file.open", "file.copy", "file.cut", "file.paste", "file.undo", "", "file.rename",
-                                      "file.delete", "", "folder.new", "folder.refresh", "folder.up", "folder.address",
+                                      "file.delete", "recycle.empty", "", "folder.new", "folder.refresh", "folder.up", "folder.address",
                                       "folder.filter", "favorite.add", "recycle.open", "", "app.settings", "app.about", "file.selectAll",
                                       "", "view.split", "pane.focus", "pane.copy", "pane.move"};
     menu.SetCheckGlyph(iconFamily_.empty() ? 0 : 0xE73E);
@@ -1349,7 +1349,7 @@ void Workbench::FillOpMenu(Menu& menu) {
         const auto& action = *shown;
         const size_t index = menu.AddItem(action.title, ShortcutLabel(action.key), iconFamily_.empty() ? 0 : action.glyph);
         menu.SetEnabledItem(index, action.enabled());
-        if (action.id == "file.delete" || action.id == "recycle.purge") menu.SetDanger(index, true);
+        if (action.danger) menu.SetDanger(index, true);
         picks.emplace_back(action.id);
     }
     menu.AddSeparator();
@@ -1384,7 +1384,7 @@ void Workbench::FillMoreMenu(Menu& menu) {
         const auto& action = *shown;
         const size_t index = menu.AddItem(action.title, ShortcutLabel(action.key), iconFamily_.empty() ? 0 : action.glyph);
         menu.SetEnabledItem(index, action.enabled());
-        if (action.id == "recycle.purge") menu.SetDanger(index, true);
+        if (action.danger) menu.SetDanger(index, true);
         picks.push_back([this, id = action.id] { ActiveView().Invoke(id); });
     };
     auto addView = [&](const char* id, bool checked) {
@@ -1399,6 +1399,7 @@ void Workbench::FillMoreMenu(Menu& menu) {
     if (ActiveView().AtRecycleBin()) {
         addAction("recycle.restore");
         addAction("recycle.purge");
+        addAction("recycle.empty");
     }
     menu.AddSeparator();
     picks.emplace_back();
@@ -1634,7 +1635,7 @@ void Workbench::Layout(Renderer& renderer) {
     quick(btnNew_, "folder.new", 94);
     quick(btnRefresh_, "folder.refresh", 56);
     quick(btnRename_, "file.rename", 68);
-    quick(btnDelete_, "file.delete", ActiveView().AtRecycleBin() ? 86 : 56);
+    quick(btnDelete_, "file.delete", ActiveView().AtRecycleBin() ? 86.f : 56.f);
     const bool showMore = w < 1040;
     const float right = client.R() - 8.f;
     const float moreWidth = showMore ? (w < 620.f ? 92.f : 104.f) : 0.f;

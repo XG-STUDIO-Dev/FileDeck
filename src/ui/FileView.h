@@ -241,7 +241,9 @@ private:
     void SubmitRename();
     void ConfirmDelete();
     void ConfirmRecycleAction(bool restore);
+    void ConfirmEmptyRecycleBin();
     bool CanChangeRecycled() const;
+    bool CanEmptyRecycleBin() const;
     void ConfirmUndo(const FileOperationRequest& request);
     std::vector<std::wstring> SelectedPaths() const;
     bool CanTransferToOther() const;
@@ -340,10 +342,12 @@ private:
     xgui::Dialog deleteDialog_, undoDialog_;
     std::wstring operationStatus_;
     std::wstring operationDirectory_;
+    std::optional<size_t> emptiedCount_;
     std::wstring selectName_;
     enum class FollowUp { None, Select, Edit, ConfirmUndo };
     FollowUp followUp_ = FollowUp::None;
     bool navigating_ = false;
+    bool openingRecycleBin_ = false;
     bool openingGitHub_ = false;
     bool operationPending_ = false;
     bool revealSelection_ = false;

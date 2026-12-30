@@ -56,7 +56,7 @@ struct Entry {
 using Row = std::shared_ptr<const Entry>;
 
 struct RecycleInfo {
-    std::string id;   // Shell 子项标识或物理回收站路径，仅在内存中传递。
+    std::string id;   // Shell 子项标识或回收站路径及删除记录，仅在内存中传递。
     std::wstring folder;
     std::wstring parsingName;
     bool shellIdentity = true;
@@ -75,6 +75,7 @@ struct Listing {
     // 仅“此电脑”按盘符根路径附加卷信息，普通目录不增加每行开销。
     std::unordered_map<std::wstring, DriveInfo> drives;
     std::vector<std::shared_ptr<const RecycleInfo>> recycled;
+    size_t unreadableRecycled = 0;
     const RecycleInfo& RecycleData(const Entry& entry) const { return *recycled.at(entry.recycleIndex); }
     uint32_t error = 0;
     std::wstring detail;   // 错误说明或远程只读提示

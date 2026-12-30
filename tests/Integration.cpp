@@ -28,6 +28,8 @@
 #include <xgui/Popup.h>
 #include <process.h>
 #include <shlobj.h>
+#include <propkey.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <atomic>
@@ -213,6 +215,14 @@ void TestOperations() {
           !runRequest({Purge, kRecycleBinPath, {L"笔记.TXT"}}).error.empty() &&
           !runRequest({Restore, dir, {L"笔记.TXT"}}).error.empty() && xgfs::Exists(xgfs::Join(dir, L"笔记.TXT")),
           "bin operations reject normal paths, names and missing shell identities");
+    const auto content = xgfs::Join(dir, L"$Rtest.txt");
+    const auto metadata = xgfs::Join(dir, L"$Itest.txt");
+    Check(xgfs::WriteFile(content, "keep") && xgfs::WriteFile(metadata, "keep"), "create ordinary file pair");
+    FileOperationRequest empty{Purge, kRecycleBinPath};
+    empty.emptyRecycleBin = true;
+    empty.recycled.push_back(std::make_shared<RecycleInfo>("test", dir, content, false));
+    Check(!runRequest(empty).error.empty() && xgfs::Exists(content) && xgfs::Exists(metadata),
+          "empty rejects file pairs outside the current user's recycle bin");
     Check(!run(Rename, {L"missing.txt"}, L"new.txt").error.empty(), "missing source");
 }
 
@@ -706,6 +716,38 @@ void TestLocations() {
     }
 }
 
+std::shared_ptr<const RecycleInfo> ShellTestItem(const std::wstring& dir, const std::wstring& name) {
+    using Microsoft::WRL::ComPtr;
+    PIDLIST_ABSOLUTE root = nullptr;
+    Check(SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, nullptr, &root)), "bin id");
+    ComPtr<IShellFolder2> folder;
+    const auto hr = SHBindToObject(nullptr, root, nullptr, IID_PPV_ARGS(&folder));
+    ILFree(root);
+    Check(SUCCEEDED(hr), "bind bin");
+    ComPtr<IEnumIDList> items;
+    Check(folder->EnumObjects(nullptr, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS | SHCONTF_INCLUDEHIDDEN, &items) == S_OK &&
+          items, "enumerate shell items");
+    constexpr PROPERTYKEY fileName = INIT_PKEY_FileName;
+    const PROPERTYKEY folderName{FMTID_Displaced, PID_DISPLACED_FROM};
+    PITEMID_CHILD child = nullptr;
+    while (items->Next(1, &child, nullptr) == S_OK) {
+        const auto matches = [&](const PROPERTYKEY& key, const std::wstring& expected) {
+            VARIANT value{};
+            const bool match = SUCCEEDED(folder->GetDetailsEx(child, &key, &value)) && value.vt == VT_BSTR &&
+                               value.bstrVal && !_wcsicmp(value.bstrVal, expected.c_str());
+            VariantClear(&value);
+            return match;
+        };
+        if (matches(fileName, name) && matches(folderName, dir)) {
+            const std::string id(reinterpret_cast<const char*>(child), ILGetSize(child));
+            ILFree(child);
+            return std::make_shared<RecycleInfo>(id, dir);
+        }
+        ILFree(child);
+    }
+    return {};
+}
+
 void TestRecycleLive() {
     using enum FileOperationKind;
     using Item = std::shared_ptr<const RecycleInfo>;
@@ -718,52 +760,66 @@ void TestRecycleLive() {
     dir = xgfs::Normalize(dir);
     const auto token = xgsecure::RandomHex(12);
     Check(token.size() == 24, "unique recycle test name");
+    std::printf("Recycle test batch: FileDeck-%s\n", token.c_str());
+    std::fflush(stdout);
     const std::wstring stem = L"FileDeck-" + std::wstring(token.begin(), token.end());
     const auto name = stem + L".txt";
     const auto conflict = stem + L"-同名.txt";
+    const auto locked = stem + L"-locked.txt";
+    const auto fallback = stem + L"-shell.txt";
     const auto path = xgfs::Join(dir, name);
     const auto occupied = xgfs::Join(dir, conflict);
     const auto folder = xgfs::Join(dir, stem);
     std::binary_semaphore done(0);
     FileOperationQueue queue([&] { done.release(); });
-    auto run = [&](FileOperationKind kind, std::vector<Item> selected = {}) {
+    auto run = [&](FileOperationKind kind, std::vector<Item> selected = {}, bool empty = false) {
         FileOperationRequest request{kind, kind == Recycle ? dir : kRecycleBinPath};
-        if (kind == Recycle) request.names = {name, stem, conflict};
+        if (kind == Recycle) request.names = {name, stem, conflict, locked, fallback};
+        for (const auto& item : selected)
+            Check(item && _wcsicmp(item->folder.c_str(), dir.c_str()) == 0, "only operate on test items");
         request.recycled = std::move(selected);
+        request.emptyRecycleBin = empty;
         queue.Enqueue(std::move(request));
-        Check(done.try_acquire_for(20s), "recycle operation timeout");
+        Check(done.try_acquire_for(90s), "recycle operation timeout");
         return queue.Take().front();
     };
     std::binary_semaphore ready(0);
     LocalDirectory provider([&] { ready.release(); });
     Check(xgfs::WriteFile(path, "content") && xgfs::WriteFile(occupied, "deleted") &&
-          CreateDirectoryW(folder.c_str(), nullptr) && run(Recycle).error.empty() &&
+          xgfs::WriteFile(xgfs::Join(dir, locked), "locked") && xgfs::WriteFile(xgfs::Join(dir, fallback), "test") &&
+          CreateDirectoryW(folder.c_str(), nullptr) && xgfs::WriteFile(xgfs::Join(folder, L"nested.txt"), "nested") &&
+          run(Recycle).error.empty() &&
           !xgfs::Exists(path) && !xgfs::Exists(folder) && !xgfs::Exists(occupied), "recycle temp files and folder");
-    Item fileItem, folderItem, conflictItem;
-    provider.Open(kRecycleBinPath);
-    for (;;) {
-        Check(ready.try_acquire_for(30s), "bin enumeration timeout");
-        const auto list = provider.Take();
-        Check(list && list->path == kRecycleBinPath && !list->error && list->sortedByName, "read sorted recycle bin");
-        if (!list->complete) continue;
-        for (const auto& row : list->rows) {
-            if (row->name != name && row->name != stem && row->name != conflict) continue;
-            const auto& data = list->recycled.at(row->recycleIndex);
-            if (_wcsicmp(data->folder.c_str(), dir.c_str())) continue;
-            Check(row->modified && !data->id.empty() && !data->parsingName.empty(), "recycle bin identity and date");
-            if (row->name == name) {
-                Check(!row->directory && row->size == 7, "recycled file metadata");
-                fileItem = data;
-            } else if (row->name == conflict) {
-                conflictItem = data;
-            } else {
-                Check(row->directory, "recycled folder metadata");
-                folderItem = data;
-            }
+    const auto scan = [&] {
+        provider.Open(kRecycleBinPath);
+        for (;;) {
+            Check(ready.try_acquire_for(30s), "bin enumeration timeout");
+            const auto list = provider.Take();
+            Check(list && list->path == kRecycleBinPath && !list->error && list->sortedByName, "read sorted recycle bin");
+            if (list->complete) return list;
         }
-        break;
+    };
+    Item fileItem, folderItem, conflictItem, lockedItem, shellItem;
+    const auto list = scan();
+    std::printf("Unreadable records before fixture locks: %zu\n", list->unreadableRecycled);
+    for (const auto& row : list->rows) {
+        if (!row->name.starts_with(stem)) continue;
+        const auto& data = list->recycled.at(row->recycleIndex);
+        if (_wcsicmp(data->folder.c_str(), dir.c_str())) continue;
+        Check(row->modified && !data->id.empty() && !data->parsingName.empty(), "recycle bin identity and date");
+        if (row->name == name) {
+            Check(!row->directory && row->size == 7, "recycled file metadata");
+            fileItem = data;
+        } else if (row->name == conflict) conflictItem = data;
+        else if (row->name == locked) lockedItem = data;
+        else if (row->name == fallback) shellItem = data;
+        else if (row->name == stem) {
+            Check(row->directory, "recycled folder metadata");
+            folderItem = data;
+        }
     }
-    Check(fileItem && folderItem && conflictItem, "find test items by exact original folder and name");
+    Check(fileItem && folderItem && conflictItem && lockedItem && shellItem && !lockedItem->shellIdentity,
+          "find test items by exact original folder and name on a local volume");
     Check(xgfs::WriteFile(occupied, "new"), "create restore conflict");
     const auto restored = run(Restore, {fileItem, conflictItem});
     Check(restored.error.empty() && restored.completed == 2, "restore test files");
@@ -775,9 +831,66 @@ void TestRecycleLive() {
         if (xgfs::ReadFile(entry.path().native(), content) && content == "deleted") keptBoth = true;
     Check(keptBoth, "restore collision with a new name");
     Check(!run(Purge, {folderItem, fileItem}).error.empty(), "reject stale batch before mutation");
-    const auto purged = run(Purge, {folderItem});
-    Check(purged.error.empty() && purged.completed == 1 && !run(Restore, {folderItem}).error.empty() &&
-          !xgfs::Exists(folder) && xgfs::Exists(path), "purge only test folder");
+    const auto changed = std::make_shared<RecycleInfo>(*lockedItem);
+    changed->id.back() ^= 1;
+    Check(!run(Purge, {folderItem, changed}, true).error.empty() && xgfs::Exists(folderItem->parsingName) &&
+          xgfs::Exists(lockedItem->parsingName), "recheck deletion records before modifying a batch");
+    const auto asShell = ShellTestItem(dir, fallback);
+    bool silentDelete = false;
+    if (asShell) {
+        Check(!run(Purge, {asShell, asShell}, true).error.empty() && xgfs::Exists(shellItem->parsingName),
+              "reject duplicate shell identities before mutation");
+        const auto shellResult = run(Purge, {asShell}, true);
+        silentDelete = shellResult.error.empty() && shellResult.completed == 1 && !xgfs::Exists(shellItem->parsingName);
+        if (!silentDelete) {
+            char message[256]{};
+            WideCharToMultiByte(CP_UTF8, 0, shellResult.error.c_str(), -1, message, sizeof(message), nullptr, nullptr);
+            std::fprintf(stderr, "Shell purge: %s, completed=%zu, remains=%d\n", message, shellResult.completed,
+                         xgfs::Exists(shellItem->parsingName));
+        }
+    }
+    if (!silentDelete && xgfs::Exists(shellItem->parsingName)) run(Purge, {shellItem});
+    auto record = lockedItem->parsingName;
+    const auto slash = record.find_last_of(L'\\');
+    Check(slash != record.npos && record.substr(slash + 1).starts_with(L"$R"), "physical test item");
+    record[slash + 2] = L'I';
+    const auto hold = CreateFileW(record.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    Check(hold != INVALID_HANDLE_VALUE, "temporarily lock test metadata");
+    const auto incomplete = scan();
+    const auto blocked = run(Purge, {folderItem, lockedItem}, true);
+    CloseHandle(hold);
+    Check(incomplete->unreadableRecycled == list->unreadableRecycled + 1 && !incomplete->detail.empty() &&
+          blocked.error == L"项目正被其他程序使用" && !blocked.completed && xgfs::Exists(folderItem->parsingName),
+          "only the locked record blocks empty, not leftover shell metadata");
+    const auto busy = CreateFileW(lockedItem->parsingName.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                  0, nullptr);
+    Check(busy != INVALID_HANDLE_VALUE, "temporarily lock test file");
+    const auto partial = run(Purge, {folderItem, lockedItem}, true);
+    CloseHandle(busy);
+    const auto retried = run(Purge, {lockedItem});
+    Check(partial.completed == 1 && partial.error == L"项目正被其他程序使用" && !xgfs::Exists(folderItem->parsingName) &&
+          retried.error.empty() && retried.completed == 1 && !xgfs::Exists(lockedItem->parsingName) &&
+          !xgfs::Exists(record) && !run(Restore, {folderItem}).error.empty() && xgfs::Exists(path),
+          "partial purge reports count, preserves the failed pair for retry and removes nested content");
+    Check(asShell != nullptr, "find test item while enumerating the shell namespace");
+    Check(silentDelete, "silent shell purge resolves a confirmed identity without a path");
+    for (const auto& item : {fileItem, conflictItem, folderItem, lockedItem, shellItem}) {
+        auto metadata = item->parsingName;
+        const auto pos = metadata.find_last_of(L'\\');
+        Check(pos != metadata.npos && metadata.substr(pos + 1).starts_with(L"$R"), "fixture storage path");
+        metadata[pos + 2] = L'I';
+        Check(!xgfs::Exists(item->parsingName), "test content removed");
+        if (item == folderItem || item == lockedItem) {
+            Check(!xgfs::Exists(metadata), "physical purge removed its record");
+        } else if (xgfs::Exists(metadata)) {
+            // 只清理 Shell 留下的本次测试记录，重新核对原始路径和随机文件名。
+            const auto original = xgfs::Join(dir, item == fileItem ? name : item == conflictItem ? conflict : fallback);
+            const std::string bytes(reinterpret_cast<const char*>(original.c_str()), (original.size() + 1) * sizeof(wchar_t));
+            std::string data;
+            Check(xgfs::ReadFile(metadata, data) && (data.find(bytes) == 28 || data.find(bytes) == 24) &&
+                  !xgfs::Exists(item->parsingName) && xgfs::Remove(metadata), "clean up test-only shell record");
+        }
+    }
 }
 
 void TestEditing() {
@@ -3850,6 +3963,11 @@ void TestRecycleBin() {
     draw();
     Check(!popups.ModalBlocking() && requests.size() == 2, "changed selection dismisses stale confirmation");
     bench.OpenPalette();
+    for (wchar_t ch : std::wstring_view(L"清空回收站")) bench.Char(ch);
+    Check(bench.KeyDown(VK_RETURN) && popups.ModalBlocking() && popups.Key(VK_ESCAPE) && requests.size() == 2,
+          "empty from command palette uses in-app confirmation");
+    draw();
+    bench.OpenPalette();
     for (wchar_t ch : std::wstring_view(L"打开回收站")) bench.Char(ch);
     Check(bench.KeyDown(VK_RETURN) && left.size() == attempts + 2 && left.back() == kRecycleBinPath &&
           requests.size() == 2, "command palette uses in-app navigation");
@@ -3870,6 +3988,103 @@ void TestRecycleBin() {
     bench.OperationFinished({requests.back(), {}, 1});
     Check(right.size() == 2 && right.back() == kRecycleBinPath && bench.CurrentPath() == local->path,
           "recycling updates the opposite pane without changing focus");
+    popups.CloseAll();
+    popups.Attach(nullptr, {});
+}
+
+void TestEmptyRecycleBin() {
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(1060, 660), "empty bin offscreen renderer");
+    auto& popups = xgui::PopupHost::Instance();
+    popups.Attach(&renderer, renderer.ClientRect());
+    std::vector<std::wstring> opens;
+    std::vector<FileOperationRequest> requests;
+    FileView view([&](std::wstring path) { opens.push_back(std::move(path)); }, {},
+                  [&](FileOperationRequest request) { requests.push_back(std::move(request)); });
+    auto draw = [&] {
+        popups.Tick(.3f);
+        view.Draw(renderer, renderer.ClientRect());
+    };
+    auto sample = [](std::initializer_list<const char*> names) {
+        auto list = std::make_shared<Listing>();
+        list->path = kRecycleBinPath;
+        list->complete = true;
+        for (const auto name : names) {
+            const auto i = static_cast<uint32_t>(list->rows.size());
+            const std::string id(name);
+            list->recycled.push_back(std::make_shared<RecycleInfo>(id, L"C:\\Work"));
+            list->rows.push_back(std::make_shared<Entry>(std::wstring(id.begin(), id.end()), 10, false, 0, 0, i));
+        }
+        return list;
+    };
+    constexpr auto command = "recycle.empty";
+    view.Show(MakeTabListing(L"C:\\Work", L"ordinary.txt"));
+    Check(!view.MenuAction(command) && !view.Invoke(command), "empty is only available in the bin");
+    const auto bin = sample({"first", "second"});
+    auto partial = sample({"first"});
+    partial->complete = false;
+    view.Show(partial);
+    Check(!view.Invoke(command), "cannot empty a partial listing");
+    auto failed = sample({"first"});
+    failed->error = ERROR_ACCESS_DENIED;
+    view.Show(failed);
+    Check(!view.Invoke(command), "cannot empty a failed listing");
+    auto unreadable = sample({"second"});
+    unreadable->unreadableRecycled = 1;
+    view.Show(unreadable);
+    Check(!view.Invoke(command) && view.VisibleRows() == 1, "unreadable records block empty but preserve readable rows");
+    view.Show(bin);
+    draw();
+    Check(view.MenuAction(command)->danger && view.ContextMenu() && popups.Key(VK_DOWN) && popups.Key(VK_RETURN) &&
+          popups.ModalBlocking() && requests.empty(), "context menu without selection requires confirmation");
+    draw();
+    Check(popups.Key(VK_ESCAPE) && requests.empty(), "cancel empty");
+    draw();
+    Check(view.Invoke(command) && popups.ModalBlocking(), "confirm empty");
+    view.Show(sample({"first", "replacement"}));
+    Check(popups.Key(VK_RETURN) && requests.empty(), "same count with changed identities invalidates confirmation");
+    draw();
+    view.Show(bin);
+    view.SetFilter(L"first");
+    draw();
+    Check(view.VisibleRows() == 1 && view.Invoke(command), "empty under a filter");
+    draw();
+    Check(renderer.SavePng(L"recycle-empty-confirm.png") && popups.Key(VK_RETURN) && requests.size() == 1 &&
+          requests.back().emptyRecycleBin && requests.back().kind == FileOperationKind::Purge &&
+          requests.back().directory == kRecycleBinPath && requests.back().recycled == bin->recycled &&
+          !view.Invoke(command), "submit the entire confirmed snapshot once");
+    view.OperationFinished({requests.back(), {}, 2});
+    Check(opens == std::vector<std::wstring>{kRecycleBinPath} && !view.Invoke(command) &&
+          view.OperationStatus().find(L"核对") != std::wstring::npos, "rescan before claiming success");
+    view.Show(sample({"new"}));
+    Check(view.VisibleRows() == 0 && view.OperationStatus().find(L"还有 1 项") != std::wstring::npos,
+          "late arrival remains even when hidden by the filter");
+    view.SetFilter({});
+    view.Show(bin);
+    draw();
+    Check(view.Invoke(command) && popups.Key(VK_RETURN) && requests.size() == 2, "submit second empty");
+    view.OperationFinished({requests.back(), L"项目正被其他程序使用", 1});
+    view.Show(sample({"second"}));
+    Check(opens.size() == 2 && view.VisibleRows() == 1 && view.OperationStatus().find(L"1/2") != std::wstring::npos &&
+          view.OperationStatus().find(L"其他程序使用") != std::wstring::npos, "report partial count and reason");
+    draw();
+    Check(view.Invoke(command) && popups.Key(VK_RETURN) && requests.size() == 3, "retry remaining item");
+    view.OperationFinished({requests.back(), {}, 1});
+    view.Show(partial);
+    Check(!view.Invoke(command) && view.OperationStatus().find(L"核对") != std::wstring::npos, "wait for final snapshot");
+    view.Show(failed);
+    Check(!view.Invoke(command) && view.OperationStatus().find(L"无法确认") != std::wstring::npos,
+          "failed verification must not report an empty bin");
+    Check(view.Invoke("folder.refresh"), "retry verification");
+    view.Show(sample({}));
+    Check(!view.Invoke(command) && !view.VisibleRows() && view.OperationStatus().starts_with(L"已清空回收站"),
+          "empty confirmed by complete scan");
+    draw();
+    view.Show(bin);
+    Check(view.Invoke(command) && popups.Key(VK_RETURN), "start before leaving bin");
+    view.OpenFolder(L"C:\\Work");
+    view.OperationFinished({requests.back(), {}, 2});
+    Check(opens.back() == L"C:\\Work", "empty result must not interrupt navigation away");
     popups.CloseAll();
     popups.Attach(nullptr, {});
 }
@@ -4392,6 +4607,7 @@ int main(int argc, char** argv) {
         else if (std::string_view(argv[1]) == "navigation") TestNavigation();
         else if (std::string_view(argv[1]) == "locations") TestLocations();
         else if (std::string_view(argv[1]) == "recycle") TestRecycleBin();
+        else if (std::string_view(argv[1]) == "empty-recycle") TestEmptyRecycleBin();
         else if (std::string_view(argv[1]) == "editing") TestEditing();
         else if (std::string_view(argv[1]) == "context") TestContext();
         else if (std::string_view(argv[1]) == "checkboxes") TestCheckboxes();

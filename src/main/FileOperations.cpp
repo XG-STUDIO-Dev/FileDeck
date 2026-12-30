@@ -104,13 +104,15 @@ HRESULT ShellOperation(HWND owner, FileOperationResult& result) {
 
     const bool recycle = request.kind == FileOperationKind::Recycle;
     const bool restore = request.kind == FileOperationKind::Restore;
-    const bool bin = restore || request.kind == FileOperationKind::Purge;
+    const bool purge = request.kind == FileOperationKind::Purge;
+    const bool bin = restore || purge;
     const bool move = request.kind == FileOperationKind::Move;
     const bool transfer = move || request.kind == FileOperationKind::Copy;
     DWORD flags = FOF_NO_CONNECTED_ELEMENTS;
     if (!owner) flags |= FOF_SILENT;
     else if (!bin) flags |= FOFX_ADDUNDORECORD | FOFX_SHOWELEVATIONPROMPT;
-    if (!transfer || !owner) flags |= FOF_NOERRORUI | FOFX_EARLYFAILURE;
+    if (purge) flags |= FOF_NO_UI | FOFX_NOCOPYHOOKS;
+    else if (!transfer || !owner) flags |= FOF_NOERRORUI | FOFX_EARLYFAILURE;
     if (recycle) flags |= FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING | FOF_NOCONFIRMATION;
     if (bin) flags |= FOF_NOCONFIRMATION;
     if (restore) flags |= FOF_RENAMEONCOLLISION | FOFX_PRESERVEFILEEXTENSIONS;
@@ -188,7 +190,12 @@ HRESULT ShellOperation(HWND owner, FileOperationResult& result) {
 
 HRESULT Execute(HWND owner, FileOperationResult& result) {
     auto& request = result.request;
-    if (request.kind == FileOperationKind::Restore || request.kind == FileOperationKind::Purge)
+    if (request.kind == FileOperationKind::Purge) {
+        if (request.directory != kRecycleBinPath || request.recycled.empty() || !request.recycled.front())
+            return E_INVALIDARG;
+        return request.recycled.front()->shellIdentity ? ShellOperation(nullptr, result) : PurgePhysicalItems(result);
+    }
+    if (request.kind == FileOperationKind::Restore)
         return ShellOperation(owner, result);
     if (IsVirtualFolder(request.directory)) return E_INVALIDARG;
     if (request.directory.empty()) return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
@@ -239,9 +246,15 @@ HRESULT Execute(HWND owner, FileOperationResult& result) {
     return ShellOperation(owner, result);
 }
 
-std::wstring ErrorText(HRESULT hr) {
+std::wstring ErrorText(HRESULT hr, FileOperationKind kind) {
+    if (kind == FileOperationKind::Purge) {
+        if (hr == HRESULT_FROM_WIN32(ERROR_RETRY)) return L"回收站内容已变化，请刷新后重试";
+        if (hr == HRESULT_FROM_WIN32(ERROR_INVALID_DATA)) return L"无法核对回收站记录，请刷新后重试";
+    }
     switch (hr) {
     case S_OK: return {};
+    case HRESULT_FROM_WIN32(ERROR_DIR_NOT_EMPTY): return L"文件夹仍有未删除的内容";
+    case HRESULT_FROM_WIN32(ERROR_WRITE_PROTECT): return L"磁盘受写保护";
     case HRESULT_FROM_WIN32(ERROR_INVALID_NAME): return L"名称无效";
     case COPYENGINE_E_SAME_FILE:
     case COPYENGINE_E_DEST_SAME_TREE: return L"源和目标相同";
@@ -336,7 +349,7 @@ void FileOperationQueue::Run() {
             queue_.pop_front();
         }
         const auto hr = FAILED(com) ? com : Execute(owner_, result);
-        if (result.error.empty()) result.error = ErrorText(hr);
+        if (result.error.empty()) result.error = ErrorText(hr, result.request.kind);
         bool notify;
         {
             std::lock_guard lock(mutex_);

@@ -426,13 +426,15 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
             },
             [this] { editTags_(SelectedPaths().front()); }},
         {"file.delete", L"删除", 0xE74D, VK_DELETE,
-            [this] { return !selection_.empty() && CanOperate(); }, [this] { ConfirmDelete(); }},
+            [this] { return !selection_.empty() && CanOperate(); }, [this] { ConfirmDelete(); }, true},
         {"recycle.open", L"打开回收站", 0xE74D, -1,
             [this] { return !!open_; }, [this] { Navigate(kRecycleBinPath); }},
         {"recycle.restore", L"还原", 0xE7A7, VK_RETURN,
             [this] { return CanChangeRecycled(); }, [this] { ConfirmRecycleAction(true); }},
         {"recycle.purge", L"彻底删除", 0xE74D, VK_DELETE,
-            [this] { return CanChangeRecycled(); }, [this] { ConfirmRecycleAction(false); }},
+            [this] { return CanChangeRecycled(); }, [this] { ConfirmRecycleAction(false); }, true},
+        {"recycle.empty", L"清空回收站", 0xE74D, -1,
+            [this] { return CanEmptyRecycleBin(); }, [this] { ConfirmEmptyRecycleBin(); }, true},
         {"file.selectAll", L"全选", 0xE8B3, shortcut::Ctrl | 'A',
             [this] { return !focused_ && !Rows().empty(); }, [this] { SelectAll(); }},
         {"folder.new", L"新建文件夹", 0xE710, shortcut::Ctrl | shortcut::Shift | 'N',
@@ -543,7 +545,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
     for (auto* button : {&retry_, &clearFilter_}) button->SetVariant("secondary");
     AddMenu("menu.file", {"folder.address", "github.open", "github.clone", "folder.refresh", "folder.up", "", "file.open",
                           "file.copy", "file.cut", "file.paste", "file.undo", "", "folder.new", "file.rename", "file.delete",
-                          "recycle.open", "", "pane.copy", "pane.move", "", "favorite.add", "app.close"});
+                          "recycle.open", "recycle.empty", "", "pane.copy", "pane.move", "", "favorite.add", "app.close"});
     AddMenu("menu.view", {"view.details", "view.list", "view.medium", "view.large", "",
                           "view.split", "pane.focus", "", "folder.filter", "sort.name", "sort.type", "sort.time", "sort.size", "", "view.dark",
                            "", "panel.toolbox", "panel.remote", "panel.github", "panel.git", "panel.git.commits", "panel.tabs", "panel.quick",
@@ -595,7 +597,7 @@ const Action* FileView::MenuAction(std::string_view id) const {
         if (id == "file.open" || id == "file.copy" || id == "file.cut" || id == "file.paste" ||
             id == "file.undo" || id == "folder.new" || id == "folder.tags" || id == "favorite.add" ||
             id == "pane.copy" || id == "pane.move") return nullptr;
-    } else if (id == "recycle.restore" || id == "recycle.purge") {
+    } else if (id == "recycle.restore" || id == "recycle.purge" || id == "recycle.empty") {
         return nullptr;
     }
     return &Command(id);
@@ -639,7 +641,7 @@ void FileView::FillMenu(Menu& menu, const std::vector<std::string_view>& command
         const auto index = command.starts_with("view.") ? menu.AddToggle(title, checked) :
             menu.AddItem(title, ShortcutLabel(action.key), icons_ ? action.glyph : 0);
         menu.SetEnabledItem(index, action.enabled());
-        if (command == "file.delete" || command == "recycle.purge") menu.SetDanger(index, true);
+        if (action.danger) menu.SetDanger(index, true);
     }
     menu.SetOnPick([items = std::move(items)](size_t i) {
         if (i < items.size() && items[i]) items[i]();
@@ -676,6 +678,7 @@ bool FileView::ContextMenu(std::optional<Point> point) {
             commands.push_back(&actions_.Get("recycle.restore"));
             commands.push_back(&actions_.Get("recycle.purge"));
         }
+        commands.push_back(&actions_.Get("recycle.empty"));
         commands.push_back(&actions_.Get("folder.refresh"));
     } else if (AtComputer()) {
         if (selection_.size() == 1) commands.push_back(&actions_.Get("file.open"));
@@ -737,6 +740,7 @@ void FileView::UpdateMenu(ShellUpdate update) {
 void FileView::Navigate(std::wstring path, int historyTarget) {
     if (focused_ != &filter_) Blur();
     navigating_ = true;
+    openingRecycleBin_ = path == kRecycleBinPath;
     openingGitHub_ = IsGitHubPath(path);
     layoutDirty_ = true;
     followUp_ = FollowUp::None;
@@ -859,6 +863,7 @@ void FileView::Visit(const std::wstring& path) {
     CancelShellMenu();
     followUp_ = FollowUp::None;
     githubTicket_ = 0;
+    emptiedCount_.reset();
     operationStatus_.clear();
 }
 
@@ -1197,9 +1202,14 @@ void FileView::ConfirmDelete() {
 }
 
 bool FileView::CanChangeRecycled() const {
-    // 已显示的项目有完整 Shell 标识，执行前还会逐项核对，无需等整个回收站读完。
+    // 已显示的项目执行前还会逐项核对，无需等整个回收站读完。
     return operation_ && AtRecycleBin() && !current_->error && !navigating_ &&
            !operationPending_ && !selection_.empty() && !deleteDialog_.IsOpen();
+}
+
+bool FileView::CanEmptyRecycleBin() const {
+    return operation_ && AtRecycleBin() && current_->complete && !current_->error && !current_->unreadableRecycled &&
+           !navigating_ && !operationPending_ && !current_->rows.empty() && !deleteDialog_.IsOpen();
 }
 
 void FileView::ConfirmRecycleAction(bool restore) {
@@ -1224,6 +1234,34 @@ void FileView::ConfirmRecycleAction(bool restore) {
         for (size_t i = 0; i < selection_.size(); ++i)
             if (current_->RecycleData(*Rows()[selection_[i]]).id != request.recycled[i]->id) return;
         StartOperation(std::move(request), restore ? L"正在还原…" : L"正在彻底删除…");
+    });
+    deleteDialog_.Open();
+}
+
+void FileView::ConfirmEmptyRecycleBin() {
+    if (!CanEmptyRecycleBin()) return;
+    Blur();
+    const auto count = current_->rows.size();
+    deleteDialog_.SetTitle(L"清空回收站");
+    deleteDialog_.SetPrimaryText(L"清空");
+    auto text = L"将永久删除回收站的全部 " + std::to_wstring(count) + L" 个项目，此操作无法撤销。";
+    if (count > Rows().size()) text += L"\n包括当前未显示的 " + std::to_wstring(count - Rows().size()) + L" 个项目。";
+    deleteDialog_.SetText(text);
+    deleteDialog_.SetOnPrimary([this, confirmed = current_] {
+        // 只接受同一份不可变快照。确认框回调复制时也无需复制整批项目。
+        if (confirmed != current_ || !CanEmptyRecycleBin()) {
+            if (AtRecycleBin()) {
+                operationStatus_ = L"回收站内容已变化，请重新确认";
+                layoutDirty_ = true;
+            }
+            return;
+        }
+        FileOperationRequest request{FileOperationKind::Purge, kRecycleBinPath};
+        request.emptyRecycleBin = true;
+        request.recycled.reserve(confirmed->rows.size());
+        for (const auto& row : confirmed->rows)
+            request.recycled.push_back(confirmed->recycled.at(row->recycleIndex));
+        StartOperation(std::move(request), L"正在清空回收站…");
     });
     deleteDialog_.Open();
 }
@@ -1332,6 +1370,7 @@ const Action& FileView::EmptyAction() const {
 
 void FileView::StartOperation(FileOperationRequest request, std::wstring status) {
     operationPending_ = true;
+    emptiedCount_.reset();
     operationDirectory_ = current_->path;
     operationStatus_ = std::move(status);
     selectName_.clear();
@@ -1360,12 +1399,28 @@ void FileView::OperationFinished(const FileOperationResult& result, bool allowDi
     };
     const bool transfer = request.kind == FileOperationKind::Copy || request.kind == FileOperationKind::Move;
     if (request.kind == FileOperationKind::Restore || request.kind == FileOperationKind::Purge) {
-        operationStatus_ = result.error.empty() ?
-            (request.kind == FileOperationKind::Restore ? L"已还原 " : L"已彻底删除 ") +
-            std::to_wstring(result.completed) + L" 个项目" : result.error;
+        const auto total = request.recycled.size();
+        const bool success = result.error.empty() && result.completed == total;
+        operationStatus_ = (request.kind == FileOperationKind::Restore ? L"已还原 " : L"已彻底删除 ") +
+                           std::to_wstring(result.completed);
+        if (!success) {
+            operationStatus_ += L"/" + std::to_wstring(total) + L" 项，" +
+                                (result.error.empty() ? L"部分项目未完成" : result.error);
+        } else {
+            operationStatus_ += L" 个项目";
+        }
+        if (request.emptyRecycleBin) {
+            // 删除期间可能有新项目进入，重新枚举后才能判断回收站是否为空。
+            if (navigating_ && !openingRecycleBin_) return;
+            if (success) {
+                emptiedCount_ = result.completed;
+                operationStatus_ += L"，正在核对回收站…";
+            }
+            Navigate(kRecycleBinPath);
+            return;
+        }
         // 在同一份完整快照上只移除已确认成功的项目。刷新过或仍在分批读取时交给后台重新核对。
-        if (result.error.empty() && AtRecycleBin() && current_->complete && !navigating_ &&
-            result.completed && result.completed == request.recycled.size()) {
+        if (success && AtRecycleBin() && current_->complete && !navigating_ && result.completed) {
             std::unordered_set<const RecycleInfo*> removed;
             for (const auto& item : request.recycled) removed.insert(item.get());
             auto updated = std::make_shared<Listing>(*current_);
@@ -1798,6 +1853,7 @@ void FileView::Show(Snapshot snapshot) {
     if (pathChanged) Visit(snapshot->path);
     historyTarget_ = -1;
     navigating_ = false;
+    openingRecycleBin_ = false;
     openingGitHub_ = false;
     const bool changeRowHeight = AtComputer() != (snapshot->path == kComputerPath) ||
                                  Previewing() != static_cast<bool>(snapshot->preview);
@@ -1807,6 +1863,14 @@ void FileView::Show(Snapshot snapshot) {
         if (focused_ == &filter_) Blur();
     }
     auto previousListing = std::exchange(current_, std::move(snapshot));
+    if (AtRecycleBin() && emptiedCount_) {
+        const auto count = std::to_wstring(*emptiedCount_);
+        operationStatus_ = L"已删除 " + count + L" 项，";
+        if (!current_->complete) operationStatus_ += L"正在核对回收站…";
+        else if (current_->error || current_->unreadableRecycled) operationStatus_ += L"无法确认已清空";
+        else if (!current_->rows.empty()) operationStatus_ += L"回收站还有 " + std::to_wstring(current_->rows.size()) + L" 项";
+        else operationStatus_ = L"已清空回收站，删除 " + count + L" 个项目";
+    }
     if (changeRowHeight) UpdateRowHeight();
     if (pathChanged && !filter_.Text().empty()) SetFilter({});
     else RebuildRows(previousListing.get());
@@ -2458,6 +2522,9 @@ void FileView::Paint(Renderer& renderer, DrawList& out, Rect dirty) {
         } else if (current_->error) {
             titleText = L"无法读取此位置";
             detailText = ReadFailure(*current_);
+        } else if (AtRecycleBin() && current_->unreadableRecycled && current_->rows.empty()) {
+            titleText = L"无法完整读取回收站";
+            detailText = current_->detail;
         } else if (!filter_.Text().empty()) {
             titleText = L"没有匹配项";
             detailText = L"筛选条件：“" + filter_.Text() + L"”";

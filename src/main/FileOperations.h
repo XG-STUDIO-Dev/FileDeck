@@ -60,6 +60,7 @@ struct FileOperationRequest {
     uint64_t origin = 0;  // 由请求方标识，队列随回执原样返回。
     std::wstring undoLabel;
     std::vector<std::shared_ptr<const RecycleInfo>> recycled;
+    bool emptyRecycleBin = false;
 };
 
 struct FileOperationResult {
@@ -72,6 +73,7 @@ struct FileOperationResult {
 
 HRESULT PrepareRecycledItems(IFileOperation* operation, FileOperationResult& result,
                              const std::function<IFileOperationProgressSink*()>& addSink);
+HRESULT PurgePhysicalItems(FileOperationResult& result);
 
 class FileOperationQueue {
 public:

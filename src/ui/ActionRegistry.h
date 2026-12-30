@@ -36,6 +36,7 @@ struct Action {
     int key;
     std::function<bool()> enabled;
     std::function<void()> run;
+    bool danger = false;
 };
 
 class ActionRegistry {
