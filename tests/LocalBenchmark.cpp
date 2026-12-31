@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <semaphore>
 #include <stdexcept>
 
 namespace {
@@ -47,6 +48,47 @@ void Memory(const char* stage) {
                                sizeof(counters)) != FALSE, "process memory");
     std::printf("%s: working set %.1f MiB, private %.1f MiB\n", stage, counters.WorkingSetSize / 1048576.,
                 counters.PrivateUsage / 1048576.);
+}
+
+void MeasureRecycleBin() {
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(1320, 800), "offscreen renderer");
+    std::binary_semaphore ready{0};
+    LocalDirectory provider([&] { ready.release(); });
+    ShellIcons icons([] {});
+    FileView view([&](std::wstring path) { provider.Open(std::move(path)); }, {}, {}, &icons);
+    std::vector<uint8_t> pixels;
+    const auto draw = [&] {
+        view.Draw(renderer, renderer.ClientRect());
+        int w = 0, h = 0;
+        Check(renderer.ReadPixels(&pixels, &w, &h), "offscreen frame");
+    };
+    draw();
+    for (int pass = 1; pass <= 2; ++pass) {
+        const auto start = Clock::now();
+        Check(view.Invoke("recycle.open"), "open recycle bin");
+        int batches = 0;
+        double first = 0;
+        for (;;) {
+            Check(ready.try_acquire_for(60s), "recycle bin listing timeout");
+            const auto list = provider.Take();
+            Check(list && !list->error && list->path == kRecycleBinPath && list->sortedByName, "recycle bin listing");
+            view.Show(list);
+            draw();
+            ++batches;
+            if (!first && view.LiveRows() > 0) first = Elapsed(start);
+            if (!list->complete) continue;
+            const auto elapsed = Elapsed(start);
+            Check(view.VisibleRows() == list->rows.size(), "recycle bin row count");
+            for (const auto& row : list->rows)
+                Check(!list->RecycleData(*row).id.empty(), "missing recycle bin identity");
+            std::printf("recycle %d: %zu entries, first rows %.2f ms, complete %.2f ms, %d frames\n",
+                        pass, list->rows.size(), first, elapsed, batches);
+            std::fflush(stdout);
+            break;
+        }
+    }
+    Memory("recycle bin");
 }
 
 void Measure(const std::wstring& dir, bool withIcons) {
@@ -181,6 +223,12 @@ int wmain(int argc, wchar_t** argv) {
     std::wstring dir;
     int result = 0;
     try {
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--recycle") {
+            Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "COM initialization");
+            MeasureRecycleBin();
+            CoUninitialize();
+            return 0;
+        }
         if (argc == 3) {
             const std::wstring_view mode = argv[1];
             Check(mode == L"--icons" || mode == L"--no-icons", "unknown benchmark mode");
@@ -189,7 +237,7 @@ int wmain(int argc, wchar_t** argv) {
             CoUninitialize();
             return 0;
         }
-        Check(argc == 1, "usage: FileDeckBench.exe");
+        Check(argc == 1, "usage: FileDeckBench.exe [--recycle]");
         Check(xgfs::CreateTempDir({}, dir), "create fixture directory");
         constexpr const wchar_t* extensions[] = {L"txt", L"md", L"cpp", L"png", L"pdf", L"json", L"zip", L"csv"};
         for (int i = 0; i < count; ++i) {
