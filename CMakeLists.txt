@@ -122,7 +122,7 @@ target_compile_options(filedeck_lib PUBLIC /utf-8 /permissive- /W4)
 target_link_libraries(filedeck_lib PUBLIC XGCORE::xgcore XGUI::xgui XGUI::fluent2 shell32 ole32 advapi32
                        PRIVATE filedeck_vterm libgit2package propsys oleaut32)
 
-add_executable(FileDeck WIN32 src/main/Main.cpp)
+add_executable(FileDeck WIN32 src/main/Main.cpp assets/FileDeck.rc)
 target_link_libraries(FileDeck PRIVATE filedeck_lib imm32)
 set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT FileDeck)
 

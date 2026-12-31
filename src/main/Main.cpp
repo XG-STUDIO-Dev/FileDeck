@@ -53,6 +53,7 @@ constexpr UINT workbenchReady = WM_APP + 5;
 constexpr UINT remoteReady = WM_APP + 6;
 constexpr UINT drivesReady = WM_APP + 7;
 constexpr UINT cloneReady = WM_APP + 8;
+constexpr UINT idiAppIcon = 101;
 
 std::wstring PickCloneDirectory(HWND owner) {
     using Microsoft::WRL::ComPtr;
@@ -615,13 +616,18 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int Run(HINSTANCE instance, int show) {
-    WNDCLASSW wc{};
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
     wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = WindowProc;
     wc.hInstance = instance;
     wc.lpszClassName = L"XGStudio.Anvil.FileDeck";
+    wc.hIcon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(idiAppIcon), IMAGE_ICON, 0, 0,
+                                             LR_DEFAULTSIZE | LR_SHARED));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(idiAppIcon), IMAGE_ICON,
+                                               GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    if (!RegisterClassW(&wc)) return 1;
+    if (!RegisterClassExW(&wc)) return 1;
     auto hwnd = CreateWindowExW(0, wc.lpszClassName, L"Anvil FileDeck",
                                 WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1320, 800,
                                 nullptr, nullptr, instance, nullptr);
