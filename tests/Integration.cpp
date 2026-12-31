@@ -1885,8 +1885,15 @@ void TestScrollbarHover() {
         for (int x = right - 20; x < right; ++x) count += lum(x, y) < 600 ? 1 : 0;
         return count;
     };
+    auto arrowPixels = [&] {
+        int count = 0;
+        for (int y = static_cast<int>(box.y) + 5; y < static_cast<int>(box.y) + 18; ++y)
+            for (int x = right - 13; x < right - 5; ++x) count += lum(x, y) < 550 ? 1 : 0;
+        return count;
+    };
     grab();
     Check(darkCount(thumbRow) <= 3, "rest scrollbar stays thin");
+    Check(arrowPixels() == 0, "rest scrollbar hides arrows");
     const int trackY = static_cast<int>(box.B()) - 12;
     const int trackRest = lum(right - 8, trackY);
     view.Move({box.R() - 6.f, box.CY()});
@@ -1896,6 +1903,7 @@ void TestScrollbarHover() {
     Check(trackRest - lum(right - 8, trackY) >= 12, "hover reveals a subtle scrollbar track");
     const int hotWidth = darkCount(thumbRow);
     Check(hotWidth >= 4 && hotWidth <= 8, "hover thumb grows smoothly");
+    Check(arrowPixels() >= 4, "hover shows end arrows");
     // 右缘 3px 只剩 10% 的淡色轨道，没有贴边的旧粗滑块。
     Check(lum(right - 3, thumbRow) >= 650, "hover thumb stays inset from the edge");
     Check(renderer.SavePng(L"scrollbar-hover.png"), "save scrollbar hover frame");
