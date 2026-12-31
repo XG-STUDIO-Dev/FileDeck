@@ -1360,28 +1360,41 @@ void TestCheckboxes() {
     draw();
     auto* all = dynamic_cast<xgui::Checkbox*>(view.HitTest(header));
     Check(all && !all->Checked() && !all->Indeterminate(), "empty header checkbox");
-    auto checkRed = [&]() {
+    struct BoxStats { int accent = 0; int white = 0; };
+    auto boxStats = [&]() {
         draw();
         std::vector<uint8_t> pixels;
         int w = 0, h = 0;
         Check(renderer.ReadPixels(&pixels, &w, &h), "read checkbox animation pixel");
-        const size_t pos = (static_cast<size_t>(file.y - 5) * w + static_cast<size_t>(file.x)) * 4;
-        return int(pixels[pos + 2]);
+        BoxStats s;
+        for (int y = file.y - 13; y <= file.y + 3; ++y) {
+            for (int x = file.x - 8; x <= file.x + 8; ++x) {
+                const size_t pos = (static_cast<size_t>(y) * w + static_cast<size_t>(x)) * 4;
+                const int b = pixels[pos], g = pixels[pos + 1], r = pixels[pos + 2];
+                if (b > 110 && b - r > 70) ++s.accent;
+                else if (r > 230 && g > 230 && b > 230) ++s.white;
+            }
+        }
+        return s;
     };
-    const int restRed = checkRed();
+    const BoxStats rest = boxStats();
+    Check(rest.accent == 0, "unchecked row checkbox has no accent fill");
     view.Move(file);
     view.Press(file, false);
     view.Release(file);
     Check(!view.Tick(.016f).Empty(), "row checkbox toggle animates");
-    const int midRed = checkRed();
-    Check(midRed < 250 && midRed > 40, "row checkbox shows an intermediate frame");
+    const BoxStats mid = boxStats();
+    Check(mid.accent > 8 && mid.white > 8, "row checkbox fill wipes out instead of cross-fading");
     view.Tick(.25f);
-    const int finalRed = checkRed();
-    Check(finalRed < 60 && finalRed < midRed - 20, "row checkbox settles to accent fill");
+    const BoxStats final = boxStats();
+    Check(final.accent > mid.accent + 60 && final.white > 2 && final.white < mid.white,
+          "row checkbox check mark draws on after fill");
     click(file);
     view.Tick(.25f);
-    draw();
-    Check(!view.SelectedCount() && checkRed() == restRed, "unchecked row checkbox animates back");
+    const BoxStats cleared = boxStats();
+    Check(!view.SelectedCount(), "unchecked row checkbox clears selection");
+    Check(cleared.accent == 0, "unchecked row checkbox removes accent fill");
+    Check(cleared.white >= rest.white - 80, "unchecked row checkbox restores empty box");
     view.Move(folder);
     Check(view.Cursor() == 1, "checkbox has a hand cursor");
     click(folder);
