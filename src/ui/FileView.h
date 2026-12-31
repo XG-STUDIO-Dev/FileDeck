@@ -262,6 +262,8 @@ private:
     void SelectResult();
     void SelectRow(int index, int modifiers = 0);
     void SelectAll();
+    void TickRowChecks(float seconds, xgui::Rect& dirty);
+    float RowCheckProgress(int index, bool selected) const;
     std::vector<Row> SelectedRows() const;
     void RevealSelection();
     void FocusInput(xgui::Input& input, bool selectAll);
@@ -326,7 +328,8 @@ private:
     xgui::Theme theme_;
     xgui::DrawList draw_;
     xgui::Button back_, forward_, up_, refresh_, retry_, clearFilter_, emptyAction_;
-    xgui::Checkbox checkAll_, uncheckedRow_, checkedRow_;
+    xgui::Checkbox checkAll_, rowCheck_;
+    std::unordered_map<int, xgui::Motion> rowChecks_;
     int pressedCheck_ = -1;
     ColumnHeader sortName_, sortType_, sortTime_, sortSize_;
     xgui::Button viewDetails_, viewList_, viewMedium_, viewLarge_;

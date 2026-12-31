@@ -521,11 +521,8 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
         else SelectRow(-1);
     });
     checkAll_.SetStateBit(ControlState::Disabled, true);
-    // 两种行外观在可见项间复用，绘制时不切换控件状态，以免触发下一帧重绘。
-    uncheckedRow_.AttachTheme(&theme_);
-    checkedRow_.AttachTheme(&theme_);
-    checkedRow_.SetChecked(true);
-    checkedRow_.Tick(kFinishMotionSeconds);
+    // 行内复选框在可见项间复用一个绘制原型，每个可见行单独记录勾选进度。
+    rowCheck_.AttachTheme(&theme_);
     Bind(sortName_, actions_.Get("sort.name"));
     Bind(sortType_, actions_.Get("sort.type"));
     Bind(sortTime_, actions_.Get("sort.time"));
@@ -1536,9 +1533,40 @@ void FileView::SyncCheckAll() {
     const bool all = count > 0 && count == VisibleRows();
     const bool partial = count > 0 && !all;
     checkAll_.SetStateBit(ControlState::Disabled, !VisibleRows());
-    if (checkAll_.Checked() != all) checkAll_.SetChecked(all);
     if (checkAll_.Indeterminate() != partial) checkAll_.SetIndeterminate(partial);
-    checkAll_.Tick(kFinishMotionSeconds);
+    if (checkAll_.Checked() != all) checkAll_.SetChecked(all);
+}
+
+float FileView::RowCheckProgress(int index, bool selected) const {
+    const auto it = rowChecks_.find(index);
+    return it != rowChecks_.end() ? it->second.Value() : (selected ? 1.f : 0.f);
+}
+
+void FileView::TickRowChecks(float seconds, xgui::Rect& dirty) {
+    if (!list_ || Rows().empty() || scroll_.ViewportHeight() <= 0.f) {
+        rowChecks_.clear();
+        return;
+    }
+    const int first = list_->LastFirst() * columns_;
+    const int end = std::min(VisibleRows(), list_->LastLast() * columns_);
+    const float step = animations_ ? seconds : kFinishMotionSeconds;
+    for (int i = first; i < end; ++i) {
+        const float target = RowHighlighted(i) ? 1.f : 0.f;
+        auto [it, inserted] = rowChecks_.try_emplace(i);
+        if (inserted) {
+            it->second.Jump(target);
+            continue;
+        }
+        const float before = it->second.Value();
+        it->second.Set(target, animations_ ? .16f : 0.f, xgui::curves::decelerateMin);
+        it->second.Tick(step);
+        if (std::fabs(it->second.Value() - before) > 0.0001f)
+            dirty = dirty.Union(CheckBounds(ItemBounds(i)).Inflate(5.f));
+    }
+    for (auto it = rowChecks_.begin(); it != rowChecks_.end();) {
+        if (it->first < first || it->first >= end) it = rowChecks_.erase(it);
+        else ++it;
+    }
 }
 
 std::vector<Row> FileView::SelectedRows() const {
@@ -1753,6 +1781,7 @@ void FileView::UpdateRowHeight() {
 void FileView::RebuildRows(const Listing* previousListing) {
     if (AtRecycleBin() && hover_ == &scroll_) ClearTooltip();
     rowHover_.Finish();
+    rowChecks_.clear();
     if (Selecting()) CancelPointer();
     layoutDirty_ = true;
     const auto selected = Selected();
@@ -2287,12 +2316,16 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl, Rect dirty) {
             dl.FillRect({box.x + 14, box.B() - 1, box.w - 28, 1},
                         theme_.ColorOf("stroke.subtle", Color{}).WithAlpha(.42f));
         }
-        const auto check = CheckBounds(box);
+        const Rect check = CheckBounds(box);
         if (i == hot && !marquee_ && check.Inflate(kCheckHitPad).Contains(pointer_))
             dl.FillRound(check.Inflate(3), 5, accent.WithAlpha(pressedCheck_ == i ? .34f : .16f));
-        auto& checkbox = selected ? checkedRow_ : uncheckedRow_;
-        checkbox.Arrange(check);
-        checkbox.Paint(renderer, dl, checkbox.Style());
+        auto checkIt = rowChecks_.find(i);
+        if (checkIt == rowChecks_.end()) {
+            checkIt = rowChecks_.emplace(i, xgui::Motion{}).first;
+            checkIt->second.Jump(selected ? 1.f : 0.f);
+        }
+        rowCheck_.Arrange(check);
+        rowCheck_.PaintProgress(renderer, dl, rowCheck_.Style(), checkIt->second.Value());
         const auto& row = *Rows()[i];
         const GitStatus git = gitDecorations_ && gitStatuses_ && !gitStatuses_->empty() && !computer && !AtRecycleBin() && !AtRemote()
             ? GitStatusForPath((std::filesystem::path(current_->path) / row.name).wstring())
@@ -2600,6 +2633,7 @@ Rect FileView::Tick(float seconds) {
     if (viewPosition_.Tick(seconds) && IsVisible(&viewDetails_))
         dirty = dirty.Union(viewDetails_.Bounds().Union(viewLarge_.Bounds()).Inflate(3));
     if (rowHover_.Tick(seconds)) dirty = dirty.Union(rowHoverDamage_);
+    TickRowChecks(seconds, dirty);
     if (pointer_.x >= 0 && bounds_.Contains(pointer_)) UpdateTooltip(Hit(pointer_));
     else if (focused_) UpdateTooltip(focused_);
     else if (keyboardFocus_) UpdateTooltip(keyboardFocus_);
@@ -2614,7 +2648,8 @@ Rect FileView::Tick(float seconds) {
     const float motionSeconds = animations_ ? seconds : kFinishMotionSeconds;
     for (auto* control : controls_) {
         const bool animated = control->TickAnimation(motionSeconds);
-        if (control->Tick(control == &scroll_ ? motionSeconds : seconds) || animated)
+        const float dt = (control == &scroll_ || control == &checkAll_) ? motionSeconds : seconds;
+        if (control->Tick(dt) || animated)
             dirty = dirty.Union(control->Bounds().Inflate(3));
     }
     const bool renameAnimated = rename_.TickAnimation(motionSeconds);

@@ -1360,6 +1360,28 @@ void TestCheckboxes() {
     draw();
     auto* all = dynamic_cast<xgui::Checkbox*>(view.HitTest(header));
     Check(all && !all->Checked() && !all->Indeterminate(), "empty header checkbox");
+    auto checkRed = [&]() {
+        draw();
+        std::vector<uint8_t> pixels;
+        int w = 0, h = 0;
+        Check(renderer.ReadPixels(&pixels, &w, &h), "read checkbox animation pixel");
+        const size_t pos = (static_cast<size_t>(file.y - 5) * w + static_cast<size_t>(file.x)) * 4;
+        return int(pixels[pos + 2]);
+    };
+    const int restRed = checkRed();
+    view.Move(file);
+    view.Press(file, false);
+    view.Release(file);
+    Check(!view.Tick(.016f).Empty(), "row checkbox toggle animates");
+    const int midRed = checkRed();
+    Check(midRed < 250 && midRed > 40, "row checkbox shows an intermediate frame");
+    view.Tick(.25f);
+    const int finalRed = checkRed();
+    Check(finalRed < 60 && finalRed < midRed - 20, "row checkbox settles to accent fill");
+    click(file);
+    view.Tick(.25f);
+    draw();
+    Check(!view.SelectedCount() && checkRed() == restRed, "unchecked row checkbox animates back");
     view.Move(folder);
     Check(view.Cursor() == 1, "checkbox has a hand cursor");
     click(folder);
@@ -1430,6 +1452,7 @@ void TestCheckboxes() {
             click(second);
             Check(view.SelectedCount() == 2 && view.Invoke("file.copy") && copied.back() == L"C:\\Projects\\alpha.txt",
                   "checkbox hit matches visible item across modes and scales");
+            view.Tick(.25f);
             draw();
             std::vector<uint8_t> pixels;
             int w = 0, h = 0;
