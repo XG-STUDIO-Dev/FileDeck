@@ -1855,9 +1855,56 @@ void TestScrollClipping() {
     }
 }
 
+void TestScrollbarHover() {
+    xgui::Renderer renderer;
+    Check(renderer.InitOffscreen(640, 408), "scrollbar hover renderer");
+    auto listing = std::make_shared<Listing>();
+    listing->path = L"C:\\Projects\\Anvil";
+    listing->complete = listing->watching = true;
+    for (int i = 0; i < 60; ++i)
+        listing->rows.push_back(std::make_shared<Entry>(L"scroll-" + std::to_wstring(i) + L".txt", 1024, false));
+
+    FileView view([](std::wstring) {});
+    view.Show(listing);
+    view.Tick(.25f);
+    view.Draw(renderer, renderer.ClientRect());
+    auto* scroll = dynamic_cast<xgui::ScrollView*>(view.HitTest({100, 160}));
+    Check(scroll && scroll->MaxOffset() > 72, "scrollbar hover viewport");
+    const auto box = scroll->Bounds();
+    const int right = static_cast<int>(box.R());
+    const int thumbRow = static_cast<int>(box.y) + 20;
+    std::vector<uint8_t> frame;
+    int w = 0, h = 0;
+    auto grab = [&] { Check(renderer.ReadPixels(&frame, &w, &h), "read scrollbar frame"); };
+    auto lum = [&](int x, int y) {
+        const size_t i = (static_cast<size_t>(y) * w + x) * 4;
+        return frame[i] + frame[i + 1] + frame[i + 2];
+    };
+    auto darkCount = [&](int y) {
+        int count = 0;
+        for (int x = right - 20; x < right; ++x) count += lum(x, y) < 600 ? 1 : 0;
+        return count;
+    };
+    grab();
+    Check(darkCount(thumbRow) <= 3, "rest scrollbar stays thin");
+    const int trackY = static_cast<int>(box.B()) - 12;
+    const int trackRest = lum(right - 8, trackY);
+    view.Move({box.R() - 6.f, box.CY()});
+    for (int i = 0; i < 40; ++i) view.Tick(.016f);
+    view.Draw(renderer, renderer.ClientRect());
+    grab();
+    Check(trackRest - lum(right - 8, trackY) >= 12, "hover reveals a subtle scrollbar track");
+    const int hotWidth = darkCount(thumbRow);
+    Check(hotWidth >= 4 && hotWidth <= 8, "hover thumb grows smoothly");
+    // 右缘 3px 只剩 10% 的淡色轨道，没有贴边的旧粗滑块。
+    Check(lum(right - 3, thumbRow) >= 650, "hover thumb stays inset from the edge");
+    Check(renderer.SavePng(L"scrollbar-hover.png"), "save scrollbar hover frame");
+}
+
 void TestViews() {
     TestDetailColumns();
     TestScrollClipping();
+    TestScrollbarHover();
     xgui::Renderer renderer;
     Check(renderer.InitOffscreen(840, 520), "views renderer");
     auto& popups = xgui::PopupHost::Instance();
