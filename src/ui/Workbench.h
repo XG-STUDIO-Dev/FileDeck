@@ -355,13 +355,15 @@ private:
     xgui::Button settingsPick_, settingsReset_;
     std::array<xgui::Button, 4> settingsNav_;
     std::array<xgui::Button, 4> settingsSizes_, settingsViews_;
-    std::array<xgui::Control*, 24> settingsControls_{
+    std::array<xgui::Button, 6> aboutLinks_;
+    std::array<xgui::Control*, 30> settingsControls_{
         &settingsSystem_, &settingsLight_, &settingsDark_, &settingsAnimations_, &settingsGit_, &settingsMarquee_,
         &settingsHidden_, &settingsExtensions_,
         &settingsSizes_[0], &settingsSizes_[1], &settingsSizes_[2], &settingsSizes_[3],
         &settingsViews_[0], &settingsViews_[1], &settingsViews_[2], &settingsViews_[3],
         &settingsPick_, &settingsReset_, &settingsMirrors_, &settingsClose_,
-        &settingsNav_[0], &settingsNav_[1], &settingsNav_[2], &settingsNav_[3]};
+        &settingsNav_[0], &settingsNav_[1], &settingsNav_[2], &settingsNav_[3],
+        &aboutLinks_[0], &aboutLinks_[1], &aboutLinks_[2], &aboutLinks_[3], &aboutLinks_[4], &aboutLinks_[5]};
     MotionInput paletteInput_, remoteTarget_, remotePassword_;
     std::unique_ptr<xgui::Menu> moreMenu_;
     std::vector<xgui::Control*> controls_;
@@ -424,6 +426,9 @@ private:
     xgui::Rect settingsRect_;
     SettingsPage settingsPage_ = SettingsPage::General;
     std::array<xgui::Rect, 5> settingRows_{};
+    std::array<xgui::Rect, 9> aboutRects_{};
+    xgui::Rect aboutViewport_;
+    float aboutScroll_ = 0.f, aboutMaxScroll_ = 0.f, aboutContentHeight_ = 0.f;
     bool compactSettings_ = false;
     bool settingsOpen_ = false;
 

@@ -1403,6 +1403,21 @@ void TestCheckboxes() {
           copied == std::vector<std::wstring>{L"C:\\Projects\\assets", L"C:\\Projects\\alpha.txt"},
           "independent folder and file checks drive batch commands");
     draw();
+    {
+        std::vector<uint8_t> pixels;
+        int pw = 0, ph = 0;
+        Check(renderer.ReadPixels(&pixels, &pw, &ph), "read indeterminate header pixels");
+        int accentPx = 0, whitePx = 0;
+        for (int y = header.y - 8; y <= header.y + 8; ++y) {
+            for (int x = header.x - 8; x <= header.x + 8; ++x) {
+                const size_t pos = (static_cast<size_t>(y) * pw + static_cast<size_t>(x)) * 4;
+                const int b = pixels[pos], g = pixels[pos + 1], r = pixels[pos + 2];
+                if (b > 110 && b - r > 70) ++accentPx;
+                else if (r > 230 && g > 230 && b > 230) ++whitePx;
+            }
+        }
+        Check(accentPx > 80 && whitePx > 4, "indeterminate header shows accent fill with white dash");
+    }
     Check(renderer.SavePng(L"checkboxes.png"), "save mixed selection");
     click(folder, true);
     Check(view.SelectedCount() == 1 && view.Invoke("file.copy") &&
@@ -3908,8 +3923,15 @@ void TestSettings() {
     renderer.Resize(1440, 920, 192);
     bench.Tick(.25f);
     draw();
-    Check(!bench.HitTest({660, 267}) && !bench.HitTest({660, 335}) &&
-          renderer.SavePng(L"about-200.png"), "about command skips general page");
+    Check(bench.HitTest({660, 338}) && !bench.HitTest({660, 362}) &&
+          renderer.SavePng(L"about-200.png"), "about command skips general page and exposes repo links");
+    bench.Wheel({360, 300}, -4);
+    bench.Tick(.25f);
+    draw();
+    Check(renderer.SavePng(L"about-200-scrolled.png"), "about dependencies scroll");
+    bench.Wheel({360, 300}, 4);
+    bench.Tick(.25f);
+    draw();
     click({72, 237});
     bench.Tick(.25f);
     draw();

@@ -25,6 +25,7 @@
 #include <git2/version.h>
 
 #include <windows.h>
+#include <shellapi.h>
 #include <knownfolders.h>
 #include <shlobj.h>
 
@@ -436,6 +437,21 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
         auto& button = settingsNav_[i];
         button.SetVariant("transparent");
         button.SetOnPress([this, i] { SelectSettingsPage(static_cast<SettingsPage>(i)); });
+    }
+    constexpr const wchar_t* aboutUrls[] = {
+        L"https://github.com/XG-STUDIO-Dev/XGStudio-cpp-UI-Pro",
+        L"https://github.com/XG-STUDIO-Dev/XGStudio-cpp-Core",
+        L"https://github.com/libgit2/libgit2",
+        L"https://github.com/neovim/libvterm",
+        L"https://github.com/golang/go",
+        L"https://github.com/XG-STUDIO-Dev/FileDeck"};
+    for (size_t i = 0; i < aboutLinks_.size(); ++i) {
+        auto& link = aboutLinks_[i];
+        link.SetText(L"GitHub ↗");
+        link.SetVariant("subtle");
+        link.SetOnPress([url = std::wstring(aboutUrls[i])] {
+            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        });
     }
     settingsPick_.SetText(L"更改目录…");
     settingsPick_.SetOnPress([this] { PickCloneFolder(true); });
@@ -2440,6 +2456,7 @@ void Workbench::OpenSettings(SettingsPage page) {
 void Workbench::SelectSettingsPage(SettingsPage page) {
     ClearKeyboardFocus();
     ClearControlHover();
+    if (settingsPage_ != page) aboutScroll_ = 0.f;
     settingsPage_ = page;
     BeginTransition();
 }
@@ -3044,7 +3061,14 @@ void Workbench::Blur() {
 }
 
 bool Workbench::Wheel(xgui::Point point, float steps) {
-    if (settingsOpen_ || remoteOpen_ || paletteOpen_) return true;
+    if (settingsOpen_) {
+        if (settingsPage_ == SettingsPage::About && aboutMaxScroll_ > 0.f && aboutViewport_.Contains(point)) {
+            aboutScroll_ = std::clamp(aboutScroll_ - steps * 64.f, 0.f, aboutMaxScroll_);
+            layoutDirty_ = true;
+        }
+        return true;
+    }
+    if (remoteOpen_ || paletteOpen_) return true;
     if (bottomShown_ && terminalRect_.Contains(point)) return ActiveTerm().Wheel(steps);
     for (auto* scroll : {&leftScroll_, &rightScroll_}) {
         if (!scroll->Bounds().Contains(point)) continue;
@@ -4056,15 +4080,35 @@ void Workbench::LayoutSettings(Renderer& renderer, float offset) {
         toggle(1, settingsMirrors_);
         row(2, compact ? 78.f : 94.f);
     } else if (settingsPage_ == SettingsPage::About) {
-        if (compact) {
-            row(0, 154.f);
-            for (int i = 1; i <= 3; ++i) row(i, 54.f);
-        } else {
-            settingRows_[0] = {x, top, width, 224.f};
-            settingRows_[1] = {x, settingRows_[0].B() + 14, width, 140.f};
-            settingRows_[2] = settingRows_[3] = {};
-            settingRows_[4] = {x, settingRows_[1].B() + 14, width, 88.f};
+        aboutViewport_ = {x, top, width, std::max(0.f, bounds_.B() - top - (compact ? 8.f : 16.f))};
+        float cy = 0.f;
+        aboutRects_[0] = {x, cy, width, compact ? 108.f : 156.f};
+        cy += aboutRects_[0].h + (compact ? 8.f : 12.f);
+        aboutRects_[1] = {x, cy, width, compact ? 60.f : 72.f};
+        cy += aboutRects_[1].h + (compact ? 10.f : 14.f);
+        aboutRects_[2] = {x, cy, width, 20.f};
+        cy += 20.f + (compact ? 4.f : 6.f);
+        for (int i = 0; i < 5; ++i) {
+            aboutRects_[3 + i] = {x, cy, width, compact ? 44.f : 48.f};
+            cy += aboutRects_[3 + i].h + 6.f;
         }
+        cy += compact ? 2.f : 4.f;
+        aboutRects_[8] = {x, cy, width, compact ? 42.f : 46.f};
+        cy += aboutRects_[8].h;
+        aboutContentHeight_ = cy;
+        aboutMaxScroll_ = std::max(0.f, aboutContentHeight_ - aboutViewport_.h);
+        aboutScroll_ = std::clamp(aboutScroll_, 0.f, aboutMaxScroll_);
+        if (aboutMaxScroll_ > .5f)
+            for (auto& r : aboutRects_)
+                if (!r.Empty()) r.w -= 14.f;
+        const auto linkBox = [&](int index, Rect content, float bw) {
+            const Rect screen{content.x, aboutViewport_.y + content.y - aboutScroll_, content.w, content.h};
+            const Rect btn{screen.R() - 10.f - bw, screen.CY() - 14.f, bw, 28.f};
+            arrange(aboutLinks_[index], btn.y >= aboutViewport_.y - .5f && btn.B() <= aboutViewport_.B() + .5f
+                                             ? btn : Rect{});
+        };
+        for (int i = 0; i < 5; ++i) linkBox(i, aboutRects_[3 + i], compact ? 66.f : 78.f);
+        linkBox(5, aboutRects_[8], compact ? 66.f : 78.f);
     }
 }
 
@@ -4240,7 +4284,11 @@ void Workbench::PaintSettings(Renderer& renderer) {
         text(L"优先使用响应最快的来源。GitHub 直连不可用时，无法核对镜像的提交。", note.x + 52, note.CY() + 12,
              note.w - 72, 12, secondary);
     } else {
-        const auto hero = settingRows_[0];
+        draw_.PushClip(aboutViewport_);
+        const auto sr = [&](Rect r) {
+            return Rect{r.x, aboutViewport_.y + r.y - aboutScroll_, r.w, r.h};
+        };
+        const auto hero = sr(aboutRects_[0]);
         const float hr = compact ? 14.f : 16.f;
         draw_.FillRound(hero, hr, card);
         draw_.PushClipRound(hero, hr);
@@ -4249,78 +4297,150 @@ void Workbench::PaintSettings(Renderer& renderer) {
                      accent.WithAlpha(dark_ ? .07f : .045f));
         draw_.PopClip();
         draw_.StrokeRound(hero, hr, 1, line);
-        const float tile = compact ? 82.f : 108.f;
-        const Rect logoTile{hero.x + (compact ? 18.f : 34.f), hero.CY() - tile * .5f, tile, tile};
-        draw_.FillRound(logoTile, compact ? 16.f : 22.f, dark_ ? Color::Hex(0xFF191B20) : Color::Hex(0xFFFFFFFF));
-        draw_.StrokeRound(logoTile, compact ? 16.f : 22.f, 1, accent.WithAlpha(.22f));
+        const float tile = compact ? 76.f : 92.f;
+        const Rect logoTile{hero.x + (compact ? 14.f : 26.f), hero.CY() - tile * .5f, tile, tile};
+        draw_.FillRound(logoTile, compact ? 16.f : 20.f, dark_ ? Color::Hex(0xFF191B20) : Color::Hex(0xFFFFFFFF));
+        draw_.StrokeRound(logoTile, compact ? 16.f : 20.f, 1, accent.WithAlpha(.22f));
         if (logoBmp_ != 0xFFFFFFFFu)
             draw_.Bitmap(logoBmp_, {logoTile.CX() - 32, logoTile.CY() - 32, 64, 64});
-        const float tx = logoTile.R() + (compact ? 18.f : 30.f);
-        const float tw = hero.R() - 18.f - tx;
-        text(L"XG STUDIO   ·   ANVIL 系列", tx, compact ? hero.y + 30 : hero.y + 42, tw, compact ? 10.f : 12.f,
+        const float tx = logoTile.R() + (compact ? 14.f : 24.f);
+        const float tw = hero.R() - 14.f - tx;
+        text(L"XG STUDIO   ·   ANVIL 系列", tx, compact ? hero.y + 21 : hero.y + 27, tw, compact ? 10.f : 12.f,
              accent, true);
-        text(L"Anvil FileDeck", tx, compact ? hero.y + 60 : hero.y + 82, tw, compact ? 24.f : 32.f, primary, true);
-        text(L"IDE 风格的 Windows 文件工作台", tx, compact ? hero.y + 88 : hero.y + 122, tw, compact ? 12.f : 15.f,
+        text(L"Anvil FileDeck", tx, compact ? hero.y + 47 : hero.y + 55, tw, compact ? 22.f : 29.f, primary, true);
+        text(L"IDE 风格的 Windows 文件工作台", tx, compact ? hero.y + 70 : hero.y + 85, tw, compact ? 11.5f : 14.f,
              primary);
         if (!compact)
-            text(L"本地文件、Git 状态、远程 SFTP 与终端，集中在一个窗口里完成。", tx, hero.y + 149, tw, 12, secondary);
-        const auto pill = [&](float px, float cy, const wchar_t* value, Color bg, Color ink) {
-            auto spec = UiText(theme_, renderer, 11);
+            text(L"本地文件、Git 状态、远程 SFTP 与终端，集中在一个窗口里完成。", tx, hero.y + 106, tw, 12, secondary);
+        const auto pill = [&](float px, float cy, const wchar_t* value, Color bg, Color ink, bool hot = false) {
+            auto spec = UiText(theme_, renderer, compact ? 10.f : 11.f);
+            if (hot) spec.weight = 600;
             const auto id = renderer.AddText(value, spec);
             const auto b = renderer.TextBounds(id);
-            const float pw = std::ceil(b.w) + 20.f;
-            const Rect pr{px, std::round(cy - 11), pw, 22};
-            draw_.FillRound(pr, 11, bg);
-            draw_.StrokeRound(pr, 11, 1, ink.WithAlpha(.16f));
-            draw_.Text(id, {pr.x + 10, std::round(pr.CY() - b.h / 2), b.w + 1, b.h}, ink);
+            const float ph = compact ? 20.f : 22.f;
+            const float pw = std::ceil(b.w) + 18.f;
+            const Rect pr{px, std::round(cy - ph / 2), pw, ph};
+            draw_.FillRound(pr, ph / 2, bg);
+            draw_.StrokeRound(pr, ph / 2, 1, hot && bg.a < .2f ? accent.WithAlpha(.28f) : ink.WithAlpha(.16f));
+            draw_.Text(id, {pr.x + 9, std::round(pr.CY() - b.h / 2), b.w + 1, b.h}, ink);
             return px + pw;
         };
         float px = tx;
-        const float badgeY = compact ? hero.y + 121 : hero.y + 184;
-        px = pill(px, badgeY, L"V1 Preview", accent.WithAlpha(dark_ ? .20f : .12f), accent) + 8;
-        px = pill(px, badgeY, L"Windows x64", subtle, secondary) + 8;
-        if (compact) {
-            const auto infoCard = [&](int i, const wchar_t* title, const std::wstring& value, unsigned glyph,
-                                      Color ink) {
-                const auto r = settingRows_[i];
-                box(r);
-                badge({r.x + 16, r.CY() - 16, 32, 32}, glyph, ink);
-                text(title, r.x + 62, r.CY() - 10, r.w - 82, 10.5f, secondary);
-                text(value, r.x + 62, r.CY() + 9, r.w - 82, 13, primary, true);
+        const float badgeY = compact ? hero.y + 92 : hero.y + 128;
+        px = pill(px, badgeY, L"V1 Preview", accent.WithAlpha(dark_ ? .20f : .12f), accent) + 6;
+        px = pill(px, badgeY, L"Windows x64", subtle, secondary) + 6;
+        pill(px, badgeY, L"Apache-2.0", subtle, secondary);
+
+        const auto tech = sr(aboutRects_[1]);
+        box(tech, 12);
+        text(L"技术栈", tech.x + 16, tech.y + (compact ? 14 : 16), 120, compact ? 10.5f : 11.5f, secondary, true);
+        float chipX = tech.x + 16;
+        const float chipY = tech.y + (compact ? 39 : 47);
+        const auto chip = [&](const wchar_t* label, bool hot) {
+            auto spec = UiText(theme_, renderer, compact ? 10.f : 11.f);
+            if (hot) spec.weight = 600;
+            const auto id = renderer.AddText(label, spec);
+            const auto b = renderer.TextBounds(id);
+            const float cw = std::ceil(b.w) + 18.f;
+            const float ch = compact ? 22.f : 24.f;
+            const Rect cr{chipX, std::round(chipY - ch / 2), cw, ch};
+            draw_.FillRound(cr, ch / 2, hot ? accent.WithAlpha(dark_ ? .20f : .11f) : subtle);
+            draw_.StrokeRound(cr, ch / 2, 1, hot ? accent.WithAlpha(.28f) : line);
+            draw_.Text(id, {cr.x + 9, std::round(cr.CY() - b.h / 2), b.w + 1, b.h}, hot ? accent : secondary);
+            chipX += cw + 8.f;
+        };
+        chip(L"C++20", true);
+        chip(L"Go", true);
+        chip(L"Win32 / COM", false);
+        chip(L"D3D11", false);
+        if (!compact) {
+            chip(L"DirectWrite", false);
+            chip(L"DirectComposition", false);
+        }
+        chip(L"ConPTY", false);
+        chip(L"CMake", false);
+
+        const auto head = sr(aboutRects_[2]);
+        text(L"致谢与依赖", head.x, head.CY(), 120, compact ? 12.f : 13.f, primary, true);
+        if (!compact)
+            text(L"开源组件、许可证与项目仓库", head.x + 110, head.CY(), head.w - 110, 11, secondary);
+
+        const Color teal = dark_ ? Color::Hex(0xFF68D4C1) : Color::Hex(0xFF067969);
+        const Color amber = dark_ ? Color::Hex(0xFFFFD36F) : Color::Hex(0xFFA46300);
+        const Color purple = dark_ ? Color::Hex(0xFFC0ADFF) : Color::Hex(0xFF7456AC);
+        const struct { const wchar_t* name; const wchar_t* desc; const wchar_t* license; unsigned glyph; Color ink; }
+            deps[] = {
+                {L"XG STUDIO C++ UI Pro", L"D3D11 / DirectWrite / DirectComposition 原生界面与 Fluent 2 控件",
+                 L"Apache-2.0", 0xE713, accent},
+                {L"XG STUDIO C++ Core", L"文件系统、目录监视、日志与安全等核心基础设施", L"Apache-2.0", 0xE8B7,
+                 accent},
+                {L"libgit2 1.9.7", L"进程内 Git 仓库读取、状态与克隆",
+                 L"GPL-2.0 with libgit2 linking exception", 0xE8EC, amber},
+                {L"libvterm", L"终端 VT 转义序列解析与屏幕模型", L"MIT", 0xE756, purple},
+                {L"Go (Golang)", L"SFTP 与 GitHub 远程访问 sidecar · filedeck-sidecar.exe", L"BSD-3-Clause",
+                 0xE968, teal},
             };
-            infoCard(1, L"应用版本", L"V1   ·   Windows x64", 0xE946, accent);
-            infoCard(2, L"界面与终端", L"XG STUDIO C++ UI Pro   ·   ConPTY / libvterm", 0xE713, accent);
-            infoCard(3, L"远程文件与 Git", L"Go sidecar   ·   libgit2 " + Wide(LIBGIT2_VERSION), 0xE968,
-                     dark_ ? Color::Hex(0xFF68D4C1) : Color::Hex(0xFF067969));
-        } else {
-            pill(px, badgeY, L"Apache-2.0", subtle, secondary);
-            const auto strip = settingRows_[1];
-            const float cw = (strip.w - 24.f) / 3.f;
-            const Color teal = dark_ ? Color::Hex(0xFF68D4C1) : Color::Hex(0xFF067969);
-            const struct { const wchar_t* title; const wchar_t* value; std::wstring sub; unsigned glyph; Color ink; }
-                cards[] = {
-                    {L"应用版本", L"V1", L"Windows x64 · Apache-2.0", 0xE946, accent},
-                    {L"界面与终端", L"C++ UI Pro", L"XG STUDIO · ConPTY / libvterm", 0xE713, accent},
-                    {L"远程文件", L"Go sidecar", L"libgit2 " + Wide(LIBGIT2_VERSION), 0xE968, teal},
-                };
-            for (int i = 0; i < 3; ++i) {
-                const Rect c{strip.x + (cw + 12.f) * i, strip.y, cw, strip.h};
-                box(c, 12);
-                badge({c.x + 20, c.y + 22, 40, 40}, cards[i].glyph, cards[i].ink);
-                text(cards[i].title, c.x + 20, c.y + 80, c.w - 40, 11, secondary);
-                text(cards[i].value, c.x + 20, c.y + 104, c.w - 40, 18, primary, true);
-                text(cards[i].sub, c.x + 20, c.y + 124, c.w - 40, 12, secondary);
+        const float linkW = compact ? 66.f : 78.f;
+        for (int i = 0; i < 5; ++i) {
+            const auto r = sr(aboutRects_[3 + i]);
+            if (r.B() < aboutViewport_.y || r.y > aboutViewport_.B()) continue;
+            box(r, 10);
+            const float bs = compact ? 30.f : 32.f;
+            badge({r.x + (compact ? 10.f : 14.f), r.CY() - bs / 2, bs, bs}, deps[i].glyph, deps[i].ink);
+            const float dx = r.x + (compact ? 48.f : 58.f);
+            if (compact) {
+                const float dw = r.w - (dx - r.x) - linkW - 26.f;
+                text(deps[i].name, dx, r.CY() - 8, dw, 12.5f, primary, true);
+                text(deps[i].license, dx, r.CY() + 9, dw, 10.5f, secondary);
+            } else {
+                auto licSpec = UiText(theme_, renderer, 10.5f);
+                const auto lid = renderer.AddText(deps[i].license, licSpec);
+                const auto lb = renderer.TextBounds(lid);
+                const float lw = std::ceil(lb.w) + 18.f;
+                const Rect pillRect{r.R() - 10.f - linkW - 10.f - lw, r.CY() - 11.f, lw, 22.f};
+                draw_.FillRound(pillRect, 11.f, subtle);
+                draw_.StrokeRound(pillRect, 11.f, 1, line);
+                draw_.Text(lid, {pillRect.x + 9.f, std::round(pillRect.CY() - lb.h / 2), lb.w + 1, lb.h},
+                           secondary);
+                const float dw = pillRect.x - dx - 12.f;
+                text(deps[i].name, dx, r.CY() - 8, dw, 13, primary, true);
+                text(deps[i].desc, dx, r.CY() + 10, dw, 11, secondary);
             }
-            const auto foot = settingRows_[4];
-            box(foot, 12);
-            badge({foot.x + 20, foot.CY() - 19, 38, 38}, 0xE73E, accent);
-            text(L"开源许可   Apache-2.0", foot.x + 72, foot.CY() - 11, foot.w - 92, 14, primary, true);
-            text(L"FileDeck 由 XG STUDIO 社区维护，界面基于自研 XG Studio C++ UI Pro。", foot.x + 72,
-                 foot.CY() + 13, foot.w - 92, 12, secondary);
+        }
+
+        const auto foot = sr(aboutRects_[8]);
+        box(foot, 12);
+        badge({foot.x + (compact ? 10.f : 14.f), foot.CY() - 17, 34, 34}, 0xE73E, accent);
+        const float fx = foot.x + (compact ? 52.f : 58.f);
+        const float fw = foot.w - (fx - foot.x) - linkW - 26.f;
+        if (compact) {
+            text(L"Apache License 2.0 · XG STUDIO 社区维护 · 感谢所有上游开源项目", fx, foot.CY(), fw, 11,
+                 secondary);
+        } else {
+            text(L"Apache License 2.0 · XG STUDIO 社区维护", fx, foot.CY() - 8, fw, 12, primary, true);
+            text(L"感谢所有上游开源项目与贡献者，让 FileDeck 得以构建。", fx, foot.CY() + 10, fw, 11, secondary);
+        }
+        for (auto& link : aboutLinks_)
+            if (!link.Bounds().Empty()) link.Paint(renderer, draw_, link.Style());
+        draw_.PopClip();
+        if (aboutMaxScroll_ > .5f) {
+            const float sx = aboutViewport_.R() - 6.f;
+            const float sy = aboutViewport_.y + 2.f;
+            const float sh = aboutViewport_.h - 4.f;
+            draw_.FillRound({sx, sy, 4, sh}, 2, subtle);
+            const float thumbH = std::max(36.f, sh * (aboutViewport_.h / aboutContentHeight_));
+            const float topT = (sh - thumbH) * (aboutScroll_ / std::max(1.f, aboutMaxScroll_));
+            draw_.FillRound({sx, sy + topT, 4, thumbH}, 2, secondary.WithAlpha(dark_ ? .55f : .42f));
         }
     }
-    for (auto* control : settingsControls_)
-        if (!control->Bounds().Empty()) control->Paint(renderer, draw_, control->Style());
+    for (auto* control : settingsControls_) {
+        if (control->Bounds().Empty()) continue;
+        bool link = false;
+        if (settingsPage_ == SettingsPage::About)
+            for (auto& button : aboutLinks_)
+                if (control == &button) { link = true; break; }
+        if (!link) control->Paint(renderer, draw_, control->Style());
+    }
 }
 
 }
