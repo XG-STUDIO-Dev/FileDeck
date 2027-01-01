@@ -426,7 +426,7 @@ private:
     xgui::Rect settingsRect_;
     SettingsPage settingsPage_ = SettingsPage::General;
     std::array<xgui::Rect, 5> settingRows_{};
-    std::array<xgui::Rect, 9> aboutRects_{};
+    std::array<xgui::Rect, 10> aboutRects_{};
     xgui::Rect aboutViewport_;
     float aboutScroll_ = 0.f, aboutMaxScroll_ = 0.f, aboutContentHeight_ = 0.f;
     bool compactSettings_ = false;

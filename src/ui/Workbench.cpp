@@ -445,7 +445,7 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
         L"https://github.com/neovim/libvterm",
         L"https://github.com/golang/go",
         L"https://github.com/XG-STUDIO-Dev/FileDeck"};
-    for (size_t i = 0; i < aboutLinks_.size(); ++i) {
+    for (size_t i = 0; i < 5; ++i) {
         auto& link = aboutLinks_[i];
         link.SetText(L"GitHub ↗");
         link.SetVariant("subtle");
@@ -453,6 +453,10 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
             ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         });
     }
+    aboutLinks_[5].SetVariant("transparent");
+    aboutLinks_[5].SetOnPress([url = std::wstring(aboutUrls[5])] {
+        ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    });
     settingsPick_.SetText(L"更改目录…");
     settingsPick_.SetOnPress([this] { PickCloneFolder(true); });
     settingsReset_.SetText(L"恢复默认");
@@ -4082,19 +4086,21 @@ void Workbench::LayoutSettings(Renderer& renderer, float offset) {
     } else if (settingsPage_ == SettingsPage::About) {
         aboutViewport_ = {x, top, width, std::max(0.f, bounds_.B() - top - (compact ? 8.f : 16.f))};
         float cy = 0.f;
-        aboutRects_[0] = {x, cy, width, compact ? 108.f : 156.f};
-        cy += aboutRects_[0].h + (compact ? 8.f : 12.f);
-        aboutRects_[1] = {x, cy, width, compact ? 60.f : 72.f};
-        cy += aboutRects_[1].h + (compact ? 10.f : 14.f);
+        aboutRects_[0] = {x, cy, width, compact ? 108.f : 148.f};
+        cy += aboutRects_[0].h + (compact ? 8.f : 10.f);
+        aboutRects_[1] = {x, cy, width, compact ? 60.f : 66.f};
+        cy += aboutRects_[1].h + (compact ? 10.f : 12.f);
         aboutRects_[2] = {x, cy, width, 20.f};
         cy += 20.f + (compact ? 4.f : 6.f);
         for (int i = 0; i < 5; ++i) {
-            aboutRects_[3 + i] = {x, cy, width, compact ? 44.f : 48.f};
+            aboutRects_[3 + i] = {x, cy, width, compact ? 44.f : 46.f};
             cy += aboutRects_[3 + i].h + 6.f;
         }
         cy += compact ? 2.f : 4.f;
-        aboutRects_[8] = {x, cy, width, compact ? 42.f : 46.f};
-        cy += aboutRects_[8].h;
+        aboutRects_[8] = {x, cy, width, compact ? 44.f : 44.f};
+        cy += aboutRects_[8].h + (compact ? 6.f : 8.f);
+        aboutRects_[9] = {x, cy, width, compact ? 18.f : 20.f};
+        cy += aboutRects_[9].h;
         aboutContentHeight_ = cy;
         aboutMaxScroll_ = std::max(0.f, aboutContentHeight_ - aboutViewport_.h);
         aboutScroll_ = std::clamp(aboutScroll_, 0.f, aboutMaxScroll_);
@@ -4108,7 +4114,15 @@ void Workbench::LayoutSettings(Renderer& renderer, float offset) {
                                              ? btn : Rect{});
         };
         for (int i = 0; i < 5; ++i) linkBox(i, aboutRects_[3 + i], compact ? 66.f : 78.f);
-        linkBox(5, aboutRects_[8], compact ? 66.f : 78.f);
+        const Rect card{aboutRects_[8].x, aboutViewport_.y + aboutRects_[8].y - aboutScroll_, aboutRects_[8].w,
+                        aboutRects_[8].h};
+        auto sentenceSpec = UiText(theme_, renderer, compact ? 12.f : 13.f);
+        const float prefixW = renderer.TextBounds(renderer.AddText(L"XG STUDIO Anvil FileDeck 是一个", sentenceSpec)).w;
+        sentenceSpec.weight = 600;
+        const float linkW = renderer.TextBounds(renderer.AddText(L"开源项目", sentenceSpec)).w;
+        const Rect linkBtn{card.x + 18.f + prefixW, card.CY() - 10.f, linkW, 20.f};
+        arrange(aboutLinks_[5], linkBtn.y >= aboutViewport_.y - .5f && linkBtn.B() <= aboutViewport_.B() + .5f
+                                     ? linkBtn : Rect{});
     }
 }
 
@@ -4305,13 +4319,13 @@ void Workbench::PaintSettings(Renderer& renderer) {
             draw_.Bitmap(logoBmp_, {logoTile.CX() - 32, logoTile.CY() - 32, 64, 64});
         const float tx = logoTile.R() + (compact ? 14.f : 24.f);
         const float tw = hero.R() - 14.f - tx;
-        text(L"XG STUDIO   ·   ANVIL 系列", tx, compact ? hero.y + 21 : hero.y + 27, tw, compact ? 10.f : 12.f,
+        text(L"XG STUDIO   ·   ANVIL 系列", tx, compact ? hero.y + 21 : hero.y + 24, tw, compact ? 10.f : 12.f,
              accent, true);
-        text(L"Anvil FileDeck", tx, compact ? hero.y + 47 : hero.y + 55, tw, compact ? 22.f : 29.f, primary, true);
-        text(L"IDE 风格的 Windows 文件工作台", tx, compact ? hero.y + 70 : hero.y + 85, tw, compact ? 11.5f : 14.f,
+        text(L"Anvil FileDeck", tx, compact ? hero.y + 47 : hero.y + 49, tw, compact ? 22.f : 29.f, primary, true);
+        text(L"IDE 风格的 Windows 文件工作台", tx, compact ? hero.y + 70 : hero.y + 76, tw, compact ? 11.5f : 14.f,
              primary);
         if (!compact)
-            text(L"本地文件、Git 状态、远程 SFTP 与终端，集中在一个窗口里完成。", tx, hero.y + 106, tw, 12, secondary);
+            text(L"本地文件、Git 状态、远程 SFTP 与终端，集中在一个窗口里完成。", tx, hero.y + 96, tw, 12, secondary);
         const auto pill = [&](float px, float cy, const wchar_t* value, Color bg, Color ink, bool hot = false) {
             auto spec = UiText(theme_, renderer, compact ? 10.f : 11.f);
             if (hot) spec.weight = 600;
@@ -4326,16 +4340,16 @@ void Workbench::PaintSettings(Renderer& renderer) {
             return px + pw;
         };
         float px = tx;
-        const float badgeY = compact ? hero.y + 92 : hero.y + 128;
+        const float badgeY = compact ? hero.y + 92 : hero.y + 118;
         px = pill(px, badgeY, L"V1 Preview", accent.WithAlpha(dark_ ? .20f : .12f), accent) + 6;
         px = pill(px, badgeY, L"Windows x64", subtle, secondary) + 6;
         pill(px, badgeY, L"Apache-2.0", subtle, secondary);
 
         const auto tech = sr(aboutRects_[1]);
         box(tech, 12);
-        text(L"技术栈", tech.x + 16, tech.y + (compact ? 14 : 16), 120, compact ? 10.5f : 11.5f, secondary, true);
+        text(L"技术栈", tech.x + 16, tech.y + (compact ? 14 : 15), 120, compact ? 10.5f : 11.5f, secondary, true);
         float chipX = tech.x + 16;
-        const float chipY = tech.y + (compact ? 39 : 47);
+        const float chipY = tech.y + (compact ? 39 : 42);
         const auto chip = [&](const wchar_t* label, bool hot) {
             auto spec = UiText(theme_, renderer, compact ? 10.f : 11.f);
             if (hot) spec.weight = 600;
@@ -4410,16 +4424,27 @@ void Workbench::PaintSettings(Renderer& renderer) {
 
         const auto foot = sr(aboutRects_[8]);
         box(foot, 12);
-        badge({foot.x + (compact ? 10.f : 14.f), foot.CY() - 17, 34, 34}, 0xE73E, accent);
-        const float fx = foot.x + (compact ? 52.f : 58.f);
-        const float fw = foot.w - (fx - foot.x) - linkW - 26.f;
-        if (compact) {
-            text(L"Apache License 2.0 · XG STUDIO 社区维护 · 感谢所有上游开源项目", fx, foot.CY(), fw, 11,
-                 secondary);
-        } else {
-            text(L"Apache License 2.0 · XG STUDIO 社区维护", fx, foot.CY() - 8, fw, 12, primary, true);
-            text(L"感谢所有上游开源项目与贡献者，让 FileDeck 得以构建。", fx, foot.CY() + 10, fw, 11, secondary);
-        }
+        const float sentenceX = foot.x + 18.f;
+        auto sentenceSpec = UiText(theme_, renderer, compact ? 12.f : 13.f);
+        const auto prefixId = renderer.AddText(L"XG STUDIO Anvil FileDeck 是一个", sentenceSpec);
+        const auto prefixBounds = renderer.TextBounds(prefixId);
+        draw_.Text(prefixId, {sentenceX, std::round(foot.CY() - prefixBounds.h / 2), prefixBounds.w + 1,
+                              prefixBounds.h}, primary);
+        sentenceSpec.weight = 600;
+        const auto linkId = renderer.AddText(L"开源项目", sentenceSpec);
+        const auto linkBounds = renderer.TextBounds(linkId);
+        const float linkX = sentenceX + prefixBounds.w;
+        draw_.Text(linkId, {linkX, std::round(foot.CY() - linkBounds.h / 2), linkBounds.w + 1, linkBounds.h},
+                   accent);
+        draw_.FillRect({linkX, foot.CY() + linkBounds.h / 2 - 1, linkBounds.w, 1}, accent.WithAlpha(.55f));
+        const auto footer = sr(aboutRects_[9]);
+        auto footerSpec = UiText(theme_, renderer, compact ? 10.5f : 11.f);
+        const auto footerId = renderer.AddText(L"Copyright (C) 2026 XG STUDIO · Anvil FileDeck · Apache-2.0 license",
+                                               footerSpec);
+        const auto footerBounds = renderer.TextBounds(footerId);
+        draw_.Text(footerId, {std::round(footer.x + (footer.w - footerBounds.w) / 2),
+                              std::round(footer.CY() - footerBounds.h / 2), footerBounds.w + 1, footerBounds.h},
+                   secondary.WithAlpha(.78f));
         for (auto& link : aboutLinks_)
             if (!link.Bounds().Empty()) link.Paint(renderer, draw_, link.Style());
         draw_.PopClip();
