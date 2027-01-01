@@ -1528,6 +1528,10 @@ void Workbench::Layout(Renderer& renderer) {
         client.w == bounds_.w && client.h == bounds_.h && layoutScale_ == renderer.Scale()) return;
     layoutScale_ = renderer.Scale();
     SyncButtonWeight(theme_, renderer);
+    if (iconFamily_.empty()) {
+        if (renderer.HasFontFamily(L"Segoe Fluent Icons")) iconFamily_ = L"Segoe Fluent Icons";
+        else if (renderer.HasFontFamily(L"Segoe MDL2 Assets")) iconFamily_ = L"Segoe MDL2 Assets";
+    }
     bounds_ = client;
     layoutDirty_ = true;
     const float w = client.w, h = client.h;
@@ -1612,10 +1616,6 @@ void Workbench::Layout(Renderer& renderer) {
         ClearTooltip();
     }
 
-    if (iconFamily_.empty()) {
-        if (renderer.HasFontFamily(L"Segoe Fluent Icons")) iconFamily_ = L"Segoe Fluent Icons";
-        else if (renderer.HasFontFamily(L"Segoe MDL2 Assets")) iconFamily_ = L"Segoe MDL2 Assets";
-    }
     float x = client.x + 276;
     const bool showActions = w >= 1040;
     const bool showIcons = w >= 1140 && !iconFamily_.empty();
@@ -4055,9 +4055,16 @@ void Workbench::LayoutSettings(Renderer& renderer, float offset) {
         arrange(settingsReset_, {x + 134, directory.B() - 50, 94, 32});
         toggle(1, settingsMirrors_);
         row(2, compact ? 78.f : 94.f);
-    } else {
-        row(0, compact ? 102.f : 138.f);
-        for (int i = 1; i <= 3; ++i) row(i, compact ? 54.f : 68.f);
+    } else if (settingsPage_ == SettingsPage::About) {
+        if (compact) {
+            row(0, 154.f);
+            for (int i = 1; i <= 3; ++i) row(i, 54.f);
+        } else {
+            settingRows_[0] = {x, top, width, 224.f};
+            settingRows_[1] = {x, settingRows_[0].B() + 14, width, 140.f};
+            settingRows_[2] = settingRows_[3] = {};
+            settingRows_[4] = {x, settingRows_[1].B() + 14, width, 88.f};
+        }
     }
 }
 
@@ -4067,6 +4074,7 @@ void Workbench::PaintSettings(Renderer& renderer) {
     const auto primary = theme_.ColorOf("text.primary", Color{});
     const auto secondary = theme_.ColorOf("text.secondary", Color{});
     const auto accent = theme_.ColorOf("surface.accent", Color{});
+    const auto subtle = dark_ ? Color::Hex(0xFF23262C) : Color::Hex(0xFFF4F6FA);
     const bool compact = compactSettings_;
     const auto text = [&](const std::wstring& value, float x, float cy, float width, float size, Color ink,
                           bool strong = false) {
@@ -4076,110 +4084,240 @@ void Workbench::PaintSettings(Renderer& renderer) {
         const float height = renderer.TextBounds(id).h;
         draw_.Text(id, {x, std::round(cy - height / 2), width, height}, ink);
     };
+    const auto icon = [&](unsigned glyph, Rect r, Color ink, float size = 16.f) {
+        if (iconFamily_.empty()) return;
+        TextSpec spec{.family = iconFamily_, .size = size};
+        const auto id = renderer.AddText(std::wstring(1, wchar_t(glyph)), spec);
+        const float side = size + 4.f;
+        draw_.Text(id, {std::round(r.CX() - side / 2), std::round(r.CY() - side / 2), side, side}, ink);
+    };
+    const auto badge = [&](Rect r, unsigned glyph, Color ink) {
+        draw_.FillRound(r, 9, ink.WithAlpha(dark_ ? .16f : .10f));
+        draw_.StrokeRound(r, 9, 1, ink.WithAlpha(.10f));
+        icon(glyph, r, ink);
+    };
+    const auto box = [&](Rect r, float radius = 10.f) {
+        draw_.FillRound(r, radius, card);
+        draw_.StrokeRound(r, radius, 1, line);
+    };
     const float rail = settingsNav_[0].Bounds().R() + 14;
     draw_.FillRect({0, captionRect_.B(), rail, bounds_.h - captionRect_.B()},
-                   Color::Hex(dark_ ? 0xFF202124 : 0xFFF1F4F9));
+                   Color::Hex(dark_ ? 0xFF1F2125 : 0xFFF3F5F9));
     draw_.FillRect({rail, captionRect_.B(), 1, bounds_.h - captionRect_.B()}, line);
-    text(L"设置", 26, settingsNav_[0].Bounds().y - 32, rail - 48, 22, primary, true);
+    const float headingY = settingsNav_[0].Bounds().y - 30;
+    icon(0xE713, {24, headingY - 10, 20, 20}, accent, 18.f);
+    text(L"设置", 52, headingY, rail - 68, 22, primary, true);
     constexpr unsigned glyphs[]{0xE713, 0xE8B7, 0xE8B5, 0xE946};
     const auto page = static_cast<size_t>(settingsPage_);
     for (size_t i = 0; i < settingsNav_.size(); ++i) {
         const auto r = settingsNav_[i].Bounds();
         if (page == i) {
-            draw_.FillRound(r, 6, accent.WithAlpha(dark_ ? .18f : .1f));
+            draw_.FillRound(r, 8, accent.WithAlpha(dark_ ? .20f : .11f));
             draw_.FillRound({r.x, r.CY() - 9, 3, 18}, 1.5f, accent);
         }
         if (!iconFamily_.empty()) {
-            TextSpec glyph{.family = iconFamily_, .size = 16};
-            const auto id = renderer.AddText(std::wstring(1, wchar_t(glyphs[i])), glyph);
+            TextSpec glyphSpec{.family = iconFamily_, .size = 16};
+            const auto id = renderer.AddText(std::wstring(1, wchar_t(glyphs[i])), glyphSpec);
             draw_.Text(id, {r.x + 14, r.CY() - renderer.TextBounds(id).h / 2, 20, 20}, page == i ? accent : secondary);
         }
-        text(kSettingsPages[i], r.x + (iconFamily_.empty() ? 16 : 44), r.CY(), r.w - 48, 13, primary, page == i);
+        text(kSettingsPages[i], r.x + (iconFamily_.empty() ? 16 : 44), r.CY(), r.w - 48, 13,
+             page == i ? primary : secondary, page == i);
     }
     const auto [x, y, w, h] = settingsRect_;
     constexpr const wchar_t* hints[]{L"选择工作台的外观和交互方式", L"设置文件列表的显示方式和选择行为",
-                                     L"管理公开仓库的克隆位置和连接方式", L"应用信息与组件"};
-    text(kSettingsPages[page], x, y + 15, w, compact ? 22.f : 26.f, primary, true);
-    text(hints[page], x, y + (compact ? 40 : 52), w - 150, 12, secondary);
-    if (settingsPage_ != SettingsPage::About)
-        text(L"更改将自动保存", x + w - 92, y + (compact ? 40 : 52), 92, 12, secondary);
-    const auto box = [&](Rect r) {
-        draw_.FillRound(r, 8, card);
-        draw_.StrokeRound(r, 8, 1, line);
-    };
-    for (size_t i = 0; i < settingRows_.size(); ++i)
-        if (!settingRows_[i].Empty() && (i || settingsPage_ != SettingsPage::General)) box(settingRows_[i]);
-    const auto label = [&](int i, const wchar_t* title, const wchar_t* hint, bool choices = false) {
+                                     L"管理公开仓库的克隆位置和连接方式", L"应用信息与核心组件"};
+    text(kSettingsPages[page], x, y + 14, w, compact ? 23.f : 29.f, primary, true);
+    const float hintY = y + (compact ? 40 : 52);
+    text(hints[page], x, hintY, w - 132, compact ? 12.f : 13.f, secondary);
+    if (settingsPage_ != SettingsPage::About) {
+        const float pillW = 98.f;
+        const Rect pill{x + w - pillW, hintY - 13, pillW, 26};
+        draw_.FillRound(pill, 13, subtle);
+        draw_.StrokeRound(pill, 13, 1, line);
+        icon(0xE73E, {pill.x + 7, pill.CY() - 7, 14, 14}, accent, 10.f);
+        text(L"自动保存", pill.x + 23, pill.CY(), pillW - 28, 11, secondary);
+    }
+    const auto label = [&](int i, const wchar_t* title, const wchar_t* hint, unsigned glyph, bool choices = false) {
         const auto r = settingRows_[i];
-        const float width = (choices ? settingsSizes_[0].Bounds().x - r.x - 28 : w - 100);
-        const bool detail = width > 240;
-        text(title, x + 20, r.CY() - (detail ? 10 : 0), width, 13, primary);
-        if (detail) text(hint, x + 20, r.CY() + 11, width, 12, secondary);
+        badge({r.x + 16, r.CY() - 17, 34, 34}, glyph, accent);
+        const float textX = r.x + 64;
+        const float width = (choices ? settingsSizes_[0].Bounds().x - textX - 14 : r.w - 64 - 92);
+        const bool detail = width > 210;
+        text(title, textX, r.CY() - (detail ? 9 : 0), width, compact ? 13.f : 14.f, primary, true);
+        if (detail) text(hint, textX, r.CY() + 11, width, compact ? 11.f : 12.f, secondary);
     };
+    if (settingsPage_ != SettingsPage::About) {
+        for (size_t i = 0; i < settingRows_.size(); ++i) {
+            if (settingRows_[i].Empty()) continue;
+            if (settingsPage_ == SettingsPage::General && i == 0) continue;
+            if (settingsPage_ == SettingsPage::GitHub && i == 2) continue;
+            box(settingRows_[i]);
+        }
+    }
     if (settingsPage_ == SettingsPage::General) {
         constexpr const wchar_t* names[]{L"跟随系统", L"浅色", L"深色"};
         int i = 0;
         for (const auto* button : {&settingsSystem_, &settingsLight_, &settingsDark_}) {
             const auto r = button->Bounds();
             const bool selected = static_cast<int>(settings_.theme) == i;
-            box(r);
-            if (selected) draw_.StrokeRound(r, 8, 2, accent);
-            const Rect preview = r.Deflate({14, 14, 14, 44});
+            draw_.FillRound(r, 12, selected ? card.Mix(accent, dark_ ? .10f : .05f) : card);
+            draw_.StrokeRound(r, 12, selected ? 2.f : 1.f, selected ? accent : line);
+            const Rect preview = r.Deflate({14, 14, 14, 46});
             const auto sample = [&](bool dark) {
-                const auto bg = Color::Hex(dark ? 0xFF222733 : 0xFFF9FBFF);
-                const auto ink = Color::Hex(dark ? 0xFFA7B6CF : 0xFF7385A0);
-                draw_.FillRound(preview, 5, bg);
-                draw_.FillRect({preview.x, preview.y + 14, preview.w * .27f, preview.h - 14}, ink.WithAlpha(.16f));
-                draw_.FillRound({preview.x + 7, preview.y + 6, preview.w * .24f, 4}, 2, ink.WithAlpha(.7f));
+                const auto bg = Color::Hex(dark ? 0xFF22262F : 0xFFFCFDFF);
+                const auto ink = Color::Hex(dark ? 0xFFA9B8D0 : 0xFF7587A1);
+                draw_.FillRound(preview, 7, bg);
+                draw_.PushClipRound(preview, 7);
+                const float bar = 14.f;
+                draw_.FillRect({preview.x, preview.y, preview.w, bar},
+                               Color::Hex(dark ? 0xFF2B303B : 0xFFF1F4F9));
+                for (int d = 0; d < 3; ++d)
+                    draw_.Circle({preview.x + 8 + d * 6, preview.y + 7}, 1.8f,
+                                 d == 0 ? accent : ink.WithAlpha(.35f));
+                const float side = preview.w * .27f;
+                draw_.FillRect({preview.x, preview.y + bar, side, preview.h - bar}, ink.WithAlpha(.09f));
+                for (int n = 0; n < 3; ++n)
+                    draw_.FillRound({preview.x + 6, preview.y + bar + 8 + n * 10, side - 12, 3.5f}, 2,
+                                    ink.WithAlpha(n == 0 ? .8f : .32f));
+                const float left = preview.x + side + 8;
+                const float mw = preview.w - side - 16;
+                const float rowStep = (preview.h - bar - 10) / 4;
                 for (int n = 0; n < 4; ++n) {
-                    const float cy = preview.y + 14 + (preview.h - 14) * (.125f + .25f * n);
-                    const float left = preview.x + preview.w * .32f;
-                    if (n == 1) draw_.FillRound({left - 3, cy - 6, preview.w * .64f, 12}, 3, accent.WithAlpha(.24f));
-                    draw_.FillRound({left, cy - 3, 7, 6}, 1, n < 2 ? Color::Hex(0xFFEDB540) : ink);
-                    draw_.FillRound({left + 12, cy - 2, preview.w * (n % 2 ? .28f : .42f), 4}, 2, ink.WithAlpha(.6f));
+                    const float cy = preview.y + bar + 7 + rowStep * n + 4;
+                    if (n == 1) draw_.FillRound({left - 4, cy - 6, mw + 8, 12}, 4, accent.WithAlpha(.22f));
+                    const Color tint = n == 0 ? accent : n == 2 ? Color::Hex(0xFFEDB540) : Color::Hex(0xFF39A57A);
+                    draw_.FillRound({left, cy - 3, 6, 6}, 2, tint.WithAlpha(.9f));
+                    draw_.FillRound({left + 10, cy - 2, mw * (n % 2 ? .44f : .68f), 4}, 2, ink.WithAlpha(.55f));
                 }
-                draw_.StrokeRound(preview, 5, 1, ink.WithAlpha(.3f));
+                draw_.PopClip();
+                draw_.StrokeRound(preview, 7, 1, ink.WithAlpha(.22f));
             };
             sample(i == 2);
             if (i == 0) {
                 draw_.PushClip({preview.CX(), preview.y - 1, preview.w / 2 + 1, preview.h + 2});
                 sample(true);
                 draw_.PopClip();
+                draw_.FillRect({preview.CX(), preview.y, 1, preview.h}, secondary.WithAlpha(.28f));
             }
-            text(names[i], r.x + 16, r.B() - 22, r.w - 54, 13, primary);
-            draw_.Circle({r.R() - 24, r.B() - 22}, 8, selected ? accent : secondary.WithAlpha(.45f));
-            draw_.Circle({r.R() - 24, r.B() - 22}, selected ? 3.f : 7.f, selected ? Color::White() : card);
+            text(names[i], r.x + 16, r.B() - 23, r.w - 58, compact ? 13.f : 14.f, primary, selected);
+            const Point dot{r.R() - 23, r.B() - 23};
+            if (selected) {
+                draw_.Circle(dot, 8.5f, accent);
+                draw_.Line({dot.x - 3.5f, dot.y}, {dot.x - 1, dot.y + 2.8f}, 1.7f, Color::White());
+                draw_.Line({dot.x - 1, dot.y + 2.8f}, {dot.x + 4, dot.y - 3.2f}, 1.7f, Color::White());
+            } else {
+                draw_.Circle(dot, 8.5f, secondary.WithAlpha(.45f));
+                draw_.Circle(dot, 6.8f, card);
+            }
             ++i;
         }
-        label(1, L"界面动画", L"平滑滚动列表，并在切换标签和打开菜单时显示过渡动画");
-        label(2, L"Git 状态颜色", L"用颜色区分新增、修改、删除和冲突的文件与文件夹");
+        label(1, L"界面动画", L"平滑滚动列表，并在切换标签和打开菜单时显示过渡动画", 0xE768);
+        label(2, L"Git 状态颜色", L"用颜色区分新增、修改、删除和冲突的文件与文件夹", 0xE8B5);
     } else if (settingsPage_ == SettingsPage::Files) {
-        label(0, L"拖动时优先框选", L"从未选中的文件开始拖动时，用矩形选择多个项目");
-        label(1, L"显示隐藏文件", L"包含 Windows 隐藏项和远程目录中以点开头的文件");
-        label(2, L"显示文件扩展名", L"隐藏后仍可按完整文件名筛选和重命名");
-        label(3, L"文件列表字号", L"同时应用到已打开的文件夹标签", true);
-        label(4, L"默认视图", L"用于新建和恢复的文件夹标签", true);
+        label(0, L"拖动时优先框选", L"从未选中的文件开始拖动时，用矩形选择多个项目", 0xE8B7);
+        label(1, L"显示隐藏文件", L"包含 Windows 隐藏项和远程目录中以点开头的文件", 0xE890);
+        label(2, L"显示文件扩展名", L"隐藏后仍可按完整文件名筛选和重命名", 0xE8A5);
+        label(3, L"文件列表字号", L"同时应用到已打开的文件夹标签", 0xE8D2, true);
+        label(4, L"默认视图", L"用于新建和恢复的文件夹标签", 0xE7F4, true);
     } else if (settingsPage_ == SettingsPage::GitHub) {
         const auto r = settingRows_[0];
-        text(L"默认克隆目录", x + 20, r.y + 24, w - 40, 14, primary);
-        text(CloneDirectory(), x + 20, r.y + 50, w - 40, 13, secondary);
-        label(1, L"自动选择镜像", L"关闭后只连接 github.com");
+        badge({r.x + 18, r.y + 16, 38, 38}, 0xE8B7, accent);
+        text(L"默认克隆目录", r.x + 68, r.y + 27, r.w - 88, compact ? 14.f : 15.f, primary, true);
+        text(L"公开仓库将克隆到该目录，可随时更改", r.x + 68, r.y + 48, r.w - 88, 12, secondary);
+        const Rect field{r.x + 244, r.B() - 52, r.w - 264, 34};
+        draw_.FillRound(field, 8, subtle);
+        draw_.StrokeRound(field, 8, 1, line);
+        icon(0xE8B7, {field.x + 6, field.CY() - 8, 16, 16}, secondary, 12.f);
+        text(CloneDirectory(), field.x + 26, field.CY(), field.w - 38, 12, primary);
+        label(1, L"自动选择镜像", L"关闭后只连接 github.com", 0xE968);
         const auto note = settingRows_[2];
-        text(L"测速会将公开仓库名发送至 gh-proxy.org 和 ghfast.top。", x + 20, note.CY() - 12, w - 40, 12, primary);
-        text(L"优先使用响应最快的来源。GitHub 直连不可用时，无法核对镜像的提交。", x + 20, note.CY() + 12, w - 40, 12, secondary);
+        draw_.FillRound(note, 10, accent.WithAlpha(dark_ ? .08f : .05f));
+        draw_.StrokeRound(note, 10, 1, accent.WithAlpha(.18f));
+        draw_.Circle({note.x + 30, note.CY()}, 11, accent.WithAlpha(dark_ ? .22f : .14f));
+        icon(0xE946, {note.x + 22, note.CY() - 8, 16, 16}, accent, 13.f);
+        text(L"测速会将公开仓库名发送至 gh-proxy.org 和 ghfast.top。", note.x + 52, note.CY() - 12, note.w - 72,
+             12, primary, true);
+        text(L"优先使用响应最快的来源。GitHub 直连不可用时，无法核对镜像的提交。", note.x + 52, note.CY() + 12,
+             note.w - 72, 12, secondary);
     } else {
         const auto hero = settingRows_[0];
-        if (logoBmp_ != 0xFFFFFFFFu) draw_.Bitmap(logoBmp_, {x + 22, hero.CY() - 32, 64, 64});
-        text(L"Anvil FileDeck", x + 106, hero.CY() - 14, w - 130, 22, primary, true);
-        text(L"XG STUDIO   /   Anvil 系列   ·   Windows 文件工作台", x + 106, hero.CY() + 17, w - 130, 12, secondary);
-        const auto info = [&](int i, const wchar_t* title, const std::wstring& value) {
-            const auto r = settingRows_[i];
-            text(title, x + 20, r.CY(), 108, 13, primary);
-            text(value, x + 132, r.CY(), w - 152, 12, secondary);
+        const float hr = compact ? 14.f : 16.f;
+        draw_.FillRound(hero, hr, card);
+        draw_.PushClipRound(hero, hr);
+        draw_.Circle({hero.R() - 20, hero.y + 4}, compact ? 96 : 150, accent.WithAlpha(dark_ ? .13f : .09f));
+        draw_.Circle({hero.R() - (compact ? 118 : 190), hero.B() + 24}, compact ? 82 : 136,
+                     accent.WithAlpha(dark_ ? .07f : .045f));
+        draw_.PopClip();
+        draw_.StrokeRound(hero, hr, 1, line);
+        const float tile = compact ? 82.f : 108.f;
+        const Rect logoTile{hero.x + (compact ? 18.f : 34.f), hero.CY() - tile * .5f, tile, tile};
+        draw_.FillRound(logoTile, compact ? 16.f : 22.f, dark_ ? Color::Hex(0xFF191B20) : Color::Hex(0xFFFFFFFF));
+        draw_.StrokeRound(logoTile, compact ? 16.f : 22.f, 1, accent.WithAlpha(.22f));
+        if (logoBmp_ != 0xFFFFFFFFu)
+            draw_.Bitmap(logoBmp_, {logoTile.CX() - 32, logoTile.CY() - 32, 64, 64});
+        const float tx = logoTile.R() + (compact ? 18.f : 30.f);
+        const float tw = hero.R() - 18.f - tx;
+        text(L"XG STUDIO   ·   ANVIL 系列", tx, compact ? hero.y + 30 : hero.y + 42, tw, compact ? 10.f : 12.f,
+             accent, true);
+        text(L"Anvil FileDeck", tx, compact ? hero.y + 60 : hero.y + 82, tw, compact ? 24.f : 32.f, primary, true);
+        text(L"IDE 风格的 Windows 文件工作台", tx, compact ? hero.y + 88 : hero.y + 122, tw, compact ? 12.f : 15.f,
+             primary);
+        if (!compact)
+            text(L"本地文件、Git 状态、远程 SFTP 与终端，集中在一个窗口里完成。", tx, hero.y + 149, tw, 12, secondary);
+        const auto pill = [&](float px, float cy, const wchar_t* value, Color bg, Color ink) {
+            auto spec = UiText(theme_, renderer, 11);
+            const auto id = renderer.AddText(value, spec);
+            const auto b = renderer.TextBounds(id);
+            const float pw = std::ceil(b.w) + 20.f;
+            const Rect pr{px, std::round(cy - 11), pw, 22};
+            draw_.FillRound(pr, 11, bg);
+            draw_.StrokeRound(pr, 11, 1, ink.WithAlpha(.16f));
+            draw_.Text(id, {pr.x + 10, std::round(pr.CY() - b.h / 2), b.w + 1, b.h}, ink);
+            return px + pw;
         };
-        info(1, L"版本", L"V1   ·   Windows x64");
-        info(2, L"界面与终端", L"XG STUDIO C++ UI Pro   ·   ConPTY / libvterm");
-        info(3, L"远程文件", L"Go sidecar   ·   libgit2 " + Wide(LIBGIT2_VERSION));
+        float px = tx;
+        const float badgeY = compact ? hero.y + 121 : hero.y + 184;
+        px = pill(px, badgeY, L"V1 Preview", accent.WithAlpha(dark_ ? .20f : .12f), accent) + 8;
+        px = pill(px, badgeY, L"Windows x64", subtle, secondary) + 8;
+        if (compact) {
+            const auto infoCard = [&](int i, const wchar_t* title, const std::wstring& value, unsigned glyph,
+                                      Color ink) {
+                const auto r = settingRows_[i];
+                box(r);
+                badge({r.x + 16, r.CY() - 16, 32, 32}, glyph, ink);
+                text(title, r.x + 62, r.CY() - 10, r.w - 82, 10.5f, secondary);
+                text(value, r.x + 62, r.CY() + 9, r.w - 82, 13, primary, true);
+            };
+            infoCard(1, L"应用版本", L"V1   ·   Windows x64", 0xE946, accent);
+            infoCard(2, L"界面与终端", L"XG STUDIO C++ UI Pro   ·   ConPTY / libvterm", 0xE713, accent);
+            infoCard(3, L"远程文件与 Git", L"Go sidecar   ·   libgit2 " + Wide(LIBGIT2_VERSION), 0xE968,
+                     dark_ ? Color::Hex(0xFF68D4C1) : Color::Hex(0xFF067969));
+        } else {
+            pill(px, badgeY, L"Apache-2.0", subtle, secondary);
+            const auto strip = settingRows_[1];
+            const float cw = (strip.w - 24.f) / 3.f;
+            const Color teal = dark_ ? Color::Hex(0xFF68D4C1) : Color::Hex(0xFF067969);
+            const struct { const wchar_t* title; const wchar_t* value; std::wstring sub; unsigned glyph; Color ink; }
+                cards[] = {
+                    {L"应用版本", L"V1", L"Windows x64 · Apache-2.0", 0xE946, accent},
+                    {L"界面与终端", L"C++ UI Pro", L"XG STUDIO · ConPTY / libvterm", 0xE713, accent},
+                    {L"远程文件", L"Go sidecar", L"libgit2 " + Wide(LIBGIT2_VERSION), 0xE968, teal},
+                };
+            for (int i = 0; i < 3; ++i) {
+                const Rect c{strip.x + (cw + 12.f) * i, strip.y, cw, strip.h};
+                box(c, 12);
+                badge({c.x + 20, c.y + 22, 40, 40}, cards[i].glyph, cards[i].ink);
+                text(cards[i].title, c.x + 20, c.y + 80, c.w - 40, 11, secondary);
+                text(cards[i].value, c.x + 20, c.y + 104, c.w - 40, 18, primary, true);
+                text(cards[i].sub, c.x + 20, c.y + 124, c.w - 40, 12, secondary);
+            }
+            const auto foot = settingRows_[4];
+            box(foot, 12);
+            badge({foot.x + 20, foot.CY() - 19, 38, 38}, 0xE73E, accent);
+            text(L"开源许可   Apache-2.0", foot.x + 72, foot.CY() - 11, foot.w - 92, 14, primary, true);
+            text(L"FileDeck 由 XG STUDIO 社区维护，界面基于自研 XG Studio C++ UI Pro。", foot.x + 72,
+                 foot.CY() + 13, foot.w - 92, 12, secondary);
+        }
     }
     for (auto* control : settingsControls_)
         if (!control->Bounds().Empty()) control->Paint(renderer, draw_, control->Style());

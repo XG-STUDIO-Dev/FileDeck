@@ -3925,6 +3925,17 @@ void TestSettings() {
     Check(view.VisibleRows() == 1 && view.VisibleRow(0)->name == L"report.final.txt", "filter uses real names");
     view.Show(MakeTabListing(L"sftp://1/demo", L".env"));
     Check(view.VisibleRows() == 0, "hide SFTP dotfiles");
+    renderer.Resize(1360, 800, 96);
+    bench.OpenPalette();
+    bench.FocusedInput()->SetText(L"关于 FileDeck");
+    Check(bench.KeyDown(VK_RETURN) && bench.SettingsOpen(), "wide about");
+    bench.Tick(.25f);
+    draw();
+    Check(renderer.SavePng(L"about-wide-dark.png"), "save wide about");
+    bench.SetDark(false);
+    bench.Tick(.25f);
+    draw();
+    Check(renderer.SavePng(L"about-wide-light.png"), "save wide about light");
 }
 
 void TestRecycleBin() {
