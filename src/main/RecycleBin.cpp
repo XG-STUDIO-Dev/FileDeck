@@ -111,7 +111,8 @@ uint32_t ReadUInt32(const uint8_t* data) {
     return value;
 }
 
-HRESULT ReadRecycleMetadata(const std::wstring& path, DWORD sizeHint, RecycleMetadata& out) {
+HRESULT ReadRecycleMetadata(const std::wstring& path, DWORD sizeHint, RecycleMetadata& out,
+                            std::vector<uint8_t>& bytes) {
     constexpr auto invalid = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     if (sizeHint < 24 || sizeHint > 1u << 20) return invalid;
     const auto full = path.size() < MAX_PATH ? path : xgfs::LongPath(path);
@@ -119,7 +120,7 @@ HRESULT ReadRecycleMetadata(const std::wstring& path, DWORD sizeHint, RecycleMet
                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                                     FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (file == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
-    std::vector<uint8_t> bytes(sizeHint);
+    bytes.resize(sizeHint);
     DWORD got = 0;
     const auto hr = ReadFile(file, bytes.data(), sizeHint, &got, nullptr) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
     CloseHandle(file);
@@ -188,12 +189,14 @@ HRESULT ProcessPhysicalBin(const std::vector<PhysicalWork>& work, size_t& unread
     workers.reserve(workerCount);
     for (size_t n = 0; n < workerCount; ++n) {
         workers.emplace_back([&] {
+            std::vector<uint8_t> buffer;
             for (;;) {
                 if (stopping.load(std::memory_order_relaxed)) break;
                 const auto index = next.fetch_add(1, std::memory_order_relaxed);
                 if (index >= work.size()) break;
                 RecycleMetadata metadata;
-                if (FAILED(ReadRecycleMetadata(work[index].metadataPath, work[index].metadataSize, metadata))) continue;
+                if (FAILED(ReadRecycleMetadata(work[index].metadataPath, work[index].metadataSize, metadata, buffer)))
+                    continue;
                 std::unique_lock lock(mutex);
                 spaceChanged.wait(lock, [&] { return stopping.load(std::memory_order_relaxed) ||
                                                      ready.size() < maxReady; });
@@ -283,6 +286,7 @@ HRESULT EnumeratePhysicalBin(size_t& unreadable, Visitor visit) {
             DWORD metadataSize = 0;
         };
         std::unordered_map<std::wstring, Pair> pairs;
+        pairs.reserve(512);
         WIN32_FIND_DATAW data{};
         const auto pattern = xgfs::LongPath(bin + L"\\*");
         const HANDLE find = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch,
@@ -345,7 +349,8 @@ HRESULT CheckPair(const RecycleInfo& entry, const std::wstring& metadataPath) {
     if (data.nFileSizeHigh || (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     RecycleMetadata metadata;
-    const auto hr = ReadRecycleMetadata(metadataPath, data.nFileSizeLow, metadata);
+    std::vector<uint8_t> buffer;
+    const auto hr = ReadRecycleMetadata(metadataPath, data.nFileSizeLow, metadata, buffer);
     if (FAILED(hr)) return hr;
     return PhysicalId(entry.parsingName, metadata) == entry.id ? S_OK : HRESULT_FROM_WIN32(ERROR_RETRY);
 }
@@ -438,7 +443,8 @@ void LocalDirectory::BrowseRecycleBin(uint64_t generation) {
     list.path = kRecycleBinPath;
     size_t sorted = 0;
     const auto com = OleInitialize(nullptr);
-    auto next = Clock::now() + 16ms;
+    auto next = Clock::now() + 2ms;
+    size_t firstBatchLimit = 512;
     const auto append = [&](std::string id, std::wstring name, std::wstring from, std::wstring parsingName,
                             uint64_t size, uint64_t deleted, DWORD flags, bool shellIdentity) -> HRESULT {
         const auto index = static_cast<uint32_t>(list.recycled.size());
@@ -447,9 +453,11 @@ void LocalDirectory::BrowseRecycleBin(uint64_t generation) {
         if (name.empty()) name = L"未知名称";
         list.rows.push_back(std::make_shared<Entry>(std::move(name), size,
             (flags & FILE_ATTRIBUTE_DIRECTORY) != 0, deleted, flags, index));
-        if (Clock::now() >= next) {
+        const auto now = Clock::now();
+        if (now >= next || (firstBatchLimit && list.rows.size() >= firstBatchLimit)) {
             PublishBatch(list, sorted, generation);
-            next = Clock::now() + (sorted < 128 ? 16ms : sorted < 4096 ? 64ms : 250ms);
+            firstBatchLimit = 0;
+            next = now + (sorted < 128 ? 16ms : sorted < 4096 ? 64ms : 250ms);
         }
         return S_OK;
     };

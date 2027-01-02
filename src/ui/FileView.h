@@ -388,6 +388,7 @@ private:
     bool dark_ = false;
     bool gitDecorations_ = true;
     std::shared_ptr<const GitStatusMap> gitStatuses_;
+    std::unordered_map<const Entry*, GitStatus> gitRowStatuses_;
     bool layoutDirty_ = true;
 };
 

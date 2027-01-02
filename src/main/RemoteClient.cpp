@@ -418,8 +418,10 @@ struct Command {
 }
 
 struct RemoteClient::Impl {
-    explicit Impl(std::function<void()> callback) : notify(std::move(callback)) {
-        worker = std::thread([this] { Run(); });
+    explicit Impl(std::function<void()> callback) : notify(std::move(callback)) {}
+
+    void EnsureWorker() {
+        std::call_once(workerOnce, [this] { worker = std::thread([this] { Run(); }); });
     }
 
     ~Impl() {
@@ -443,6 +445,7 @@ struct RemoteClient::Impl {
 
     void Warmup() {
         if (ready) return;
+        EnsureWorker();
         Command cmd;
         cmd.kind = Command::Warmup;
         std::lock_guard lock(cmdMutex);
@@ -451,6 +454,7 @@ struct RemoteClient::Impl {
     }
 
     uint32_t Connect(const std::wstring& host, int port, const std::wstring& user, const std::wstring& password) {
+        EnsureWorker();
         Command cmd;
         cmd.kind = Command::Connect;
         cmd.host = host;
@@ -466,6 +470,7 @@ struct RemoteClient::Impl {
     }
 
     void Disconnect(uint32_t connId) {
+        EnsureWorker();
         Command cmd;
         cmd.kind = Command::Disconnect;
         cmd.connId = connId;
@@ -475,6 +480,7 @@ struct RemoteClient::Impl {
     }
 
     uint64_t List(uint32_t connId, const std::wstring& remotePath, const std::wstring& displayPath) {
+        EnsureWorker();
         Command cmd;
         cmd.kind = Command::List;
         cmd.connId = connId;
@@ -978,6 +984,7 @@ struct RemoteClient::Impl {
     std::wstring pipeName;
 
     std::thread worker;
+    std::once_flag workerOnce;
     std::mutex cmdMutex;
     std::condition_variable cmdCv;
     std::deque<Command> commands;
@@ -1027,6 +1034,7 @@ uint64_t RemoteClient::List(uint32_t connId, const std::wstring& remotePath, con
 void RemoteClient::CancelList(uint64_t ticket) { impl_->CancelList(ticket); }
 
 uint64_t RemoteClient::GitHubList(const std::wstring& path) {
+    impl_->EnsureWorker();
     Command cmd;
     cmd.kind = Command::GitHubList;
     cmd.remotePath = path;
@@ -1042,6 +1050,7 @@ uint64_t RemoteClient::GitHubList(const std::wstring& path) {
 }
 
 uint64_t RemoteClient::GitHubDownload(const std::wstring& path, const std::wstring& directory) {
+    impl_->EnsureWorker();
     Command cmd;
     cmd.kind = Command::GitHubDownload;
     cmd.remotePath = path;

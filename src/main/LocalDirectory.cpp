@@ -32,10 +32,24 @@ namespace {
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 
+int CompareName(std::wstring_view a, std::wstring_view b) {
+    const size_t shared = std::min(a.size(), b.size());
+    for (size_t i = 0; i < shared; ++i) {
+        wchar_t ca = a[i], cb = b[i];
+        if ((ca | cb) >= 128)
+            return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), TRUE);
+        if (ca >= L'a' && ca <= L'z') ca -= 32;
+        if (cb >= L'a' && cb <= L'z') cb -= 32;
+        if (ca != cb) return ca < cb ? CSTR_LESS_THAN : CSTR_GREATER_THAN;
+    }
+    if (a.size() != b.size()) return a.size() < b.size() ? CSTR_LESS_THAN : CSTR_GREATER_THAN;
+    if (a == b) return CSTR_EQUAL;
+    return a < b ? CSTR_LESS_THAN : CSTR_GREATER_THAN;
+}
+
 bool Before(const Row& a, const Row& b) {
     if (a->directory != b->directory) return a->directory;
-    const int order = CompareStringOrdinal(a->name.data(), static_cast<int>(a->name.size()),
-                                           b->name.data(), static_cast<int>(b->name.size()), TRUE);
+    const int order = CompareName(a->name, b->name);
     return order == CSTR_EQUAL ? a->name < b->name : order == CSTR_LESS_THAN;
 }
 
@@ -193,6 +207,7 @@ void LocalDirectory::Browse(const std::wstring& path, uint64_t generation) {
     while (generation == generation_) {
         Listing list;
         list.path = path;
+        list.rows.reserve(1024);
         xgwatch::Watcher watcher;
         // 先挂监听再枚举，避免漏掉扫描期间的变更。当前 Watch 用 2 * MAX_PATH 的缓冲。
         xgwatch::Options options;

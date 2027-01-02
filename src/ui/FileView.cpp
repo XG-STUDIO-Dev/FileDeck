@@ -306,8 +306,25 @@ std::wstring PanelTitle(std::string_view id) {
 bool ContainsInsensitive(std::wstring_view text, std::wstring_view query) {
     if (query.empty()) return true;
     if (query.size() > text.size()) return false;
-    return FindStringOrdinal(FIND_FROMSTART, text.data(), static_cast<int>(text.size()),
-                             query.data(), static_cast<int>(query.size()), TRUE) >= 0;
+    const auto slow = [&] {
+        return FindStringOrdinal(FIND_FROMSTART, text.data(), static_cast<int>(text.size()),
+                                 query.data(), static_cast<int>(query.size()), TRUE) >= 0;
+    };
+    for (const wchar_t c : query)
+        if (c >= 128) return slow();
+    for (size_t i = 0; i + query.size() <= text.size(); ++i) {
+        size_t j = 0;
+        for (; j < query.size(); ++j) {
+            wchar_t tc = text[i + j];
+            if (tc >= 128) return slow();
+            if (tc >= L'a' && tc <= L'z') tc -= 32;
+            wchar_t qc = query[j];
+            if (qc >= L'a' && qc <= L'z') qc -= 32;
+            if (tc != qc) break;
+        }
+        if (j == query.size()) return true;
+    }
+    return false;
 }
 
 Color GitStatusColor(GitStatus status, bool dark, const Color& fallback) {
@@ -328,9 +345,24 @@ Color GitStatusColor(GitStatus status, bool dark, const Color& fallback) {
 }
 
 int CompareNames(std::wstring_view a, std::wstring_view b) {
-    const int order = CompareStringOrdinal(a.data(), static_cast<int>(a.size()),
-                                           b.data(), static_cast<int>(b.size()), TRUE);
-    if (order != CSTR_EQUAL) return order;
+    const size_t shared = std::min(a.size(), b.size());
+    bool ascii = true;
+    for (size_t i = 0; i < shared; ++i) {
+        wchar_t ca = a[i], cb = b[i];
+        if ((ca | cb) >= 128) {
+            ascii = false;
+            break;
+        }
+        if (ca >= L'a' && ca <= L'z') ca -= 32;
+        if (cb >= L'a' && cb <= L'z') cb -= 32;
+        if (ca != cb) return ca < cb ? CSTR_LESS_THAN : CSTR_GREATER_THAN;
+    }
+    if (!ascii) {
+        const int order = CompareStringOrdinal(a.data(), static_cast<int>(a.size()),
+                                               b.data(), static_cast<int>(b.size()), TRUE);
+        if (order != CSTR_EQUAL) return order;
+    }
+    if (a.size() != b.size()) return a.size() < b.size() ? CSTR_LESS_THAN : CSTR_GREATER_THAN;
     if (a == b) return CSTR_EQUAL;
     return a < b ? CSTR_LESS_THAN : CSTR_GREATER_THAN;
 }
@@ -1782,6 +1814,7 @@ void FileView::RebuildRows(const Listing* previousListing) {
     if (AtRecycleBin() && hover_ == &scroll_) ClearTooltip();
     rowHover_.Finish();
     rowChecks_.clear();
+    gitRowStatuses_.clear();
     if (Selecting()) CancelPointer();
     layoutDirty_ = true;
     const auto selected = Selected();
@@ -1915,6 +1948,7 @@ void FileView::SetWorkbenchActions(std::function<void(Menu&)> operations, std::f
 
 void FileView::SetGitStatus(std::shared_ptr<const GitStatusMap> statuses) {
     gitStatuses_ = std::move(statuses);
+    gitRowStatuses_.clear();
     layoutDirty_ = true;
 }
 
@@ -2327,9 +2361,16 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl, Rect dirty) {
         rowCheck_.Arrange(check);
         rowCheck_.PaintProgress(renderer, dl, rowCheck_.Style(), checkIt->second.Value());
         const auto& row = *Rows()[i];
-        const GitStatus git = gitDecorations_ && gitStatuses_ && !gitStatuses_->empty() && !computer && !AtRecycleBin() && !AtRemote()
-            ? GitStatusForPath((std::filesystem::path(current_->path) / row.name).wstring())
-            : GitStatus::None;
+        GitStatus git = GitStatus::None;
+        if (!computer && !AtRecycleBin() && !AtRemote() && gitDecorations_ && gitStatuses_ && !gitStatuses_->empty()) {
+            const auto cached = gitRowStatuses_.find(&row);
+            if (cached != gitRowStatuses_.end()) {
+                git = cached->second;
+            } else {
+                git = GitStatusForPath((std::filesystem::path(current_->path) / row.name).wstring());
+                gitRowStatuses_.emplace(&row, git);
+            }
+        }
         const Color nameColor = GitStatusColor(git, dark_, primary);
         const Rect iconBox{x, y, iconSize, iconSize};
         // Shell 按实际路径取图也可能唤醒空光驱或重连映射盘。
