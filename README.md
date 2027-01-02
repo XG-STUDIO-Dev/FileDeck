@@ -2,6 +2,8 @@
 
 Anvil FileDeck 是一个 **IDE 样式的 Windows 文件工作台**：在同一个窗口里处理本地文件、SFTP 远程文件、Git 状态与提交、PowerShell 终端。界面基于 XG STUDIO 自研的 **XG STUDIO C++ UI Pro**（D3D11 + DirectWrite + DirectComposition，Fluent 2），不依赖 WebView、Electron、Avalonia 或 .NET UI 壳。
 
+> **Linux 原生移植**：本仓库同时包含原生 Linux（Qt 6 / Wayland / X11）移植，构建、安装、测试与已知限制见 [`docs/LINUX.md`](docs/LINUX.md)。Windows 构建方式保持不变。
+
 ## 功能
 
 | 分组 | 内容 |
