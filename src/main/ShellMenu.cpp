@@ -23,6 +23,7 @@
 #include <xgshell/xgshell.h>
 
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <iterator>
 #include <string_view>
@@ -91,31 +92,71 @@ HRESULT Launch(HWND owner, const fs::path& program, const std::wstring& params) 
     return ShellExecuteExW(&info) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
 }
 
+std::vector<uint32_t> PackPixels(std::vector<uint32_t> raw, int width, int height) {
+    if (width <= 0 || height <= 0 || raw.size() < static_cast<size_t>(width) * height) return {};
+    bool alpha = false;
+    for (const auto p : raw) if (p >> 24) { alpha = true; break; }
+    const int side = std::min(width, height);
+    const int offsetX = (width - side) / 2, offsetY = (height - side) / 2;
+    std::vector<uint32_t> pixels(static_cast<size_t>(side) * side);
+    bool visible = false;
+    for (int y = 0; y < side; ++y) {
+        for (int x = 0; x < side; ++x) {
+            auto p = raw[static_cast<size_t>(y + offsetY) * width + x + offsetX];
+            // 菜单位图可能不写 alpha 通道，以黑色作透明色处理。
+            if (!alpha) p = (p & 0xffffffu) ? (p | 0xff000000u) : 0;
+            pixels[static_cast<size_t>(y) * side + x] = p;
+            visible |= p >> 24;
+        }
+    }
+    return visible ? pixels : std::vector<uint32_t>{};
+}
+
 std::vector<uint32_t> Pixels(HBITMAP bitmap) {
     BITMAP bm{};
     if (reinterpret_cast<INT_PTR>(bitmap) <= 12 || !GetObjectW(bitmap, sizeof(bm), &bm) ||
-        bm.bmWidth != bm.bmHeight || bm.bmWidth <= 0 || bm.bmWidth > 64 || bm.bmBitsPixel != 32) return {};
+        bm.bmWidth <= 0 || bm.bmHeight <= 0 || bm.bmWidth > 256 || bm.bmHeight > 256) return {};
     BITMAPINFO info{};
     info.bmiHeader = {sizeof(BITMAPINFOHEADER), bm.bmWidth, -bm.bmHeight, 1, 32, BI_RGB};
-    std::vector<uint32_t> pixels(bm.bmWidth * bm.bmHeight);
+    std::vector<uint32_t> pixels(static_cast<size_t>(bm.bmWidth) * bm.bmHeight);
     auto dc = CreateCompatibleDC(nullptr);
     if (!dc) return {};
     const auto lines = GetDIBits(dc, bitmap, 0, bm.bmHeight, pixels.data(), &info, DIB_RGB_COLORS);
     DeleteDC(dc);
-    if (lines != bm.bmHeight || std::none_of(pixels.begin(), pixels.end(), [](auto p) { return p >> 24; }))
+    if (lines != bm.bmHeight) return {};
+    return PackPixels(std::move(pixels), bm.bmWidth, bm.bmHeight);
+}
+
+std::vector<uint32_t> DrawnPixels(HICON icon, int side = 32) {
+    if (!icon || side <= 0) return {};
+    BITMAPINFO info{};
+    info.bmiHeader = {sizeof(BITMAPINFOHEADER), side, -side, 1, 32, BI_RGB};
+    void* bits = nullptr;
+    auto dc = CreateCompatibleDC(nullptr);
+    if (!dc) return {};
+    auto bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap || !bits) {
+        if (bitmap) DeleteObject(bitmap);
+        DeleteDC(dc);
         return {};
-    return pixels;
+    }
+    auto old = SelectObject(dc, bitmap);
+    std::memset(bits, 0, static_cast<size_t>(side) * side * 4);
+    DrawIconEx(dc, 0, 0, icon, side, side, 0, nullptr, DI_NORMAL);
+    GdiFlush();
+    std::vector<uint32_t> pixels(static_cast<size_t>(side) * side);
+    std::memcpy(pixels.data(), bits, pixels.size() * 4);
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    return PackPixels(std::move(pixels), side, side);
 }
 
 std::vector<uint32_t> ProgramIcon(const fs::path& program) {
     HICON icon{};
     ExtractIconExW(program.c_str(), 0, nullptr, &icon, 1);
     if (!icon) return {};
-    ICONINFO info{};
-    GetIconInfo(icon, &info);
-    auto pixels = Pixels(info.hbmColor);
-    if (info.hbmColor) DeleteObject(info.hbmColor);
-    if (info.hbmMask) DeleteObject(info.hbmMask);
+    auto pixels = DrawnPixels(icon);
     DestroyIcon(icon);
     return pixels;
 }
@@ -171,6 +212,43 @@ struct Context {
             return verb;
         }
         return {};
+    }
+
+    std::vector<uint32_t> OwnerIcon(HMENU handle, UINT id) const {
+        if (!menu2 && !menu3) return {};
+        constexpr int side = 32;
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), side, -side, 1, 32, BI_RGB};
+        void* bits = nullptr;
+        auto dc = CreateCompatibleDC(nullptr);
+        if (!dc) return {};
+        auto bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bitmap || !bits) {
+            if (bitmap) DeleteObject(bitmap);
+            DeleteDC(dc);
+            return {};
+        }
+        auto old = SelectObject(dc, bitmap);
+        std::memset(bits, 0, static_cast<size_t>(side) * side * 4);
+        DRAWITEMSTRUCT dis{};
+        dis.CtlType = ODT_MENU;
+        dis.itemID = id;
+        dis.itemAction = ODA_DRAWENTIRE;
+        dis.hwndItem = reinterpret_cast<HWND>(handle);
+        dis.hDC = dc;
+        dis.rcItem = {0, 0, side, side};
+        const auto wp = reinterpret_cast<WPARAM>(handle);
+        const auto lp = reinterpret_cast<LPARAM>(&dis);
+        LRESULT result = 0;
+        if (menu3) menu3->HandleMenuMsg2(WM_DRAWITEM, wp, lp, &result);
+        else menu2->HandleMenuMsg(WM_DRAWITEM, wp, lp);
+        GdiFlush();
+        std::vector<uint32_t> pixels(static_cast<size_t>(side) * side);
+        std::memcpy(pixels.data(), bits, pixels.size() * 4);
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        return PackPixels(std::move(pixels), side, side);
     }
 
     bool BindFolder(ComPtr<IShellFolder>& folder) {
@@ -301,6 +379,10 @@ struct Context {
             entry.checked = (mi.fState & MFS_CHECKED) != 0;
             entry.enabled = !(mi.fState & MFS_DISABLED);
             entry.icon = Pixels(mi.hbmpItem);
+            const auto rawBitmap = reinterpret_cast<INT_PTR>(mi.hbmpItem);
+            const bool callbackIcon = rawBitmap < 0 || (rawBitmap > 0 && rawBitmap <= 12);
+            if (entry.icon.empty() && (mi.fType & MFT_OWNERDRAW || callbackIcon) && mi.wID >= first && mi.wID <= last)
+                entry.icon = OwnerIcon(handle, mi.wID);
             (common ? clipboard : items).push_back(std::move(entry));
         }
         if (!parent) {
@@ -385,6 +467,10 @@ ShellMenu::~ShellMenu() {
         SetEvent(wake_);
         worker_.join();
     }
+    if (warmWorker_.joinable()) {
+        warmWorker_.request_stop();
+        warmWorker_.join();
+    }
     if (wake_) CloseHandle(wake_);
 }
 
@@ -405,12 +491,57 @@ void ShellMenu::Post(ShellRequest request) {
     SetEvent(wake_);
 }
 
+void ShellMenu::Prewarm() {
+    std::lock_guard lock(mutex_);
+    if (!wake_ || warmWorker_.joinable()) return;
+    warmWorker_ = std::jthread([this](std::stop_token stop) { WarmRun(stop); });
+}
+
 std::deque<ShellUpdate> ShellMenu::Take() {
     std::lock_guard lock(mutex_);
     return std::exchange(updates_, {});
 }
 
+void ShellMenu::WarmRun(std::stop_token stop) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    const HRESULT hr = OleInitialize(nullptr);
+    if (FAILED(hr)) return;
+    wchar_t temp[MAX_PATH + 1]{};
+    if (GetTempPathW(MAX_PATH, temp)) {
+        const fs::path dir = fs::path(temp) / (L"FileDeck-warm-" + std::to_wstring(GetCurrentProcessId()));
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        const fs::path file = dir / L"warm.txt";
+        HANDLE handle = CreateFileW(file.c_str(), GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_TEMPORARY, nullptr);
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+        fs::create_directories(dir / L"warm-folder", ec);
+        const auto fileRow = std::make_shared<Entry>(L"warm.txt", 0, false);
+        const auto folderRow = std::make_shared<Entry>(L"warm-folder", 0, true);
+        const std::atomic<uint64_t> zero{0};
+        const auto probe = [&](std::vector<Row> rows, bool extended) {
+            if (stop.stop_requested()) return false;
+            Context context;
+            context.target.directory = dir.native();
+            context.target.rows = std::move(rows);
+            if (context.Build(owner_, extended, zero, 0)) context.Read(0);
+            return !stop.stop_requested();
+        };
+        if (probe({fileRow}, false)) {
+            if (probe({folderRow}, false)) {
+                if (probe({}, false)) {
+                    if (probe({folderRow}, true)) probe({folderRow, fileRow}, false);
+                }
+            }
+        }
+        fs::remove_all(dir, ec);
+    }
+    OleUninitialize();
+}
+
 void ShellMenu::Run(std::stop_token stop) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     const HRESULT hr = OleInitialize(nullptr);
     std::unique_ptr<Context> context;
     uint64_t session = 0;

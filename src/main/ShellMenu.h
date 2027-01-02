@@ -67,10 +67,12 @@ public:
     ~ShellMenu();
 
     void Post(ShellRequest request);
+    void Prewarm();
     std::deque<ShellUpdate> Take();
 
 private:
     void Run(std::stop_token stop);
+    void WarmRun(std::stop_token stop);
 
     HWND owner_;
     UINT notify_;
@@ -80,6 +82,7 @@ private:
     std::deque<ShellRequest> requests_;
     std::deque<ShellUpdate> updates_;
     std::jthread worker_;
+    std::jthread warmWorker_;
 };
 
 }
