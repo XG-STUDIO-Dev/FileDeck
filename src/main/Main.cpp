@@ -151,6 +151,8 @@ public:
         });
     }
 
+    void PrewarmShellMenu() { shellMenu_.Prewarm(); }
+
     bool Init() {
         if (!renderer_->InitWindow(hwnd_, true)) {
             renderer_ = std::make_unique<xgui::Renderer>();
@@ -633,6 +635,7 @@ int Run(HINSTANCE instance, int show) {
                                 nullptr, nullptr, instance, nullptr);
     if (!hwnd) return 1;
     Window window(hwnd);
+    window.PrewarmShellMenu();
     if (!window.Init()) {
         DestroyWindow(hwnd);
         return 1;
