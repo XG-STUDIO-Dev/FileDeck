@@ -56,7 +56,7 @@ struct GitHubDownloadResult {
     bool complete = false;
 };
 
-// 与 Go sidecar 的命名管道客户端：后台线程阻塞读写，UI 线程只入队和取结果。
+// 与 sidecar 的命名管道客户端：后台线程阻塞读写，UI 线程只入队和取结果。
 class RemoteClient {
 public:
     explicit RemoteClient(std::function<void()> notify);

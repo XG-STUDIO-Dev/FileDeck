@@ -14,9 +14,9 @@
 
 | 位置 | 职责 |
 | --- | --- |
-| `src/main/` | C++ 前端入口、生命周期、窗口、本地文件 Provider、Win32/Shell 集成、与 Go sidecar 的 IPC，以及模块装配。 |
+| `src/main/` | C++ 前端入口、生命周期、窗口、本地文件 Provider、Win32/Shell 集成、与 sidecar 的 IPC，以及模块装配。 |
 | `src/ui/` | 基于 XG STUDIO C++ UI Pro 的界面：Dock 布局、ActionRegistry、文件列表以及左右栏/底部面板。 |
-| `src/sidecar/` | Go 远程文件 sidecar（独立进程 `filedeck-sidecar.exe`），第一版只支持 SFTP；不要把它用于本地目录热路径。 |
+| `src/sidecar/` | C++ 远程文件 sidecar（独立进程 `filedeck-sidecar.exe`），基于 libssh2 + WinHTTP + Win32 命名管道；第一版只支持 SFTP；不要把它用于本地目录热路径。 |
 | `assets/` | 图标、主题和静态资源。系列 Logo 在 `assets/logo/anvil-files-deck.svg`。 |
 | `third_party/XG-STUDIO-Dev/XGStudio-cpp-UI-Pro/`、`third_party/XG-STUDIO-Dev/XGStudio-cpp-Core/` | 随仓库交付的 UI Pro / Core 源码快照，构建默认使用这两份副本，保留各自 Apache-2.0 许可。 |
 | `third_party/<owner>/<repo>/` | 需要随仓库交付的第三方源码；不要只放一个 README 占位。 |
@@ -25,7 +25,7 @@
 
 - **前端**：C++20，优先复用 `XGStudio-cpp-UI-Pro`（`xgui` + `xguifluent2`，D3D11 / Direct2D 1.1 / DirectWrite / DirectComposition，Fluent 2）。不要引入 WebView、Electron、Avalonia 或 .NET UI 壳。
 - **本地文件**：C++。接入 `XGStudio-cpp-Core` 的 FS / Watch / Crash / Secure 等实际能力，不要只链接基础模块或把源码放进 `third_party` 当摆设。Win32 Shell（图标、`IFileOperation`、拖放、右键）也留在 C++。
-- **远程文件**：Go sidecar，独立进程，通过命名管道和二进制帧/Protobuf 通信。发挥 Go 在并发 I/O、网络、连接池、重试和内存安全上的优势；不要用 cgo 把 Go 嵌进 C++ 进程。
+- **远程文件**：C++ sidecar，独立进程，通过命名管道和二进制帧通信。使用 libssh2 处理 SSH/SFTP、WinHTTP 处理 GitHub API，保留流式 I/O 与背压；不要为了远程功能把网络或 SSH 阻塞带进主进程。
 - **Git**：优先复用 GitForge 已验证的命令封装/状态解析；第一版不做 diff 编辑器和分支图。
 - **终端**：用 ConPTY + 成熟 VT 解析库（已内置 `third_party/neovim/libvterm`），不要从零手写 ANSI 解析；回退默认保持 PowerShell，不要悄悄换成 cmd。
 
@@ -82,15 +82,15 @@ C++ 统一使用 MSVC `/MD`（不用 `/MT`），VC 运行库随应用 app-local 
 - 图标通过后台 STA 队列调用 `IShellItemImageFactory` 等技术，带 LRU 缓存；加载完成前显示通用图标，绝不把 Shell 调用塞进绘制循环。
 - 复制/移动/重命名/删除优先走 `IFileOperation`，把进度、撤销、提权交给系统；所有操作走后台队列。
 - 文件监听用 `ReadDirectoryChangesW`（或 Core Watch 的封装），防抖、合并事件后增量更新列表；不要在每次事件里整目录重扫。
-- 远程操作不占 UI 线程：Go sidecar 负责连接、超时、重试、流式读写和背压；sidecar 崩溃时 UI 仍应存活并可重连。
+- 远程操作不占 UI 线程：C++ sidecar 负责连接、超时、流式读写和背压；sidecar 崩溃时 UI 仍应存活并可重连。
 
-## Go sidecar 约定
+## 远程 sidecar 约定
 
 - 独立可执行文件，随应用放在输出目录；不要显示控制台窗口。
 - 命名管道仅允许当前用户访问；协议带版本握手，支持取消、分块列表、流式读写和背压。
 - 列表/元数据批量返回，避免逐文件 RPC；文件内容分块传输，禁止无界缓冲。
 - 第一版只实现 SFTP；WebDAV / S3 / FTP 等后续按真实需求加，不要提前堆协议。
-- 首版 SSH 不校验 known_hosts / 主机指纹（`ssh.InsecureIgnoreHostKey`），属于已知限制，接入保存的主机指纹前必须在文档和汇报里说明。
+- 首版 SSH 不校验 known_hosts / 主机指纹（libssh2 直接握手），属于已知限制，接入保存的主机指纹前必须在文档和汇报里说明。
 
 ## UI 与资源
 
@@ -118,7 +118,7 @@ cmake --install .build --config Release --prefix .build/package
 ```
 
 - 如需使用外部工作副本，在首次配置时分别传 `-DXG_CORE_DIR=<源码目录>`、`-DXG_UI_PRO_DIR=<源码目录>`；更新内置快照时同步替换 `third_party/XG-STUDIO-Dev/` 下对应目录。
-- 程序为 `.build/Release/FileDeck.exe`，可传入一个目录参数，默认浏览当前工作目录。安装目录包含程序、`filedeck-sidecar.exe` 和 app-local VC 运行库；sidecar 由 CMake 调用 Go 工具链构建（找不到 `go` 时警告并跳过；也可用环境变量 `FILEDECK_SIDECAR` 覆盖 sidecar 路径）。
+- 程序为 `.build/Release/FileDeck.exe`，可传入一个目录参数，默认浏览当前工作目录。安装目录包含程序、`filedeck-sidecar.exe` 和 app-local VC 运行库；sidecar 作为 C++ 目标随主构建生成并静态链接 libssh2（也可用环境变量 `FILEDECK_SIDECAR` 覆盖 sidecar 路径）。
 - 上述 `ctest` 命令只选 FileDeck 测试。UI Pro 还会注册 `XGUI.*` 测试，默认构建不生成这些测试程序。性能基准 `FileDeckBench` 也要单独构建，运行前确认临时目录可容纳 10 万个文件。
 
 | 改动范围 | 重点回归 |
@@ -128,7 +128,7 @@ cmake --install .build --config Release --prefix .build/package
 | 文件夹与终端标签 | `ui.tabs` 验证连体标签接缝、圆弧与分隔线、导航按钮局部重绘和悬停提示、溢出切换、关闭按钮命中、目录快照与操作回执归属、终端会话隔离。 |
 | 窗口与重绘 | `ui.titlebar` 验证标题栏几何、悬停和最大化图标；`ui.composition` 用隐藏窗口验证 DirectComposition；`ui.dirty` 比对局部重绘像素，检查菜单和面板关闭后的残影及悬停状态。 |
 | 终端交互 | `ui.terminal-ui` 注入 libvterm 历史，验证滚动、拖选和复制。保留 `IsolateTerminalClipboard()` 在 COM 初始化前创建的非交互窗口站和桌面；隔离失败时停止测试，禁止回退到用户剪贴板。 |
-| 远程文件 | `core.remote` 验证真实 sidecar 握手和连接失败事件；`remote.sidecar` 在 `src/sidecar/` 使用内置 SSH/SFTP 测试服务器。 |
+| 远程文件 | `core.remote` 验证真实 sidecar 握手和连接失败事件；`remote.sidecar` 运行 `tests/SidecarTests.cpp`，用本地模拟 GitHub HTTP 服务验证协议、目录、预览、下载、取消和限制逻辑。 |
 
 - 代码落地后按改动范围完成编译和相关验证；所有测试（包括人工验收）均使用离屏渲染。若底层 API 必须提供 HWND，只能创建隐藏窗口；禁止在用户主桌面创建或弹出可见 GUI 窗口。
 - 用无头 Edge/Chrome 做界面测试时，只清理本次启动的进程树，禁止按进程名批量关闭浏览器。

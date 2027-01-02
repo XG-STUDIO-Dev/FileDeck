@@ -30,8 +30,8 @@ libvterm (vendored at third_party/neovim/libvterm)
   third_party/neovim/libvterm/LICENSE.
   https://github.com/neovim/libvterm
 
-Golang
-  Copyright 2009 The Go Authors
-  Licensed under the BSD 3-Clause License. Used to build the
-  filedeck-sidecar helper executable.
-  https://go.dev
+libssh2 (v1.11.1, fetched at configure time)
+  Copyright (C) 2004-2023 Sara Golemon, Daniel Stenberg and the libssh2 contributors
+  Licensed under the BSD 3-Clause License. The full license text is installed
+  alongside the application at licenses/libssh2/COPYING.
+  https://libssh2.org

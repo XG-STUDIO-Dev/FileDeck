@@ -443,7 +443,7 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
         L"https://github.com/XG-STUDIO-Dev/XGStudio-cpp-Core",
         L"https://github.com/libgit2/libgit2",
         L"https://github.com/neovim/libvterm",
-        L"https://github.com/golang/go",
+        L"https://github.com/libssh2/libssh2",
         L"https://github.com/XG-STUDIO-Dev/FileDeck"};
     for (size_t i = 0; i < 5; ++i) {
         auto& link = aboutLinks_[i];
@@ -4364,7 +4364,7 @@ void Workbench::PaintSettings(Renderer& renderer) {
             chipX += cw + 8.f;
         };
         chip(L"C++20", true);
-        chip(L"Go", true);
+        chip(L"libssh2", true);
         chip(L"Win32 / COM", false);
         chip(L"D3D11", false);
         if (!compact) {
@@ -4391,7 +4391,7 @@ void Workbench::PaintSettings(Renderer& renderer) {
                 {L"libgit2 1.9.7", L"进程内 Git 仓库读取、状态与克隆",
                  L"GPL-2.0 with libgit2 linking exception", 0xE8EC, amber},
                 {L"libvterm", L"终端 VT 转义序列解析与屏幕模型", L"MIT", 0xE756, purple},
-                {L"Go (Golang)", L"SFTP 与 GitHub 远程访问 sidecar · filedeck-sidecar.exe", L"BSD-3-Clause",
+                {L"libssh2 1.11.1", L"SFTP / SSH 远程访问 sidecar · filedeck-sidecar.exe", L"BSD-3-Clause",
                  0xE968, teal},
             };
         const float linkW = compact ? 66.f : 78.f;

@@ -81,6 +81,35 @@ function(filedeck_git2)
 endfunction()
 filedeck_git2()
 
+function(filedeck_libssh2)
+    include(FetchContent)
+    set(FILEDECK_LIBSSH2_URL "https://codeload.github.com/libssh2/libssh2/tar.gz/refs/tags/libssh2-1.11.1"
+        CACHE STRING "libssh2 1.11.1 archive URL or local file")
+    string(REPLACE "\\" "/" archive "${FILEDECK_LIBSSH2_URL}")
+    FetchContent_Declare(libssh2
+        URL "${archive}"
+        URL_HASH SHA512=616efcd7f5c1fb1046104ebce70549e4756e2a55150efa2df5bb7123051d3bf336023cedcbfe932cd7c690a0b4d1f1a93c760ea39f1dba50c2b06d0945dca958
+        SOURCE_SUBDIR filedeck-manual-add)
+    FetchContent_MakeAvailable(libssh2)
+    set(config_dir "${CMAKE_CURRENT_BINARY_DIR}/libssh2-config")
+    file(MAKE_DIRECTORY "${config_dir}")
+    file(WRITE "${config_dir}/libssh2_config.h"
+        "#define HAVE_INTTYPES_H 1\n#define HAVE_STRTOLL 1\n#define HAVE_SNPRINTF 1\n#define HAVE_SELECT 1\n")
+    set(sources agent.c bcrypt_pbkdf.c channel.c comp.c chacha.c cipher-chachapoly.c crypt.c crypto.c
+        global.c hostkey.c keepalive.c kex.c knownhost.c mac.c misc.c packet.c pem.c poly1305.c
+        publickey.c scp.c session.c sftp.c transport.c userauth.c userauth_kbd_packet.c version.c)
+    list(TRANSFORM sources PREPEND "${libssh2_SOURCE_DIR}/src/")
+    add_library(filedeck_libssh2 STATIC ${sources})
+    target_include_directories(filedeck_libssh2 PUBLIC "${libssh2_SOURCE_DIR}/include"
+        PRIVATE "${libssh2_SOURCE_DIR}/src" "${config_dir}")
+    target_compile_definitions(filedeck_libssh2 PRIVATE LIBSSH2_WINCNG LIBSSH2_ECDSA_WINCNG)
+    target_compile_options(filedeck_libssh2 PRIVATE /W0 /utf-8)
+    set_target_properties(filedeck_libssh2 PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF)
+    target_link_libraries(filedeck_libssh2 PUBLIC ws2_32 crypt32 bcrypt)
+    install(FILES "${libssh2_SOURCE_DIR}/COPYING" DESTINATION licenses/libssh2)
+endfunction()
+filedeck_libssh2()
+
 set(FILEDECK_VTERM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/neovim/libvterm")
 add_library(filedeck_vterm STATIC
     "${FILEDECK_VTERM_DIR}/src/encoding.c"
@@ -137,18 +166,19 @@ add_custom_command(TARGET FileDeck POST_BUILD
 install(TARGETS FileDeck RUNTIME DESTINATION .)
 install(FILES ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS} DESTINATION .)
 
-find_program(GO_EXECUTABLE NAMES go)
-if(GO_EXECUTABLE)
-    add_custom_target(filedeck_sidecar ALL
-        COMMAND "${GO_EXECUTABLE}" build -ldflags "-H=windowsgui -s -w" -o "$<TARGET_FILE_DIR:FileDeck>/filedeck-sidecar.exe" .
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/src/sidecar"
-        COMMENT "Building Go SFTP and GitHub sidecar"
-        VERBATIM)
-    add_dependencies(FileDeck filedeck_sidecar)
-    install(FILES "$<TARGET_FILE_DIR:FileDeck>/filedeck-sidecar.exe" DESTINATION .)
-else()
-    message(WARNING "go not found; filedeck-sidecar.exe will not be built")
-endif()
+add_executable(filedeck_sidecar WIN32
+    src/sidecar/SidecarMain.cpp
+    src/sidecar/SidecarServer.cpp
+    src/sidecar/SidecarGitHub.cpp
+    src/sidecar/SidecarHttp.cpp)
+target_include_directories(filedeck_sidecar PRIVATE src)
+target_compile_features(filedeck_sidecar PRIVATE cxx_std_20)
+target_compile_definitions(filedeck_sidecar PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(filedeck_sidecar PRIVATE /utf-8 /permissive- /W4)
+target_link_libraries(filedeck_sidecar PRIVATE filedeck_libssh2 winhttp shell32 advapi32)
+set_target_properties(filedeck_sidecar PROPERTIES OUTPUT_NAME "filedeck-sidecar")
+add_dependencies(FileDeck filedeck_sidecar)
+install(TARGETS filedeck_sidecar RUNTIME DESTINATION .)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -203,9 +233,13 @@ if(BUILD_TESTING)
                          ui.checkboxes ui.marquee ui.filedrag ui.panes ui.settings ui.offscreen ui.views ui.workbench ui.git ui.sidebars ui.animations ui.icons
                          ui.composition ui.dirty ui.terminal-ui ui.tabs ui.titlebar ui.github PROPERTIES TIMEOUT 60)
     set_tests_properties(ui.terminal core.remote PROPERTIES TIMEOUT 90)
-    if(GO_EXECUTABLE)
-        add_test(NAME remote.sidecar COMMAND "${GO_EXECUTABLE}" test -count=1 -timeout 90s ./...
-            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/src/sidecar")
-        set_tests_properties(remote.sidecar PROPERTIES TIMEOUT 150)
-    endif()
+    add_executable(FileDeckSidecarTests tests/SidecarTests.cpp)
+    target_include_directories(FileDeckSidecarTests PRIVATE src)
+    target_compile_features(FileDeckSidecarTests PRIVATE cxx_std_20)
+    target_compile_definitions(FileDeckSidecarTests PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(FileDeckSidecarTests PRIVATE /utf-8 /permissive-)
+    target_link_libraries(FileDeckSidecarTests PRIVATE ws2_32)
+    add_dependencies(FileDeckSidecarTests filedeck_sidecar)
+    add_test(NAME remote.sidecar COMMAND FileDeckSidecarTests "$<TARGET_FILE:filedeck_sidecar>")
+    set_tests_properties(remote.sidecar PROPERTIES TIMEOUT 150)
 endif()
