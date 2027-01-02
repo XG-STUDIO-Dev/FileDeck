@@ -92,6 +92,11 @@ HRESULT Launch(HWND owner, const fs::path& program, const std::wstring& params) 
     return ShellExecuteExW(&info) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
 }
 
+bool PseudoMenuBitmap(HBITMAP bitmap) {
+    const auto raw = reinterpret_cast<INT_PTR>(bitmap);
+    return raw == -1 || (raw > 0 && raw <= 12);
+}
+
 std::vector<uint32_t> PackPixels(std::vector<uint32_t> raw, int width, int height) {
     if (width <= 0 || height <= 0 || raw.size() < static_cast<size_t>(width) * height) return {};
     bool alpha = false;
@@ -114,7 +119,7 @@ std::vector<uint32_t> PackPixels(std::vector<uint32_t> raw, int width, int heigh
 
 std::vector<uint32_t> Pixels(HBITMAP bitmap) {
     BITMAP bm{};
-    if (reinterpret_cast<INT_PTR>(bitmap) <= 12 || !GetObjectW(bitmap, sizeof(bm), &bm) ||
+    if (PseudoMenuBitmap(bitmap) || !GetObjectW(bitmap, sizeof(bm), &bm) ||
         bm.bmWidth <= 0 || bm.bmHeight <= 0 || bm.bmWidth > 256 || bm.bmHeight > 256) return {};
     BITMAPINFO info{};
     info.bmiHeader = {sizeof(BITMAPINFOHEADER), bm.bmWidth, -bm.bmHeight, 1, 32, BI_RGB};
@@ -379,8 +384,7 @@ struct Context {
             entry.checked = (mi.fState & MFS_CHECKED) != 0;
             entry.enabled = !(mi.fState & MFS_DISABLED);
             entry.icon = Pixels(mi.hbmpItem);
-            const auto rawBitmap = reinterpret_cast<INT_PTR>(mi.hbmpItem);
-            const bool callbackIcon = rawBitmap < 0 || (rawBitmap > 0 && rawBitmap <= 12);
+            const bool callbackIcon = PseudoMenuBitmap(mi.hbmpItem);
             if (entry.icon.empty() && (mi.fType & MFT_OWNERDRAW || callbackIcon) && mi.wID >= first && mi.wID <= last)
                 entry.icon = OwnerIcon(handle, mi.wID);
             (common ? clipboard : items).push_back(std::move(entry));
