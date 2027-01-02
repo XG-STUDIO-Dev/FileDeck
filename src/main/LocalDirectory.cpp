@@ -210,17 +210,27 @@ void LocalDirectory::Browse(const std::wstring& path, uint64_t generation) {
             if (error != ERROR_FILE_NOT_FOUND || !xgfs::IsDir(path)) list.error = error;
         } else {
             // Core 的 ListDir 只支持整批返回；这里需要逐项取消和分批展示。
+            // 首批尽快出屏，之后按约 16ms 合并剩余批次。
+            constexpr auto kFirstBatchWindow = 2ms;
+            constexpr auto kBatchWindow = 16ms;
+            constexpr size_t kFirstBatchRows = 512;
             Clock::time_point next;
+            size_t firstBatchRows = kFirstBatchRows;
             do {
                 if (generation != generation_) break;
                 const std::wstring_view name = data.cFileName;
                 if (name == L"." || name == L"..") continue;
                 list.rows.push_back(MakeRow(data));
                 // 系统读取前两个特殊目录项的时间不计入首批，避免只提交一个文件。
-                if (list.rows.size() == 1) next = Clock::now() + 16ms;
-                if (Clock::now() < next) continue;
+                if (list.rows.size() == 1) next = Clock::now() + kFirstBatchWindow;
+                if (firstBatchRows && list.rows.size() < firstBatchRows) {
+                    if (Clock::now() < next) continue;
+                } else if (!firstBatchRows && Clock::now() < next) {
+                    continue;
+                }
                 PublishBatch(list, sorted, generation);
-                next = Clock::now() + 16ms;
+                firstBatchRows = 0;
+                next = Clock::now() + kBatchWindow;
             } while (FindNextFileW(find, &data));
             const DWORD error = GetLastError();
             FindClose(find);

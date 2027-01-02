@@ -29,7 +29,7 @@
 - **Git**：优先复用 GitForge 已验证的命令封装/状态解析；第一版不做 diff 编辑器和分支图。
 - **终端**：用 ConPTY + 成熟 VT 解析库（已内置 `third_party/neovim/libvterm`），不要从零手写 ANSI 解析；回退默认保持 PowerShell，不要悄悄换成 cmd。
 
-C++ 统一使用 MSVC `/MD`（不用 `/MT`），VC 运行库随应用 app-local 部署，安装包只附带实际依赖的 `msvcp140.dll`、`msvcp140_atomic_wait.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`。Release 保持 `/O2`，启用 `/GL` + `/LTCG` + `/Gy` + `/Gw` + `/OPT:REF` + `/OPT:ICF` 压缩体积；sidecar 和 libssh2 关闭 IPO，避免小体积反而膨胀。接入 Core / UI Pro 时优先检查现有本地副本和 CMake 目标，通过路径变量或子模块引用，不要写死个人机器的绝对路径。新增模块后同步更新 Core 的 Info 模块清单（如果该版本要求）。
+C++ 统一使用 MSVC `/MD`（不用 `/MT`），VC 运行库随应用 app-local 部署，安装包只附带实际依赖的 `msvcp140.dll`、`msvcp140_atomic_wait.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`。Release 保持 `/O2`，启用 `/Gy` + `/Gw` + `/OPT:REF` + `/OPT:ICF` 压缩体积，不启用 `/GL` + `/LTCG`（实测会导致部分 clone/transfer 测试访问冲突）。接入 Core / UI Pro 时优先检查现有本地副本和 CMake 目标，通过路径变量或子模块引用，不要写死个人机器的绝对路径。新增模块后同步更新 Core 的 Info 模块清单（如果该版本要求）。
 
 ## 界面结构
 
@@ -76,7 +76,7 @@ C++ 统一使用 MSVC `/MD`（不用 `/MT`），VC 运行库随应用 app-local 
 目标是：首屏 100–200ms 内出现、10 万项目录不堵 UI、滚动不掉帧；以实际测量为准。
 
 - **UI 线程只做输入和渲染**，禁止同步目录枚举、Shell 图标查询、文件操作或网络请求。
-- 目录枚举在 worker 线程进行，按约 16ms 合并成批回传 UI；导航时取消上一轮枚举（generation/cancel token）。
+- 目录枚举在 worker 线程进行：首批约 512 行或 2ms 内尽快出屏，之后按约 16ms 合并成批回传 UI；导航时取消上一轮枚举（generation/cancel token）。
 - `Listing::sortedByName` 表示文件夹优先、名称升序。标记为有序的部分快照和增量更新也须满足该顺序；默认排序时复用后台结果。
 - 文件列表必须虚拟化，只绘制可见行；不要每个条目创建控件或预加载位图。UI Pro 的 `VirtualList` 在绘制时更新可见范围，`FileView::Paint` 要先调用 `scroll_.Paint` 再调用 `DrawIcons`，保证首帧有数据时就能看到文件行。
 - 图标通过后台 STA 队列调用 `IShellItemImageFactory` 等技术，带 LRU 缓存；加载完成前显示通用图标，绝不把 Shell 调用塞进绘制循环。
@@ -86,7 +86,7 @@ C++ 统一使用 MSVC `/MD`（不用 `/MT`），VC 运行库随应用 app-local 
 
 ## 远程 sidecar 约定
 
-- 独立可执行文件，随应用放在输出目录；不要显示控制台窗口。
+- 独立可执行文件，随应用放在输出目录；不要显示控制台窗口。默认懒启动，仅在首次远程/GitHub 操作或显式 `WaitReady` 时拉起，应用启动时不提前创建 sidecar 进程。
 - 命名管道仅允许当前用户访问；协议带版本握手，支持取消、分块列表、流式读写和背压。
 - 列表/元数据批量返回，避免逐文件 RPC；文件内容分块传输，禁止无界缓冲。
 - 第一版只实现 SFTP；WebDAV / S3 / FTP 等后续按真实需求加，不要提前堆协议。

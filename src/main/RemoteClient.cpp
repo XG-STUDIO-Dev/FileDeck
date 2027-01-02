@@ -407,7 +407,7 @@ std::wstring QuoteArg(const std::wstring& value) {
 }
 
 struct Command {
-    enum Kind { Connect, List, GitHubList, GitHubDownload, Disconnect, Stop } kind = Stop;
+    enum Kind { Connect, List, GitHubList, GitHubDownload, Disconnect, Warmup, Stop } kind = Stop;
     uint32_t req = 0;
     uint64_t ticket = 0;
     uint32_t connId = 0;
@@ -440,6 +440,15 @@ struct RemoteClient::Impl {
     }
 
     bool Ready() const { return ready.load(); }
+
+    void Warmup() {
+        if (ready) return;
+        Command cmd;
+        cmd.kind = Command::Warmup;
+        std::lock_guard lock(cmdMutex);
+        commands.push_back(std::move(cmd));
+        cmdCv.notify_all();
+    }
 
     uint32_t Connect(const std::wstring& host, int port, const std::wstring& user, const std::wstring& password) {
         Command cmd;
@@ -902,11 +911,16 @@ struct RemoteClient::Impl {
     }
 
     void Run() {
-        if (!StartSidecar()) {
-            FailPending();
-            CloseHandles();
-            return;
-        }
+        bool startAttempted = false;
+        bool startOk = false;
+        const auto ensureStarted = [&]() {
+            if (startOk) return true;
+            if (startAttempted) return false;
+            startAttempted = true;
+            startOk = StartSidecar();
+            if (!startOk) CloseHandles();
+            return startOk;
+        };
         while (true) {
             Command cmd;
             {
@@ -920,10 +934,20 @@ struct RemoteClient::Impl {
             }
             switch (cmd.kind) {
             case Command::Stop: return;
-            case Command::Connect: HandleConnect(cmd); break;
+            case Command::Warmup: ensureStarted(); break;
+            case Command::Connect:
+                ensureStarted();
+                HandleConnect(cmd);
+                break;
             case Command::List:
-            case Command::GitHubList: HandleList(cmd); break;
-            case Command::GitHubDownload: HandleGitHubDownload(cmd); break;
+            case Command::GitHubList:
+                ensureStarted();
+                HandleList(cmd);
+                break;
+            case Command::GitHubDownload:
+                ensureStarted();
+                HandleGitHubDownload(cmd);
+                break;
             case Command::Disconnect: HandleDisconnect(cmd); break;
             }
         }
@@ -980,6 +1004,7 @@ bool RemoteClient::Ready() const { return impl_->Ready(); }
 std::wstring RemoteClient::LastError() const { return impl_->LastError(); }
 
 bool RemoteClient::WaitReady(int timeoutMs) const {
+    impl_->Warmup();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeoutMs));
     while (std::chrono::steady_clock::now() < deadline) {
         if (Ready()) return true;
