@@ -1,0 +1,43 @@
+name: windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # XGNET needs a *static* libcurl (schannel) that this repo does not ship.
+      # It is excluded here on purpose: the runner would have to build curl from
+      # source every run, and vcpkg's curl CMake package puts $<LINK_ONLY:...>
+      # entries into its interface, which CMake 4.x rejects while generating
+      # install(EXPORT) files.
+      # Local builds cover it (see README: -D XGNET_CURL_DIR + xgnet_demo).
+      #
+      # No -G: the runner image keeps moving (VS 2022 / VS 2026), let CMake pick what exists.
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -S . -B .build -A x64 `
+            -DCPPLOCLIB_BUILD_NET=OFF `
+            -DCPPLOCLIB_BUILD_FUZZ=ON `
+            -DCPPLOCLIB_BUILD_TESTS=ON
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build .build --config Release --parallel
+
+      - name: Test
+        shell: pwsh
+        run: ctest --test-dir .build -C Release --output-on-failure --timeout 180
