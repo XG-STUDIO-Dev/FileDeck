@@ -1,5 +1,7 @@
 # XG STUDIO Anvil FileDeck UI/UX 计划
 
+> 本文件保留 Windows 主线（`main`）的 UI/UX 设计背景；`linux-edition` 分支的原生 Linux 实现差异、构建、测试与已知限制以 [`docs/LINUX.md`](docs/LINUX.md) 和 [README.md](README.md) 为准。
+
 更新于 2026-12-29。代码入口、复现命令和验证范围见 [AGENTS.md](AGENTS.md)。
 
 ## 目标

@@ -1,73 +1,80 @@
-# XG STUDIO Anvil FileDeck
+# XG STUDIO Anvil FileDeck（Linux Edition）
 
-Anvil FileDeck 是一个 **IDE 样式的 Windows 文件工作台**：在同一个窗口里处理本地文件、SFTP 远程文件、Git 状态与提交、PowerShell 终端。界面基于 XG STUDIO 自研的 **XG STUDIO C++ UI Pro**（D3D11 + DirectWrite + DirectComposition，Fluent 2），不依赖 WebView、Electron、Avalonia 或 .NET UI 壳。
-
-> **Linux 原生移植**：本仓库同时包含原生 Linux（Qt 6 / Wayland / X11）移植，构建、安装、测试与已知限制见 [`docs/LINUX.md`](docs/LINUX.md)。Windows 构建方式保持不变。
+Anvil FileDeck 是一个 **IDE 样式的文件工作台**：在同一个窗口里处理本地文件、远程文件、Git 状态与终端。本分支是它的 **Linux 原生移植版**（Qt 6 / Wayland，X11 可回退），不是 Wine 套壳；窗口、输入法、剪贴板、拖放与高分屏交给 Qt 6，界面仍使用 XG STUDIO 自研的 **XG STUDIO C++ UI Pro** 控件与 DrawList 语义，由 QPainter 绘制到 `QImage`。Windows 原生版见 `main` 分支。
 
 ## 功能
 
 | 分组 | 内容 |
 | --- | --- |
-| 文件浏览 | 详细信息、列表、中图标、大图标四种视图；地址栏与面包屑、排序、筛选、隐藏文件；虚拟化列表可承载 10 万项目录 |
-| 文件操作 | 新建文件夹、重命名、移到回收站、打开；复制、剪切、粘贴、拖放与双栏跨栏操作，接入 Windows 冲突处理和系统撤销确认 |
-| 回收站 | 在当前标签页浏览 Windows 回收站，按名称或原位置筛选，查看删除时间；还原、彻底删除所选项目或清空回收站，执行前均需确认 |
-| 多标签与布局 | 文件夹标签与终端标签均为连体标签，支持拖动排序、关闭与恢复；左右侧栏、底部面板可关闭、拖拽缩放并持久化到 `layout.json` |
-| 终端 | ConPTY + libvterm，多终端标签、PowerShell 默认 shell、滚动、拖选和复制 |
-| 远程与 GitHub | Go sidecar（命名管道 IPC）：只读 SFTP；GitHub 公开仓库只读浏览、文本预览、单文件下载与一键克隆（支持镜像回退） |
-| Git | 工作区状态装饰（文件名 / 文件夹 / 标签 / 路径着色）与最近提交列表 |
-| 界面 | 自绘标题栏、浅色 / 深色主题、Windows Shell 文件图标（后台加载 + LRU 缓存）、Fluent 2 控件 |
+| 文件浏览 | 详细信息、列表、中图标、大图标四种视图；地址栏与面包屑、排序、筛选、隐藏文件；POSIX `opendir`/`stat` 枚举，inotify 增量监听；“此电脑”读取 `/proc/mounts` 与 `statvfs` 显示挂载点和容量 |
+| 文件操作 | 新建文件夹、重命名、复制 / 移动（跨文件系统自动回退复制+删除）、用默认程序打开；`text/uri-list` 剪贴板与拖放，可与 Dolphin 等应用互操作 |
+| 回收站 | FreeDesktop Trash（默认 `~/.local/share/Trash`）：移入、还原、彻底删除、清空回收站，冲突自动改名；第一版只支持 home trash |
+| 多标签与布局 | 文件夹标签与终端标签均为连体标签，支持拖动排序、关闭与恢复；左右侧栏与底部面板可关闭、拖拽缩放并持久化 |
+| 终端 | `forkpty` 启动 `$SHELL`（默认 `/bin/bash` 登录 shell）+ libvterm；多终端标签、滚动、拖选复制与输入法 |
+| 远程与 GitHub | Go sidecar（Unix domain socket）：只读 SFTP；GitHub 公开仓库只读浏览、文本预览、单文件下载与一键克隆（直连与镜像并行测速） |
+| Git | libgit2 状态装饰与最近提交；克隆复用系统 libgit2 |
+| Shell 菜单 | 精简固定项：默认程序打开 / 打开 / 在文件管理器中显示 / 在终端中打开 / 复制路径；外部终端自动探测 `$TERMINAL`、`xdg-terminal-exec` 等 |
+| 界面 | 自绘标题栏与 Fluent 2 控件、浅色 / 深色主题、Linux 桌面图标与 `.desktop` 集成 |
 
-在右栏“快速访问”中点击“打开回收站”，或在地址栏输入 `回收站` / `shell:RecycleBinFolder`。按 `Alt+←` 返回原目录，`F5` 刷新外部变更。选中项目后按 `Enter` 还原到原位置，按 `Delete` 彻底删除。若原文件夹已不存在，请先重新创建该文件夹再还原。
-
-在回收站列表中右键选择“清空回收站”，或从“文件”“操作”“更多”和命令面板执行。**清空会永久删除确认框列出的全部项目，包括被筛选或隐藏的项目。** 读取未完成或有项目无法读取时，清空按钮不可用。确认后新增的项目会保留。操作结束后 FileDeck 会重新读取回收站，在状态栏显示删除结果和失败原因。
+配置文件保存在 `$XDG_CONFIG_HOME/XGStudio/FileDeck/`（默认 `~/.config/XGStudio/FileDeck/`）：`layout.json`、`settings.json`、`tags.tsv`，崩溃转储在 `dumps/`。
 
 ## 技术栈
 
-- **前端**：C++20（MSVC `/utf-8 /permissive- /W4`，`/MD`），[XGStudio-cpp-UI-Pro](https://github.com/XG-STUDIO-Dev/XGStudio-cpp-UI-Pro) + [XGStudio-cpp-Core](https://github.com/XG-STUDIO-Dev/XGStudio-cpp-Core)
-- **本地文件 / Shell**：Win32、COM、`IFileOperation`、`ReadDirectoryChangesW`、`IShellItemImageFactory`
-- **终端**：ConPTY + [libvterm](https://github.com/neovim/libvterm)（源码已内置于 `third_party/neovim/libvterm`）
-- **Git**：libgit2 1.9.7（配置时通过 FetchContent 下载固定版本），状态查询复用 `git.exe`
-- **远程 sidecar**：Go（`src/sidecar/`，独立进程 `filedeck-sidecar.exe`，命名管道 + 二进制帧）
+- **前端 / 绘制**：C++20、[XGStudio-cpp-UI-Pro](https://github.com/XG-STUDIO-Dev/XGStudio-cpp-UI-Pro)、Qt 6 Core / Gui / Widgets / Svg（QPainter 后端）
+- **本地文件 / Shell**：POSIX `opendir`/`stat`、inotify、`forkpty`、FreeDesktop Trash、`xdg-open`、`text/uri-list`
+- **终端**：[libvterm](https://github.com/neovim/libvterm)（源码内置于 `third_party/neovim/libvterm`）
+- **Git**：系统 libgit2 ≥ 1.9（pkg-config）
+- **远程 sidecar**：Go 1.26+（`src/sidecar/`，独立进程 `filedeck-sidecar`，Unix domain socket + 二进制帧）
 
-## 构建
+## 构建与安装
 
-要求 Windows x64、Visual Studio 2022（“使用 C++ 的桌面开发”工作负载与 Windows SDK）、CMake 3.24+。可选安装 Go 1.26+ 用于构建 sidecar（找不到 `go` 时警告并跳过）。
+以 Arch Linux 为例：
 
-`XGStudio-cpp-Core` 与 `XGStudio-cpp-UI-Pro` 的源码快照已内置在 `third_party/XG-STUDIO-Dev/`，克隆后可直接配置。需要改用外部工作副本时，用 `-DXG_CORE_DIR=...` / `-DXG_UI_PRO_DIR=...` 指定。
-
-```powershell
-cmake -S . -B .build -G "Visual Studio 17 2022" -A x64
-cmake --build .build --config Release --parallel 2
-ctest --test-dir .build -C Release -R '^(core\.|ui\.|remote\.)' --output-on-failure
-cmake --install .build --config Release --prefix .build/package
+```bash
+sudo pacman -S --needed base-devel cmake pkgconf qt6-base qt6-svg libgit2 go git
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
+ctest --test-dir build -R '^linux\.' --output-on-failure
+cmake --install build --prefix ~/.local
 ```
 
-- 首次配置会下载 libgit2 1.9.7 的固定版本归档并校验 SHA-512；离线或镜像构建可用缓存变量 `FILEDECK_LIBGIT2_URL` 指向本地归档。
-- 主程序为 `.build/Release/FileDeck.exe`，可传入目录参数，默认打开当前工作目录。
-- 安装目录包含 `FileDeck.exe`、`filedeck-sidecar.exe`、app-local VC 运行库和 `licenses/libgit2/COPYING`。
-- 所有界面测试都使用离屏渲染，不需要在桌面上弹出可见窗口。开发约束与验证范围见 [AGENTS.md](AGENTS.md)，计划与验证记录见 [PLAN.md](PLAN.md)。
-- `ui.recycle` 和 `ui.empty-recycle` 使用模拟数据验证回收站交互。另可手动运行 `.build\Release\FileDeckTests.exe recycle-live`：它会在当前目录创建临时文件和文件夹，移入 Windows 回收站，按原路径与随机名称核对后，仅对这些测试项目验证还原、静默 Shell 删除、批量删除、文件占用及重试。此项需要支持回收站的本地卷，默认不随 CTest 运行。
+- 需要 C++20 编译器（GCC / Clang）、CMake ≥ 3.24、Qt 6、libgit2 ≥ 1.9、Go ≥ 1.26。
+- 产物为 `build/FileDeck` 与 `build/filedeck-sidecar`；运行时两者放在同一目录，或用 `FILEDECK_SIDECAR` 指定 sidecar 路径。
+- `cmake --install` 安装 `bin/FileDeck`、`bin/filedeck-sidecar`、`share/applications/filedeck.desktop`、16–256px hicolor 图标与 `share/doc/filedeck/{LICENSE,NOTICE}`。
+- 所有界面测试通过 `QT_QPA_PLATFORM=offscreen` 离屏运行，不弹出可见窗口；离线环境可用 `ctest -LE network --output-on-failure` 跳过网络测试。
+- `XGStudio-cpp-UI-Pro` 源码快照已内置在 `third_party/XG-STUDIO-Dev/`；Linux 构建通过 pkg-config 使用系统 libgit2。完整移植说明见 [`docs/LINUX.md`](docs/LINUX.md)。
+
+## 运行
+
+```bash
+./build/FileDeck [起始目录或文件]
+```
+
+常用环境变量：`FILEDECK_SIDECAR`（覆盖 sidecar 路径）、`FILEDECK_SIDECAR_LOG`（sidecar 日志路径）。
 
 ## 目录结构
 
 | 路径 | 职责 |
 | --- | --- |
-| `src/main/` | C++ 入口、窗口与自绘标题栏、本地目录 Provider、Shell 集成、文件操作与与 sidecar 的 IPC |
-| `src/ui/` | 基于 UI Pro 的工作台：标签、文件列表、侧栏、终端面板、设置页 |
-| `src/sidecar/` | Go 远程 sidecar（SFTP + GitHub 公开仓库请求） |
-| `tests/` | C++ 集成测试与性能基准 |
-| `third_party/XG-STUDIO-Dev/XGStudio-cpp-UI-Pro/`、`third_party/XG-STUDIO-Dev/XGStudio-cpp-Core/` | 随仓库交付的 UI Pro 与 Core 源码快照，保留各自 Apache-2.0 许可 |
+| `src/linux/` | Linux 入口 `MainLinux.cpp` 与 POSIX / Qt 平台层：本地目录、文件操作、回收站、拖放、Shell 菜单与图标、终端进程、远程 IPC、GitHub 克隆 |
+| `src/ui/` | 共享工作台界面：标签、文件列表、侧栏、终端面板、设置页 |
+| `src/main/` | Windows 主线实现（保留用于对照，Linux 构建不编译） |
+| `src/sidecar/` | Go 远程 sidecar（SFTP + GitHub 公开仓库请求，Unix domain socket） |
+| `tests/linux/` | Linux 冒烟、UI 与网络测试 |
+| `third_party/XG-STUDIO-Dev/XGStudio-cpp-UI-Pro/`、`third_party/XG-STUDIO-Dev/XGStudio-cpp-Core/` | UI Pro / Core 源码快照，保留各自 Apache-2.0 许可 |
 | `third_party/neovim/libvterm/` | 内置 libvterm 源码，保留上游 MIT 许可 |
-| `assets/logo/` | Anvil FileDeck 图标与 Logo |
+| `assets/` | 应用图标（hicolor 16–256px）、Logo 与 `filedeck.desktop` |
 
-开发约束、界面结构、性能要求与回归范围见 [AGENTS.md](AGENTS.md)。
+开发约定见 [AGENTS.md](AGENTS.md)，Linux 详细说明见 [`docs/LINUX.md`](docs/LINUX.md)。
 
 ## 已知限制
 
-- SFTP 第一版只读，且尚未校验 SSH 主机指纹（`ssh.InsecureIgnoreHostKey`），存在连接到冒充服务器的风险。
+- 系统撤销未实现；右键菜单为精简固定项，不含桌面环境特有的压缩、发送到、属性等动词。
+- 回收站仅 home trash；远程 SFTP 首版只读，且尚未校验 SSH 主机指纹（`ssh.InsecureIgnoreHostKey`）。
 - GitHub 浏览与克隆仅支持公开仓库；分支 / Tag 切换、收藏、文件夹递归下载尚未实现。
+- 多显示器与分数缩放仅做过离屏适配，尚未在真实多屏会话验证；非 KDE 环境未实测。
 - 第一版不做缩略图、搜索索引、压缩包、云盘同步、diff 编辑器、分支图、插件市场。
-- Windows Server 2025 上的 Mica、DirectComposition 与字体回落仍待专项验证。
+- Linux 改动以 `if(WIN32)` / `#ifdef _WIN32` 隔离，但本分支未在 MSVC 下重新编译验证 Windows 构建。
 
 ## 许可证
 

@@ -17,12 +17,19 @@ XG STUDIO C++ Core (vendored at third_party/XG-STUDIO-Dev/XGStudio-cpp-Core)
   Licensed under the Apache License, Version 2.0.
   https://github.com/XG-STUDIO-Dev/XGStudio-cpp-Core
 
-libgit2 (v1.9.7, fetched at configure time)
+Qt 6 (Core, Gui, Widgets, Svg; linked from the system Qt 6 packages)
+  Copyright (C) The Qt Company Ltd. and the Qt contributors
+  Licensed under the GNU Lesser General Public License v3 (LGPLv3) or
+  GNU General Public License v3, depending on the distribution package;
+  Qt is dynamically linked. License texts are provided by the installed
+  Qt packages and https://www.qt.io/terms-conditions.
+  https://www.qt.io
+
+libgit2 (>= 1.9, linked from the system libgit2 package via pkg-config)
   Copyright (C) the libgit2 contributors
   Licensed under the GNU General Public License, Version 2, with the
-  libgit2 linking exception. The full license text is installed alongside
-  the application at licenses/libgit2/COPYING.
-  https://github.com/libgit2/libgit2
+  libgit2 linking exception. License texts are provided by the installed
+  libgit2 package and upstream at https://github.com/libgit2/libgit2.
 
 libvterm (vendored at third_party/neovim/libvterm)
   Copyright (c) 2008 Paul Evans <leonerd@leonerd.org.uk>
@@ -35,3 +42,11 @@ Golang
   Licensed under the BSD 3-Clause License. Used to build the
   filedeck-sidecar helper executable.
   https://go.dev
+
+Go sidecar modules (built into filedeck-sidecar)
+  github.com/pkg/sftp - Copyright (c) 2013 Dave Cheney;
+  BSD 2-Clause License. https://github.com/pkg/sftp
+  golang.org/x/crypto - Copyright (c) 2009 The Go Authors;
+  BSD 3-Clause License. https://cs.opensource.google/go/x/crypto
+  github.com/kr/fs - Copyright (c) 2012 The Go Authors;
+  BSD 3-Clause License. https://github.com/kr/fs
