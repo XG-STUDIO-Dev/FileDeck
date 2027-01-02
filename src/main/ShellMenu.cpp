@@ -97,6 +97,10 @@ bool PseudoMenuBitmap(HBITMAP bitmap) {
     return raw == -1 || (raw > 0 && raw <= 12);
 }
 
+void TrimWorkingSet() {
+    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+}
+
 std::vector<uint32_t> PackPixels(std::vector<uint32_t> raw, int width, int height) {
     if (width <= 0 || height <= 0 || raw.size() < static_cast<size_t>(width) * height) return {};
     bool alpha = false;
@@ -540,6 +544,8 @@ void ShellMenu::WarmRun(std::stop_token stop) {
             }
         }
         fs::remove_all(dir, ec);
+        // 预热会加载 shell 组件，把一次性页面移出常驻工作集。
+        TrimWorkingSet();
     }
     OleUninitialize();
 }
@@ -580,12 +586,15 @@ void ShellMenu::Run(std::stop_token stop) {
         else if (request.kind == ShellRequest::Expand) {
             update.items = context->Read(request.id);
         } else if (request.kind == ShellRequest::Cancel) {
+            const bool hadMenu = context != nullptr;
             context.reset();
+            if (hadMenu) TrimWorkingSet();
             continue;
         } else {
             const auto result = context->Invoke(owner_, request);
             update.directory = std::move(context->target.directory);
             context.reset();
+            TrimWorkingSet();
             if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) continue;
             update.kind = SUCCEEDED(result) ? ShellUpdate::Invoked : ShellUpdate::Failed;
         }
