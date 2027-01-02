@@ -17,6 +17,9 @@
 #include "ui/Workbench.h"
 #include "ui/DriveDisplay.h"
 #include "ui/LogoBitmap.h"
+#ifndef _WIN32
+#include "ui/AppIconBitmap.h"
+#endif
 #include "ui/Typography.h"
 
 #include <xgui/packs/Fluent2.h>
@@ -24,10 +27,15 @@
 #include <xgfs/xgfs.h>
 #include <git2/version.h>
 
+#ifdef _WIN32
 #include <windows.h>
 #include <shellapi.h>
 #include <knownfolders.h>
 #include <shlobj.h>
+#else
+#include "linux/Compat.h"
+#include "linux/Platform.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -74,16 +82,36 @@ constexpr size_t kMaxFavorites = 12;
 constexpr int kFontSizes[]{12, 14, 16, 18};
 constexpr const char* kViewCommands[]{"view.details", "view.list", "view.medium", "view.large"};
 constexpr const wchar_t* kSettingsPages[]{L"常规", L"文件浏览", L"GitHub", L"关于"};
+#ifdef _WIN32
+constexpr wchar_t kAppDisplayName[] = L"Anvil FileDeck";
+constexpr wchar_t kAboutBrand[] = L"XG STUDIO   ·   ANVIL 系列";
+constexpr wchar_t kAboutPrefix[] = L"XG STUDIO Anvil FileDeck 是一个";
+constexpr wchar_t kAboutFooter[] = L"Copyright (C) 2026 XG STUDIO · Anvil FileDeck · Apache-2.0 license";
+#else
+// Linux 版的软件名与图标和 GitHub 仓库（XG-STUDIO-Dev/FileDeck）一致。
+constexpr wchar_t kAppDisplayName[] = L"FileDeck";
+constexpr wchar_t kAboutBrand[] = L"XG STUDIO";
+constexpr wchar_t kAboutPrefix[] = L"XG STUDIO FileDeck 是一个";
+constexpr wchar_t kAboutFooter[] = L"Copyright (C) 2026 XG STUDIO · FileDeck · Apache-2.0 license";
+#endif
 
 std::wstring LeafName(const std::wstring& path) {
+#ifdef _WIN32
     const std::filesystem::path p(path);
     const auto leaf = p.filename().wstring();
+#else
+    const std::wstring leaf = platform::LeafPath(path);
+#endif
     return leaf.empty() ? path : leaf;
 }
 
 std::wstring PathCompareKey(std::wstring p) {
     const bool remote = p.starts_with(L"sftp://") || IsGitHubPath(p);
+#ifdef _WIN32
     while (p.size() > (remote ? 8u : 3u) && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+#else
+    while (p.size() > (remote ? 8u : 1u) && p.back() == L'/') p.pop_back();
+#endif
     if (!remote) {
         for (auto& ch : p) ch = static_cast<wchar_t>(towlower(ch));
     }
@@ -106,8 +134,13 @@ std::wstring FolderTabTitle(const std::wstring& path) {
         }
     }
     std::wstring p = path;
+#ifdef _WIN32
     while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
     const std::wstring leaf = std::filesystem::path(p).filename().wstring();
+#else
+    while (p.size() > 1 && p.back() == L'/') p.pop_back();
+    const std::wstring leaf = platform::LeafPath(p);
+#endif
     return leaf.empty() ? p : leaf;
 }
 
@@ -126,21 +159,29 @@ uint32_t FitTitle(Renderer& renderer, const std::wstring& title, const TextSpec&
 }
 
 std::string Utf8(const std::wstring& text) {
+#ifdef _WIN32
     if (text.empty()) return {};
     const int n = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
     if (n <= 0) return {};
     std::string out(n, '\0');
     WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), n, nullptr, nullptr);
     return out;
+#else
+    return platform::ToUtf8(text);
+#endif
 }
 
 std::wstring Wide(const std::string& bytes) {
+#ifdef _WIN32
     if (bytes.empty()) return {};
     const int n = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
     if (n <= 0) return {};
     std::wstring out(n, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), out.data(), n);
     return out;
+#else
+    return platform::FromUtf8(bytes);
+#endif
 }
 
 std::wstring QuoteArg(const std::wstring& value) {
@@ -170,6 +211,7 @@ struct GitOutput {
 
 GitOutput RunGit(const std::wstring& directory, const std::wstring& args) {
     GitOutput output;
+#ifdef _WIN32
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE readPipe = nullptr, writePipe = nullptr;
     if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) return output;
@@ -207,6 +249,26 @@ GitOutput RunGit(const std::wstring& directory, const std::wstring& args) {
     CloseHandle(pi.hProcess);
     output.code = static_cast<int>(code);
     output.text = Wide(bytes);
+#else
+    (void)QuoteArg;
+    std::vector<std::wstring> argv{L"git"};
+    std::wstring current;
+    bool inQuote = false;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const wchar_t ch = args[i];
+        if (ch == L'"') { inQuote = !inQuote; continue; }
+        if (!inQuote && (ch == L' ' || ch == L'\t')) {
+            if (!current.empty()) { argv.push_back(std::move(current)); current.clear(); }
+            continue;
+        }
+        if (!inQuote && ch == L'\\' && i + 1 < args.size()) { current.push_back(args[++i]); continue; }
+        current.push_back(ch);
+    }
+    if (!current.empty()) argv.push_back(std::move(current));
+    const auto result = platform::RunCommand(directory, argv, 8000);
+    output.code = result.code;
+    output.text = result.output;
+#endif
     return output;
 }
 
@@ -259,6 +321,7 @@ Color GitStatusColor(GitStatus status, bool dark, const Color& fallback) {
 }
 
 void Workbench::LoadQuickFolders() {
+#ifdef _WIN32
     struct Known { KNOWNFOLDERID id; const wchar_t* name; unsigned glyph; };
     const Known known[] = {
         {FOLDERID_Desktop, L"桌面", 0xE7F4}, {FOLDERID_Downloads, L"下载", 0xE896},
@@ -273,6 +336,13 @@ void Workbench::LoadQuickFolders() {
         if (GetFileAttributesW(value.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
         quick_.push_back({std::move(value), entry.name, entry.glyph});
     }
+#else
+    const unsigned glyphs[] = {0xE7F4, 0xE896, 0xE8A5, 0xEB9F, 0xE8D6, 0xE714};
+    const wchar_t* names[] = {L"桌面", L"下载", L"文档", L"图片", L"音乐", L"视频"};
+    auto dirs = platform::XdgUserDirs();
+    for (size_t i = 0; i < dirs.size() && i < 6; ++i)
+        quick_.push_back({std::move(dirs[i].first), names[i], glyphs[i]});
+#endif
 }
 
 struct Workbench::TabStrip {
@@ -354,14 +424,23 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
         panels_[id] = true;
     layoutPath_ = std::move(layoutPath);
     if (layoutPath_.empty()) {
+#ifdef _WIN32
         PWSTR base = nullptr;
         if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base)) && base) {
             layoutPath_ = std::wstring(base) + L"\\XGStudio\\FileDeck\\layout.json";
             CoTaskMemFree(base);
         }
+#else
+        layoutPath_ = platform::JoinPath(platform::ConfigDir(), L"layout.json");
+#endif
     }
-    if (!layoutPath_.empty())
+    if (!layoutPath_.empty()) {
+#ifdef _WIN32
         settingsPath_ = (std::filesystem::path(layoutPath_).parent_path() / L"settings.json").wstring();
+#else
+        settingsPath_ = platform::JoinPath(platform::ParentPath(layoutPath_), L"settings.json");
+#endif
+    }
     LoadSettings();
     fileTabs_.push_back(MakeFileTab({}));
     termTabs_.push_back(MakeTermTab());
@@ -450,12 +529,20 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
         link.SetText(L"GitHub ↗");
         link.SetVariant("subtle");
         link.SetOnPress([url = std::wstring(aboutUrls[i])] {
+            #ifdef _WIN32
             ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
+            platform::OpenExternal(url);
+#endif
         });
     }
     aboutLinks_[5].SetVariant("transparent");
     aboutLinks_[5].SetOnPress([url = std::wstring(aboutUrls[5])] {
+        #ifdef _WIN32
         ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
+        platform::OpenExternal(url);
+#endif
     });
     settingsPick_.SetText(L"更改目录…");
     settingsPick_.SetOnPress([this] { PickCloneFolder(true); });
@@ -507,7 +594,11 @@ Workbench::Workbench(std::function<void(std::wstring)> open, std::function<void(
     LoadQuickFolders();
     LoadLayout();
     if (!layoutPath_.empty()) {
+#ifdef _WIN32
         tagsFile_ = (std::filesystem::path(layoutPath_).parent_path() / L"tags.tsv").wstring();
+#else
+        tagsFile_ = platform::JoinPath(platform::ParentPath(layoutPath_), L"tags.tsv");
+#endif
         std::string bytes;
         if (xgfs::ReadFile(tagsFile_, bytes)) {
             for (const auto& line : SplitLines(Wide(bytes))) {
@@ -667,7 +758,11 @@ std::unique_ptr<Workbench::FileTab> Workbench::MakeFileTab(const std::wstring& p
 std::unique_ptr<Workbench::TermTab> Workbench::MakeTermTab() {
     auto tab = std::make_unique<TermTab>();
     tab->id = nextTermTabId_++;
+#ifdef _WIN32
     tab->title = L"PowerShell " + std::to_wstring(tab->id);
+#else
+    tab->title = L"终端 " + std::to_wstring(tab->id);
+#endif
     tab->term = std::make_unique<TerminalPanel>(requestTick_);
     tab->term->SetDark(dark_);
     tab->term->SetAnimations(settings_.animations);
@@ -1034,11 +1129,19 @@ void Workbench::QueryGit(const std::wstring& path, uint64_t generation) {
                 std::wstring targetPath = displayPath;
                 if (const auto arrow = targetPath.find(L" -> "); arrow != std::wstring::npos)
                     targetPath = targetPath.substr(arrow + 4);
+#ifdef _WIN32
                 const auto fullPath = (std::filesystem::path(info.root) / targetPath).lexically_normal();
-                const GitStatus statusKind = GitStatusFromCode(line.substr(0, 2));
                 auto parent = fullPath;
+                const auto parentWide = [](const std::filesystem::path& p) { return p.wstring(); };
+#else
+                const auto fullPath = (std::filesystem::path(platform::PathBytes(info.root)) /
+                                       std::filesystem::path(platform::PathBytes(targetPath))).lexically_normal();
+                auto parent = fullPath;
+                const auto parentWide = [](const std::filesystem::path& p) { return platform::PathFromBytes(p.string()); };
+#endif
+                const GitStatus statusKind = GitStatusFromCode(line.substr(0, 2));
                 for (;;) {
-                    const auto key = NormalizeGitPath(parent.wstring());
+                    const auto key = NormalizeGitPath(parentWide(parent));
                     if (key.empty()) break;
                     auto& value = (*statuses)[key];
                     value = MergeGitStatus(value, statusKind);
@@ -1087,7 +1190,11 @@ GitStatus Workbench::GitStatusForPath(const std::wstring& path) const {
 
 void Workbench::LoadSettings() {
     if (settingsPath_.empty()) return;
+#ifdef _WIN32
     std::ifstream file(std::filesystem::path(settingsPath_), std::ios::binary);
+#else
+    std::ifstream file(platform::PathBytes(settingsPath_), std::ios::binary);
+#endif
     if (!file) return;
     const std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     const std::wstring text = Wide(bytes);
@@ -1116,7 +1223,13 @@ void Workbench::LoadSettings() {
         const auto last = text.find(L'"', first == text.npos ? first : first + 1);
         if (last != text.npos) {
             auto path = std::filesystem::path(text.substr(first + 1, last - first - 1));
-            if (path.is_absolute()) settings_.cloneDirectory = path.make_preferred().wstring();
+            if (path.is_absolute()) {
+#ifdef _WIN32
+                settings_.cloneDirectory = path.make_preferred().wstring();
+#else
+                settings_.cloneDirectory = platform::FromUtf8(path.string());
+#endif
+            }
         }
     }
     settings_.marqueeSelection = readBool(L"\"marqueeSelection\"", settings_.marqueeSelection);
@@ -1138,7 +1251,11 @@ void Workbench::LoadSettings() {
 void Workbench::SaveSettings() const {
     if (settingsPath_.empty()) return;
     std::error_code error;
+#ifdef _WIN32
     std::filesystem::create_directories(std::filesystem::path(settingsPath_).parent_path(), error);
+#else
+    std::filesystem::create_directories(std::filesystem::path(platform::PathBytes(platform::ParentPath(settingsPath_))), error);
+#endif
     const wchar_t* theme = settings_.theme == ThemePreference::Light ? L"light" :
                            settings_.theme == ThemePreference::Dark ? L"dark" : L"system";
     auto directory = settings_.cloneDirectory;
@@ -1155,13 +1272,21 @@ void Workbench::SaveSettings() const {
                               L",\n  \"gitDecorations\": " +
                               (settings_.gitDecorations ? L"true" : L"false") + L"\n}\n";
     const std::string bytes = Utf8(text);
+#ifdef _WIN32
     std::ofstream file(std::filesystem::path(settingsPath_), std::ios::binary | std::ios::trunc);
+#else
+    std::ofstream file(platform::PathBytes(settingsPath_), std::ios::binary | std::ios::trunc);
+#endif
     if (file) file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
 
 void Workbench::LoadLayout() {
     if (layoutPath_.empty()) return;
+#ifdef _WIN32
     std::ifstream file(std::filesystem::path(layoutPath_), std::ios::binary);
+#else
+    std::ifstream file(platform::PathBytes(layoutPath_), std::ios::binary);
+#endif
     if (!file) return;
     std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     const std::wstring text = Wide(bytes);
@@ -1299,7 +1424,11 @@ void Workbench::LoadLayout() {
 void Workbench::SaveLayout() const {
     if (layoutPath_.empty()) return;
     std::error_code error;
+#ifdef _WIN32
     std::filesystem::create_directories(std::filesystem::path(layoutPath_).parent_path(), error);
+#else
+    std::filesystem::create_directories(std::filesystem::path(platform::PathBytes(platform::ParentPath(layoutPath_))), error);
+#endif
     std::wstring text = L"{\n";
     text += L"  \"left\": " + std::to_wstring(leftW_) + L",\n";
     text += L"  \"leftPage\": \"" + Wide(leftPage_) + L"\",\n";
@@ -1345,7 +1474,11 @@ void Workbench::SaveLayout() const {
             L",\n  \"focusRight\": " + std::to_wstring(int(focusRight_)) +
             L",\n  \"splitRatio\": " + std::to_wstring(splitRatio_) + L"\n}\n";
     const std::string bytes = Utf8(text);
+#ifdef _WIN32
     std::ofstream file(std::filesystem::path(layoutPath_), std::ios::binary | std::ios::trunc);
+#else
+    std::ofstream file(platform::PathBytes(layoutPath_), std::ios::binary | std::ios::trunc);
+#endif
     if (file) file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
 
@@ -2148,7 +2281,11 @@ void Workbench::SetRemoteFailure(std::wstring target, std::wstring error) {
 
 void Workbench::SetGitHubDownloadResult(const GitHubDownloadResult& result) {
     const auto status = result.complete ? L"已下载到 " + result.destination : result.error;
+#ifdef _WIN32
     const auto target = PathCompareKey(std::filesystem::path(result.destination).parent_path().wstring());
+#else
+    const auto target = PathCompareKey(platform::ParentPath(result.destination));
+#endif
     for (const auto& tab : fileTabs_) {
         if (tab->view->FinishGitHubDownload(result.ticket, status)) layoutDirty_ = true;
         if (result.complete && PathCompareKey(tab->requested) == target) {
@@ -2409,8 +2546,13 @@ void Workbench::SaveTags() {
             -> std::optional<std::vector<TaggedFolder>> {
         std::string data;
         for (const auto& folder : folders) data += Utf8(folder.path + L"\t" + folder.labels + L"\n");
+#ifdef _WIN32
         if (file.empty() || !xgfs::EnsureDir(std::filesystem::path(file).parent_path().wstring()) ||
             !xgfs::WriteFileAtomic(file, data)) return std::nullopt;
+#else
+        if (file.empty() || !xgfs::EnsureDir(platform::ParentPath(file)) ||
+            !xgfs::WriteFileAtomic(file, data)) return std::nullopt;
+#endif
         return std::move(folders);
     });
     layoutDirty_ = true;
@@ -3259,6 +3401,7 @@ void Workbench::Char(wchar_t ch) {
 
 void Workbench::PasteClipboardToTerminal() {
     std::wstring text;
+#ifdef _WIN32
     if (OpenClipboard(nullptr)) {
         if (HANDLE data = GetClipboardData(CF_UNICODETEXT); data) {
             if (const auto* ptr = static_cast<const wchar_t*>(GlobalLock(data))) {
@@ -3268,6 +3411,9 @@ void Workbench::PasteClipboardToTerminal() {
         }
         CloseClipboard();
     }
+#else
+    text = xgui::ClipboardText();
+#endif
     if (!text.empty()) ActiveTerm().Paste(text);
 }
 
@@ -3444,7 +3590,11 @@ void Workbench::PaintCaption(Renderer& renderer) {
                    theme_.ColorOf("stroke.subtle", Color{}).WithAlpha(.72f));
 
     if (logoBmpRenderer_ != &renderer) {
+#ifdef _WIN32
         logoBmp_ = renderer.AddImagePixels(filedeck::kLogoBgra, 64, 64);
+#else
+        logoBmp_ = renderer.AddImagePixels(filedeck::kAppIconBgra, 64, 64);
+#endif
         logoBmpRenderer_ = &renderer;
     }
     if (logoBmp_ != 0xFFFFFFFFu)
@@ -3453,7 +3603,7 @@ void Workbench::PaintCaption(Renderer& renderer) {
     auto titleSpec = UiText(theme_, renderer);
     titleSpec.ellipsis = true;
     const float titleW = std::max(40.f, captionRect_.w - 230.f);
-    draw_.Text(renderer.AddText(L"Anvil FileDeck", titleSpec, titleW),
+    draw_.Text(renderer.AddText(kAppDisplayName, titleSpec, titleW),
                {captionRect_.x + 36.f, captionRect_.y + 6.f, titleW, 18},
                theme_.ColorOf("text.primary", Color{}));
 
@@ -4117,7 +4267,7 @@ void Workbench::LayoutSettings(Renderer& renderer, float offset) {
         const Rect card{aboutRects_[8].x, aboutViewport_.y + aboutRects_[8].y - aboutScroll_, aboutRects_[8].w,
                         aboutRects_[8].h};
         auto sentenceSpec = UiText(theme_, renderer, compact ? 12.f : 13.f);
-        const float prefixW = renderer.TextBounds(renderer.AddText(L"XG STUDIO Anvil FileDeck 是一个", sentenceSpec)).w;
+        const float prefixW = renderer.TextBounds(renderer.AddText(kAboutPrefix, sentenceSpec)).w;
         sentenceSpec.weight = 600;
         const float linkW = renderer.TextBounds(renderer.AddText(L"开源项目", sentenceSpec)).w;
         const Rect linkBtn{card.x + 18.f + prefixW, card.CY() - 10.f, linkW, 20.f};
@@ -4273,7 +4423,11 @@ void Workbench::PaintSettings(Renderer& renderer) {
         label(2, L"Git 状态颜色", L"用颜色区分新增、修改、删除和冲突的文件与文件夹", 0xE8B5);
     } else if (settingsPage_ == SettingsPage::Files) {
         label(0, L"拖动时优先框选", L"从未选中的文件开始拖动时，用矩形选择多个项目", 0xE8B7);
+#ifdef _WIN32
         label(1, L"显示隐藏文件", L"包含 Windows 隐藏项和远程目录中以点开头的文件", 0xE890);
+#else
+        label(1, L"显示隐藏文件", L"包含以点开头的隐藏项以及远程目录中的隐藏文件", 0xE890);
+#endif
         label(2, L"显示文件扩展名", L"隐藏后仍可按完整文件名筛选和重命名", 0xE8A5);
         label(3, L"文件列表字号", L"同时应用到已打开的文件夹标签", 0xE8D2, true);
         label(4, L"默认视图", L"用于新建和恢复的文件夹标签", 0xE7F4, true);
@@ -4319,11 +4473,16 @@ void Workbench::PaintSettings(Renderer& renderer) {
             draw_.Bitmap(logoBmp_, {logoTile.CX() - 32, logoTile.CY() - 32, 64, 64});
         const float tx = logoTile.R() + (compact ? 14.f : 24.f);
         const float tw = hero.R() - 14.f - tx;
-        text(L"XG STUDIO   ·   ANVIL 系列", tx, compact ? hero.y + 21 : hero.y + 24, tw, compact ? 10.f : 12.f,
+        text(kAboutBrand, tx, compact ? hero.y + 21 : hero.y + 24, tw, compact ? 10.f : 12.f,
              accent, true);
-        text(L"Anvil FileDeck", tx, compact ? hero.y + 47 : hero.y + 49, tw, compact ? 22.f : 29.f, primary, true);
+        text(kAppDisplayName, tx, compact ? hero.y + 47 : hero.y + 49, tw, compact ? 22.f : 29.f, primary, true);
+#ifdef _WIN32
         text(L"IDE 风格的 Windows 文件工作台", tx, compact ? hero.y + 70 : hero.y + 76, tw, compact ? 11.5f : 14.f,
              primary);
+#else
+        text(L"IDE 风格的 Linux 文件工作台", tx, compact ? hero.y + 70 : hero.y + 76, tw, compact ? 11.5f : 14.f,
+             primary);
+#endif
         if (!compact)
             text(L"本地文件、Git 状态、远程 SFTP 与终端，集中在一个窗口里完成。", tx, hero.y + 96, tw, 12, secondary);
         const auto pill = [&](float px, float cy, const wchar_t* value, Color bg, Color ink, bool hot = false) {
@@ -4342,7 +4501,11 @@ void Workbench::PaintSettings(Renderer& renderer) {
         float px = tx;
         const float badgeY = compact ? hero.y + 92 : hero.y + 118;
         px = pill(px, badgeY, L"V1 Preview", accent.WithAlpha(dark_ ? .20f : .12f), accent) + 6;
+#ifdef _WIN32
         px = pill(px, badgeY, L"Windows x64", subtle, secondary) + 6;
+#else
+        px = pill(px, badgeY, L"Linux x64", subtle, secondary) + 6;
+#endif
         pill(px, badgeY, L"Apache-2.0", subtle, secondary);
 
         const auto tech = sr(aboutRects_[1]);
@@ -4365,6 +4528,7 @@ void Workbench::PaintSettings(Renderer& renderer) {
         };
         chip(L"C++20", true);
         chip(L"Go", true);
+#ifdef _WIN32
         chip(L"Win32 / COM", false);
         chip(L"D3D11", false);
         if (!compact) {
@@ -4372,6 +4536,15 @@ void Workbench::PaintSettings(Renderer& renderer) {
             chip(L"DirectComposition", false);
         }
         chip(L"ConPTY", false);
+#else
+        chip(L"Qt 6", false);
+        chip(L"Wayland / X11", false);
+        if (!compact) {
+            chip(L"QPainter", false);
+            chip(L"POSIX", false);
+        }
+        chip(L"PTY", false);
+#endif
         chip(L"CMake", false);
 
         const auto head = sr(aboutRects_[2]);
@@ -4384,6 +4557,7 @@ void Workbench::PaintSettings(Renderer& renderer) {
         const Color purple = dark_ ? Color::Hex(0xFFC0ADFF) : Color::Hex(0xFF7456AC);
         const struct { const wchar_t* name; const wchar_t* desc; const wchar_t* license; unsigned glyph; Color ink; }
             deps[] = {
+#ifdef _WIN32
                 {L"XG STUDIO C++ UI Pro", L"D3D11 / DirectWrite / DirectComposition 原生界面与 Fluent 2 控件",
                  L"Apache-2.0", 0xE713, accent},
                 {L"XG STUDIO C++ Core", L"文件系统、目录监视、日志与安全等核心基础设施", L"Apache-2.0", 0xE8B7,
@@ -4393,6 +4567,17 @@ void Workbench::PaintSettings(Renderer& renderer) {
                 {L"libvterm", L"终端 VT 转义序列解析与屏幕模型", L"MIT", 0xE756, purple},
                 {L"Go (Golang)", L"SFTP 与 GitHub 远程访问 sidecar · filedeck-sidecar.exe", L"BSD-3-Clause",
                  0xE968, teal},
+#else
+                {L"XG STUDIO C++ UI Pro", L"Qt 6 / QPainter 渲染后端与 Fluent 2 自绘控件",
+                 L"Apache-2.0", 0xE713, accent},
+                {L"Qt 6", L"窗口托管、Wayland / X11 输入法、剪贴板与桌面集成", L"LGPL-3.0", 0xE8B7,
+                 accent},
+                {L"libgit2", L"进程内 Git 仓库读取、状态与克隆",
+                 L"GPL-2.0 with libgit2 linking exception", 0xE8EC, amber},
+                {L"libvterm", L"终端 VT 转义序列解析与屏幕模型", L"MIT", 0xE756, purple},
+                {L"Go (Golang)", L"SFTP 与 GitHub 远程访问 sidecar · filedeck-sidecar", L"BSD-3-Clause",
+                 0xE968, teal},
+#endif
             };
         const float linkW = compact ? 66.f : 78.f;
         for (int i = 0; i < 5; ++i) {
@@ -4426,7 +4611,7 @@ void Workbench::PaintSettings(Renderer& renderer) {
         box(foot, 12);
         const float sentenceX = foot.x + 18.f;
         auto sentenceSpec = UiText(theme_, renderer, compact ? 12.f : 13.f);
-        const auto prefixId = renderer.AddText(L"XG STUDIO Anvil FileDeck 是一个", sentenceSpec);
+        const auto prefixId = renderer.AddText(kAboutPrefix, sentenceSpec);
         const auto prefixBounds = renderer.TextBounds(prefixId);
         draw_.Text(prefixId, {sentenceX, std::round(foot.CY() - prefixBounds.h / 2), prefixBounds.w + 1,
                               prefixBounds.h}, primary);
@@ -4439,7 +4624,7 @@ void Workbench::PaintSettings(Renderer& renderer) {
         draw_.FillRect({linkX, foot.CY() + linkBounds.h / 2 - 1, linkBounds.w, 1}, accent.WithAlpha(.55f));
         const auto footer = sr(aboutRects_[9]);
         auto footerSpec = UiText(theme_, renderer, compact ? 10.5f : 11.f);
-        const auto footerId = renderer.AddText(L"Copyright (C) 2026 XG STUDIO · Anvil FileDeck · Apache-2.0 license",
+        const auto footerId = renderer.AddText(kAboutFooter,
                                                footerSpec);
         const auto footerBounds = renderer.TextBounds(footerId);
         draw_.Text(footerId, {std::round(footer.x + (footer.w - footerBounds.w) / 2),

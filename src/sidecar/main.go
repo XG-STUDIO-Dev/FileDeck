@@ -18,28 +18,27 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"log"
+	"net"
 	"os"
-
-	"github.com/Microsoft/go-winio"
-	"golang.org/x/sys/windows"
+	"path/filepath"
 )
 
-func currentUserSDDL() (string, error) {
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return "", err
+func defaultSocketPath() string {
+	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
+		return filepath.Join(dir, "filedeck-sidecar.sock")
 	}
-	// 仅当前用户可完全访问；D:P 丢弃继承来的 ACE。
-	return "D:P(A;;GA;;;" + user.User.Sid.String() + ")", nil
+	return fmt.Sprintf("/tmp/filedeck-sidecar-%d.sock", os.Getuid())
 }
 
 func main() {
-	pipe := flag.String("pipe", "", "named pipe name without the \\\\.\\pipe\\ prefix")
+	socketPath := flag.String("socket", "", "unix socket path (default $XDG_RUNTIME_DIR/filedeck-sidecar.sock)")
 	logPath := flag.String("log", "", "optional log file path")
 	flag.Parse()
-	if *pipe == "" {
-		os.Exit(2)
+	path := *socketPath
+	if path == "" {
+		path = defaultSocketPath()
 	}
 	if *logPath != "" {
 		if file, err := os.OpenFile(*logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
@@ -47,17 +46,25 @@ func main() {
 			log.SetOutput(file)
 		}
 	}
-	sddl, err := currentUserSDDL()
-	if err != nil {
+	// Remove a stale socket left by a previous instance.
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		log.Print(err)
 		os.Exit(3)
 	}
-	listener, err := winio.ListenPipe(`\\.\pipe\`+*pipe, &winio.PipeConfig{
-		SecurityDescriptor: sddl,
-		InputBufferSize:    128 << 10,
-		OutputBufferSize:   128 << 10,
-	})
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		log.Print(err)
+		os.Exit(3)
+	}
+	listener, err := net.Listen("unix", path)
 	if err != nil {
+		log.Print(err)
+		os.Exit(4)
+	}
+	defer func() {
+		_ = listener.Close()
+		_ = os.Remove(path)
+	}()
+	if err := os.Chmod(path, 0o600); err != nil {
 		log.Print(err)
 		os.Exit(4)
 	}
@@ -71,4 +78,5 @@ func main() {
 	if err := srv.serve(); err != nil {
 		log.Print(err)
 	}
+	_ = conn.Close()
 }

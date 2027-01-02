@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=FileDeck
+Name[zh_CN]=FileDeck
+GenericName=File Workbench
+GenericName[zh_CN]=文件工作台
+Comment=IDE-style file manager with Git, SFTP and terminal
+Comment[zh_CN]=IDE 风格的 Linux 文件工作台，集成 Git、SFTP 与终端
+Exec=/usr/bin/env FileDeck %F
+Icon=filedeck
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupNotify=true
+StartupWMClass=filedeck

@@ -21,7 +21,12 @@
 #include <xgui/packs/Fluent2.h>
 #include <xgui/Popup.h>
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/Compat.h"
+#include "linux/Platform.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -43,6 +48,16 @@ class FileRows final : public VirtualList {
     void OnPointerDown(const Point&) override {}
     void OnPointerMove(const Point&) override {}
 };
+
+#ifndef _WIN32
+std::wstring LocalJoin(std::wstring_view base, std::wstring_view name) {
+    return filedeck::platform::JoinPath(base, name);
+}
+#else
+std::wstring LocalJoin(std::wstring_view base, std::wstring_view name) {
+    return (std::filesystem::path(base) / std::filesystem::path(name)).native();
+}
+#endif
 
 bool IsRemotePath(std::wstring_view path) {
     return path.starts_with(L"sftp://") || IsGitHubPath(path);
@@ -90,7 +105,11 @@ std::wstring ReadFailure(const Listing& listing) {
     case ERROR_NOT_CONNECTED: return L"网络位置不可用，请检查连接后重试。";
     case ERROR_ACCESS_DENIED: return L"没有访问此位置的权限。";
     case ERROR_PATH_NOT_FOUND: return L"找不到此路径，请检查地址。";
+#ifdef _WIN32
     default: return L"无法读取目录，Windows 错误 " + std::to_wstring(listing.error);
+#else
+    default: return L"无法读取目录，系统错误 " + std::to_wstring(listing.error);
+#endif
     }
 }
 
@@ -399,7 +418,7 @@ FileView::FileView(std::function<void(std::wstring)> open, std::function<void()>
                     }
                 } else if (row->directory) {
                     Navigate(remote ? RemoteJoin(current_->path, row->name)
-                                    : (std::filesystem::path(current_->path) / row->name).native());
+                                    : LocalJoin(current_->path, row->name));
                 } else if (remote) {
                     operationStatus_ = L"远程文件首版仅支持浏览";
                     layoutDirty_ = true;
@@ -832,6 +851,7 @@ void FileView::Visit(const std::wstring& path) {
             pos = next + 1;
         }
     } else {
+#ifdef _WIN32
         const std::filesystem::path location(path);
         auto at = location.root_path();
         const auto parts = location.relative_path();
@@ -850,6 +870,33 @@ void FileView::Visit(const std::wstring& path) {
             labels.push_back(part->native());
             paths_.push_back(at.native());
         }
+#else
+        std::wstring at;
+        size_t pos = 0;
+        if (!path.empty() && path.front() == L'/') {
+            paths_.emplace_back(kComputerPath);
+            labels.emplace_back(L"此电脑");
+            at = L"/";
+            labels.push_back(L"/");
+            paths_.push_back(L"/");
+            pos = 1;
+        }
+        while (pos < path.size()) {
+            const auto next = path.find(L'/', pos);
+            const std::wstring part = path.substr(pos, next == std::wstring::npos ? std::wstring::npos : next - pos);
+            if (!part.empty()) {
+                at += L"/" + part;
+                labels.push_back(part);
+                paths_.push_back(at);
+            }
+            if (next == std::wstring::npos) break;
+            pos = next + 1;
+        }
+        if (labels.empty()) {
+            labels.push_back(L"/");
+            paths_.push_back(L"/");
+        }
+#endif
     }
     crumbs_.SetItems(std::move(labels));
     SelectRow(-1);
@@ -1097,6 +1144,7 @@ void FileView::SubmitAddress() {
         Invoke("recycle.open");
         return;
     }
+#ifdef _WIN32
     std::filesystem::path target(text);
     if (target.has_root_name() && !target.has_root_directory() && !target.has_relative_path())
         target /= L"\\";
@@ -1104,6 +1152,17 @@ void FileView::SubmitAddress() {
         Navigate(target.lexically_normal().native());
         return;
     }
+#else
+    if (text.find_first_not_of(L" \t") == std::wstring::npos) return;
+    if (text.front() == L'~') {
+        Navigate(platform::NormalizePath(platform::ExpandUserPath(text)));
+        return;
+    }
+    if (platform::IsAbsolutePath(text)) {
+        Navigate(platform::NormalizePath(text));
+        return;
+    }
+#endif
     if (AtGitHub()) {
         GitHubLocation location;
         if (!ParseGitHubPath(current_->path, location)) return;
@@ -1142,7 +1201,11 @@ void FileView::SubmitAddress() {
         return;
     }
     if (IsVirtualFolder(current_->path)) return;
+#ifdef _WIN32
     Navigate((std::filesystem::path(current_->path) / target).lexically_normal().native());
+#else
+    Navigate(platform::NormalizePath(platform::JoinPath(current_->path, text)));
+#endif
 }
 
 void FileView::BeginRename() {
@@ -1272,8 +1335,13 @@ void FileView::ConfirmUndo(const FileOperationRequest& request) {
     }
     Blur();
     operationStatus_.clear();
+#ifdef _WIN32
     undoDialog_.SetText(L"Windows 当前命令：“" + request.undoLabel +
                         L"”。\n撤销记录与资源管理器共享，可能影响其他目录或程序的文件。撤销复制会移除副本。");
+#else
+    undoDialog_.SetText(L"系统当前命令：“" + request.undoLabel +
+                        L"”。\n撤销记录可能与桌面环境共享，可能影响其他目录或程序的文件。撤销复制会移除副本。");
+#endif
     undoDialog_.SetOnPrimary([this, path = request.directory, label = request.undoLabel] {
         if (!CanOperate() || current_->path != path || focused_) return;
         FileOperationRequest undo{FileOperationKind::Undo, path};
@@ -1286,8 +1354,13 @@ void FileView::ConfirmUndo(const FileOperationRequest& request) {
 std::vector<std::wstring> FileView::SelectedPaths() const {
     std::vector<std::wstring> paths;
     paths.reserve(selection_.size());
+#ifdef _WIN32
     const auto base = std::filesystem::path(current_->path).lexically_normal();
     for (int index : selection_) paths.push_back((base / VisibleRow(index)->name).native());
+#else
+    const auto base = platform::NormalizePath(current_->path);
+    for (int index : selection_) paths.push_back(platform::JoinPath(base, VisibleRow(index)->name));
+#endif
     return paths;
 }
 
@@ -2001,7 +2074,7 @@ FileDropLocation FileView::DropAt(Point p) const {
         (scroll_.MaxOffset() > 0 && p.x >= viewport.R() - 16)) return {};
     const int index = ItemAt(p);
     if (const auto row = VisibleRow(index); row && row->directory) {
-        return {(std::filesystem::path(current_->path) / row->name).native(),
+        return {LocalJoin(current_->path, row->name),
                 ItemBounds(index).Intersect(viewport)};
     }
     return {current_->path, viewport};
@@ -2328,7 +2401,7 @@ void FileView::DrawIcons(Renderer& renderer, DrawList& dl, Rect dirty) {
         rowCheck_.PaintProgress(renderer, dl, rowCheck_.Style(), checkIt->second.Value());
         const auto& row = *Rows()[i];
         const GitStatus git = gitDecorations_ && gitStatuses_ && !gitStatuses_->empty() && !computer && !AtRecycleBin() && !AtRemote()
-            ? GitStatusForPath((std::filesystem::path(current_->path) / row.name).wstring())
+            ? GitStatusForPath(LocalJoin(current_->path, row.name))
             : GitStatus::None;
         const Color nameColor = GitStatusColor(git, dark_, primary);
         const Rect iconBox{x, y, iconSize, iconSize};

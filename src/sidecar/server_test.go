@@ -37,7 +37,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Microsoft/go-winio"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 )
@@ -50,12 +49,8 @@ func uniquePipe() string {
 
 func listenTestPipe(t *testing.T) (string, net.Listener) {
 	t.Helper()
-	sddl, err := currentUserSDDL()
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := uniquePipe()
-	ln, err := winio.ListenPipe(`\\.\pipe\`+name, &winio.PipeConfig{SecurityDescriptor: sddl})
+	name := filepath.Join(t.TempDir(), uniquePipe()+".sock")
+	ln, err := net.Listen("unix", name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +193,7 @@ func (c *testClient) nextReq() uint32 {
 
 func dialPipeClient(t *testing.T, name string) *testClient {
 	t.Helper()
-	conn, err := winio.DialPipe(`\\.\pipe\`+name, nil)
+	conn, err := net.Dial("unix", name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -795,15 +790,5 @@ func TestGitHubPipe(t *testing.T) {
 	}
 	if reply := read(request("/README")); !reply.Done || reply.Preview == nil || reply.Preview.Text != "ok" {
 		t.Fatalf("unexpected preview on pipe: %+v", reply)
-	}
-}
-
-func TestSDDLContainsCurrentUser(t *testing.T) {
-	sddl, err := currentUserSDDL()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(sddl, "D:P(A;;GA;;;S-1-") {
-		t.Fatalf("unexpected sddl %q", sddl)
 	}
 }

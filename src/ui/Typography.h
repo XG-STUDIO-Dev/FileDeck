@@ -18,11 +18,18 @@
 
 #include <xgui/Renderer.h>
 #include <xgui/Theme.h>
+#ifndef _WIN32
+#include "linux/Compat.h"
+#endif
 
 namespace filedeck {
 
 inline constexpr int kUiFontSize = 12;
+#ifdef _WIN32
 inline constexpr wchar_t kUiFontFamily[] = L"Microsoft YaHei UI";
+#else
+inline constexpr wchar_t kUiFontFamily[] = L"Noto Sans CJK SC";
+#endif
 
 // 微软雅黑 UI 的 350 和 400 匹配同一字形。小号提示和不足 13 物理像素的文字保留常规笔画。
 constexpr int UiFontWeight(float size, float scale) {
