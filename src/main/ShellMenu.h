@@ -18,7 +18,12 @@
 
 #include "main/LocalDirectory.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/Compat.h"
+#include <functional>
+#endif
 
 #include <atomic>
 #include <deque>
@@ -61,6 +66,7 @@ struct ShellUpdate {
     std::wstring directory;
 };
 
+#ifdef _WIN32
 class ShellMenu {
 public:
     ShellMenu(HWND owner, UINT notify);
@@ -81,5 +87,21 @@ private:
     std::deque<ShellUpdate> updates_;
     std::jthread worker_;
 };
+#else
+class ShellMenu {
+public:
+    explicit ShellMenu(std::function<void()> notify = {});
+    ~ShellMenu();
+
+    void Post(ShellRequest request);
+    std::deque<ShellUpdate> Take();
+
+private:
+    std::function<void()> notify_;
+    std::mutex mutex_;
+    std::deque<ShellUpdate> updates_;
+    ShellTarget target_;
+};
+#endif
 
 }

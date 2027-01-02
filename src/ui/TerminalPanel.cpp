@@ -19,6 +19,10 @@
 #include "main/TerminalProcess.h"
 #include "ui/ActionRegistry.h"
 
+#ifndef _WIN32
+#include "linux/Compat.h"
+#endif
+
 // Windows SDK 的 rpcndr.h 会把 small 定义成 char，和 libvterm 的位域字段冲突。
 #ifdef small
 #undef small
@@ -73,6 +77,7 @@ const TerminalTheme& ThemeOf(bool dark) {
 
 void AppendCodepoint(std::wstring& out, uint32_t cp) {
     if (cp == 0) return;
+#ifdef _WIN32
     if (cp >= 0x10000 && cp <= 0x10FFFF) {
         cp -= 0x10000;
         out.push_back(static_cast<wchar_t>(0xD800 + (cp >> 10)));
@@ -80,6 +85,9 @@ void AppendCodepoint(std::wstring& out, uint32_t cp) {
     } else {
         out.push_back(static_cast<wchar_t>(cp));
     }
+#else
+    if (cp <= 0x10FFFF) out.push_back(static_cast<wchar_t>(cp));
+#endif
 }
 
 std::wstring DecodeUtf8(std::string_view bytes) {
@@ -582,7 +590,9 @@ struct TerminalPanel::Impl {
 
     bool CopySelection() {
         const std::wstring text = SelectedText();
-        if (text.empty() || !OpenClipboard(nullptr)) return false;
+        if (text.empty()) return false;
+#ifdef _WIN32
+        if (!OpenClipboard(nullptr)) return false;
         const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
         HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
         bool ok = false;
@@ -597,6 +607,10 @@ struct TerminalPanel::Impl {
         if (!ok && mem) GlobalFree(mem);
         CloseClipboard();
         return ok;
+#else
+        xgui::SetClipboardText(text);
+        return true;
+#endif
     }
 
     void SelectWordAt(int lineNo, int colNo) {
@@ -979,8 +993,12 @@ std::wstring TerminalPanel::ScreenText() const {
 std::wstring TerminalPanel::StatusText() const {
     if (!impl_->started) return {};
     if (impl_->running) {
+#ifdef _WIN32
         if (impl_->title.find(L"powershell.exe") != std::wstring::npos) return L"Windows PowerShell";
         return impl_->title.empty() ? L"Windows PowerShell" : impl_->title;
+#else
+        return impl_->title.empty() ? L"终端" : impl_->title;
+#endif
     }
     const int code = impl_->process.ExitCode();
     return code >= 0 ? L"已退出 (" + std::to_wstring(code) + L")" : L"已退出";

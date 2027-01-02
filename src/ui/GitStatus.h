@@ -23,6 +23,10 @@
 #include <string_view>
 #include <unordered_map>
 
+#ifndef _WIN32
+#include "linux/Platform.h"
+#endif
+
 namespace filedeck {
 
 enum class GitStatus {
@@ -39,10 +43,15 @@ using GitStatusMap = std::unordered_map<std::wstring, GitStatus>;
 
 inline std::wstring NormalizeGitPath(std::wstring path) {
     if (path.empty()) return {};
+#ifdef _WIN32
     for (auto& ch : path)
         if (ch == L'/') ch = L'\\';
     path = std::filesystem::path(path).lexically_normal().wstring();
     while (path.size() > 3 && (path.back() == L'\\' || path.back() == L'/')) path.pop_back();
+#else
+    path = filedeck::platform::NormalizePath(path);
+    while (path.size() > 1 && path.back() == L'/') path.pop_back();
+#endif
     std::transform(path.begin(), path.end(), path.begin(), [](wchar_t ch) {
         return static_cast<wchar_t>(towlower(ch));
     });

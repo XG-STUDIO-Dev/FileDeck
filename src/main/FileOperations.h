@@ -16,7 +16,11 @@
 
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "linux/Compat.h"
+#endif
 
 #include <condition_variable>
 #include <cstdint>
@@ -71,9 +75,13 @@ struct FileOperationResult {
     std::vector<std::wstring> affectedDirectories;
 };
 
+#ifdef _WIN32
 HRESULT PrepareRecycledItems(IFileOperation* operation, FileOperationResult& result,
                              const std::function<IFileOperationProgressSink*()>& addSink);
 HRESULT PurgePhysicalItems(FileOperationResult& result);
+#else
+HRESULT PurgePhysicalItems(FileOperationResult& result);
+#endif
 
 class FileOperationQueue {
 public:

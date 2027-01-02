@@ -16,9 +16,11 @@
 
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
 #include <ole2.h>
 #include <wrl/client.h>
+#endif
 
 #include <string>
 #include <string_view>
@@ -31,7 +33,9 @@ namespace filedeck {
 class Workbench;
 
 bool ValidTransfer(const std::vector<std::wstring>& paths, std::wstring_view directory);
+#ifdef _WIN32
 Microsoft::WRL::ComPtr<IDataObject> CreateFileDragData(const std::vector<std::wstring>& paths);
 Microsoft::WRL::ComPtr<IDropTarget> CreateFileDropTarget(HWND window, Workbench& view, xgui::Renderer& renderer);
+#endif
 
 }

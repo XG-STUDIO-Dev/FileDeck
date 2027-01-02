@@ -62,6 +62,10 @@ private:
     void* inWrite_ = nullptr;
     void* outRead_ = nullptr;
     void* process_ = nullptr;
+#ifndef _WIN32
+    int masterFd_ = -1;
+    int pid_ = -1;
+#endif
 
     std::thread starter_, reader_, writer_, waiter_;
     std::mutex stateMutex_;
@@ -71,7 +75,7 @@ private:
     std::condition_variable inCv_;
     std::deque<std::string> inQueue_;
     size_t inBytes_ = 0;
-    bool stopping_ = false;
+    std::atomic<bool> stopping_{false};
     std::atomic<bool> started_{false};
     std::atomic<bool> starting_{false};
     std::atomic<bool> cancelStart_{false};
