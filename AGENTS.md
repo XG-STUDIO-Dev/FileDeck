@@ -29,7 +29,7 @@
 - **Git**：优先复用 GitForge 已验证的命令封装/状态解析；第一版不做 diff 编辑器和分支图。
 - **终端**：用 ConPTY + 成熟 VT 解析库（已内置 `third_party/neovim/libvterm`），不要从零手写 ANSI 解析；回退默认保持 PowerShell，不要悄悄换成 cmd。
 
-C++ 统一使用 MSVC `/MD`（不用 `/MT`），VC 运行库随应用 app-local 部署。接入 Core / UI Pro 时优先检查现有本地副本和 CMake 目标，通过路径变量或子模块引用，不要写死个人机器的绝对路径。新增模块后同步更新 Core 的 Info 模块清单（如果该版本要求）。
+C++ 统一使用 MSVC `/MD`（不用 `/MT`），VC 运行库随应用 app-local 部署，安装包只附带实际依赖的 `msvcp140.dll`、`msvcp140_atomic_wait.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`。接入 Core / UI Pro 时优先检查现有本地副本和 CMake 目标，通过路径变量或子模块引用，不要写死个人机器的绝对路径。新增模块后同步更新 Core 的 Info 模块清单（如果该版本要求）。
 
 ## 界面结构
 

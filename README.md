@@ -42,7 +42,7 @@ cmake --install .build --config Release --prefix .build/package
 
 - 首次配置会下载 libgit2 1.9.7 与 libssh2 1.11.1 的固定版本归档并校验 SHA-512；离线或镜像构建可用缓存变量 `FILEDECK_LIBGIT2_URL`、`FILEDECK_LIBSSH2_URL` 指向本地归档。
 - 主程序为 `.build/Release/FileDeck.exe`，可传入目录参数，默认打开当前工作目录。
-- 安装目录包含 `FileDeck.exe`、`filedeck-sidecar.exe`、app-local VC 运行库、`licenses/libgit2/COPYING` 和 `licenses/libssh2/COPYING`。
+- 安装目录包含 `FileDeck.exe`、`filedeck-sidecar.exe`、实际依赖的 app-local VC 运行库（`msvcp140.dll`、`msvcp140_atomic_wait.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`）、`licenses/libgit2/COPYING` 和 `licenses/libssh2/COPYING`。
 - 所有界面测试都使用离屏渲染，不需要在桌面上弹出可见窗口。开发约束与验证范围见 [AGENTS.md](AGENTS.md)，计划与验证记录见 [PLAN.md](PLAN.md)。
 - `ui.recycle` 和 `ui.empty-recycle` 使用模拟数据验证回收站交互。另可手动运行 `.build\Release\FileDeckTests.exe recycle-live`：它会在当前目录创建临时文件和文件夹，移入 Windows 回收站，按原路径与随机名称核对后，仅对这些测试项目验证还原、静默 Shell 删除、批量删除、文件占用及重试。此项需要支持回收站的本地卷，默认不随 CTest 运行。
 

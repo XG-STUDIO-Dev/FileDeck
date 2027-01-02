@@ -160,11 +160,24 @@ include(InstallRequiredSystemLibraries)
 if(NOT CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
     message(FATAL_ERROR "MSVC redistributables missing. Check MSVC_REDIST_DIR.")
 endif()
+set(FILEDECK_VC_RUNTIME_DLLS msvcp140.dll msvcp140_atomic_wait.dll vcruntime140.dll vcruntime140_1.dll)
+set(FILEDECK_RUNTIME_LIBS "")
+foreach(lib IN LISTS CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
+    get_filename_component(name "${lib}" NAME)
+    if(name IN_LIST FILEDECK_VC_RUNTIME_DLLS)
+        list(APPEND FILEDECK_RUNTIME_LIBS "${lib}")
+    endif()
+endforeach()
+list(LENGTH FILEDECK_RUNTIME_LIBS runtime_count)
+list(LENGTH FILEDECK_VC_RUNTIME_DLLS required_count)
+if(NOT runtime_count EQUAL required_count)
+    message(FATAL_ERROR "MSVC runtime DLLs incomplete. Check MSVC_REDIST_DIR.")
+endif()
 add_custom_command(TARGET FileDeck POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS} "$<TARGET_FILE_DIR:FileDeck>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FILEDECK_RUNTIME_LIBS} "$<TARGET_FILE_DIR:FileDeck>"
     VERBATIM)
 install(TARGETS FileDeck RUNTIME DESTINATION .)
-install(FILES ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS} DESTINATION .)
+install(FILES ${FILEDECK_RUNTIME_LIBS} DESTINATION .)
 
 add_executable(filedeck_sidecar WIN32
     src/sidecar/SidecarMain.cpp
